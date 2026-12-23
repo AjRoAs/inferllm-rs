@@ -1,0 +1,29 @@
+[workspace]
+members = ["crates/spm"]
+
+[package]
+name = "translate-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Offline text translation in pure Rust, on forja"
+
+[features]
+default = ["gpu", "native"]
+# Vulkan, Metal y DX12
+gpu = ["forja/gpu"]
+# CUDA, HIP y OpenCL
+native = ["forja/native"]
+
+[dependencies]
+forja = { path = "../forja", default-features = false }
+rayon = "1.12"
+regex-lite = "0.1"
+serde_json = "1"
+spm = { path = "crates/spm" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+opt-level = 1

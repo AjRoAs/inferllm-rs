@@ -1,0 +1,157 @@
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use translate_rs::{Language, Options, Precision, Protector, Translator};
+
+const HELP: &str = "\
+Traduce texto sin conexión con modelos OPUS-MT.
+
+    translate-rs --from es --to en \"Hola, mundo.\"
+    translate-rs --from en --to es -i entrada.txt -o salida.txt
+    cat entrada.txt | translate-rs --from es --to en
+
+  -f, --from IDIOMA     idioma del texto (es, en...)
+  -t, --to IDIOMA       idioma de la traducción
+  -i, --input ARCHIVO   texto UTF-8 que traducir; sin él ni texto, la entrada estándar
+  -o, --output ARCHIVO  dónde escribir; sin él, la salida estándar
+  -k, --keep TÉRMINO    marca o nombre que no se traduce; se puede repetir
+      --join-lines      une las líneas seguidas de un párrafo (texto cortado a un ancho fijo)
+      --sentences       una frase por línea, tal como sale del modelo: sin separar ni proteger nada
+  -m, --model DIR       directorio del modelo, o su nombre dentro del de modelos;
+                        por defecto opus-mt-IDIOMA-IDIOMA
+      --models DIR      directorio de modelos; por defecto $TRANSLATE_RS_MODELS o
+                        ~/.local/share/translate-rs
+  -d, --device ID       cpu (por defecto), cuda:0, gpu:0 (Vulkan, Metal, DX12), hip:0...
+      --devices         lista los dispositivos y termina
+      --fast            pesos de 8 bits: más rápido en CPU, con alguna palabra distinta
+      --beams N         haces de la búsqueda; por defecto los del modelo (4)
+      --batch N         frases a la vez; por defecto 8 en CPU y 32 en GPU
+      --threads N       hilos de CPU
+  -h, --help            esta ayuda
+";
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn models_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("TRANSLATE_RS_MODELS") {
+        return dir.into();
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_default();
+    PathBuf::from(home).join(".local/share/translate-rs")
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let (mut from, mut to, mut input, mut output, mut model) = (None, None, None::<PathBuf>, None::<PathBuf>, None);
+    let (mut models, mut device) = (models_dir(), "cpu".to_string());
+    let (mut beams, mut batch, mut threads) = (None::<usize>, None::<usize>, None::<usize>);
+    let (mut keep, mut words, mut join_lines, mut raw) = (Vec::new(), Vec::new(), false, false);
+    let mut precision = Precision::Full;
+    let mut args = std::env::args().skip(1);
+    let mut only_text = false;
+    while let Some(arg) = args.next() {
+        if only_text || !arg.starts_with('-') || arg == "-" {
+            words.push(arg);
+            continue;
+        }
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name.to_string(), Some(value.to_string())),
+            _ => (arg, None),
+        };
+        let mut value = || inline.clone().or_else(|| args.next()).ok_or_else(|| format!("{name} necesita un valor"));
+        let number = |v: String| match v.parse::<usize>() {
+            Ok(n) if n > 0 => Ok(n),
+            _ => Err(format!("{name}: {v:?} no es un número mayor que 0")),
+        };
+        match name.as_str() {
+            "--" => only_text = true,
+            "-f" | "--from" => from = Some(value()?),
+            "-t" | "--to" => to = Some(value()?),
+            "-i" | "--input" => input = Some(value()?.into()),
+            "-o" | "--output" => output = Some(value()?.into()),
+            "-k" | "--keep" => keep.push(value()?),
+            "-m" | "--model" => model = Some(value()?),
+            "--models" => models = value()?.into(),
+            "-d" | "--device" => device = value()?,
+            "--beams" => beams = Some(number(value()?)?),
+            "--batch" => batch = Some(number(value()?)?),
+            "--threads" => threads = Some(number(value()?)?),
+            "--join-lines" => join_lines = true,
+            "--sentences" => raw = true,
+            "--fast" => precision = Precision::Q8,
+            "--devices" => {
+                for d in forja::Device::list() {
+                    println!("{:12} {}", d.id, d.name);
+                }
+                return Ok(());
+            }
+            "-h" | "--help" => {
+                print!("{HELP}");
+                return Ok(());
+            }
+            _ => return Err(format!("opción desconocida: {name} (ver --help)").into()),
+        }
+    }
+    let from = from.ok_or("falta --from (ver --help)")?;
+    let to = to.ok_or("falta --to (ver --help)")?;
+    if let Some(n) = threads {
+        rayon::ThreadPoolBuilder::new().num_threads(n).build_global()?;
+    }
+
+    let named = match (&input, words.is_empty()) {
+        (Some(_), false) => return Err("hay texto y --input: solo uno de los dos".into()),
+        (Some(path), true) => Some(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?),
+        (None, _) => None,
+    };
+    let text = match named {
+        Some(bytes) => bytes,
+        None if !words.is_empty() => words.join(" ").into_bytes(),
+        None => {
+            let mut bytes = Vec::new();
+            std::io::stdin().read_to_end(&mut bytes)?;
+            bytes
+        }
+    };
+    let text = String::from_utf8(text)
+        .map_err(|e| format!("la entrada no es UTF-8 (octeto {})", e.utf8_error().valid_up_to()))?;
+
+    let model = model.unwrap_or_else(|| format!("opus-mt-{from}-{to}"));
+    let dir = Some(models.join(&model)).filter(|d| d.is_dir()).unwrap_or_else(|| PathBuf::from(&model));
+    if !dir.is_dir() {
+        let models = models.display();
+        return Err(
+            format!("no está el modelo {model} en {models}; scripts/download-models.sh baja los de es y en").into()
+        );
+    }
+    let device = forja::Device::open(&device)?;
+    let mut translator =
+        Translator::open(&dir, Language::from_code(&from), Language::from_code(&to), &device, precision)?;
+    if let Some(n) = beams {
+        translator.search.beams = n;
+    }
+    if let Some(n) = batch {
+        translator.batch = n;
+    }
+    let mut result = if raw {
+        let lines: Vec<&str> = text.lines().collect();
+        translator.sentences(&lines)?.join("\n")
+    } else {
+        let options = Options { protector: Protector::new(keep), join_lines };
+        let out = translator.translate(&text, &options)?;
+        for w in &out.warnings {
+            eprintln!("aviso: falta el número {} en la traducción: {:?} -> {:?}", w.number, w.source, w.translation);
+        }
+        out.text
+    };
+    if output.is_none() && !result.ends_with('\n') {
+        result.push('\n');
+    }
+    match output {
+        Some(path) => std::fs::write(&path, result).map_err(|e| format!("{}: {e}", path.display()))?,
+        None => std::io::stdout().write_all(result.as_bytes())?,
+    }
+    Ok(())
+}

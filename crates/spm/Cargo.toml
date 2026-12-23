@@ -1,0 +1,8 @@
+[package]
+name = "spm"
+version = "0.1.0"
+edition = "2024"
+description = "SentencePiece models (unigram and BPE) in pure Rust, without dependencies"
+
+[dev-dependencies]
+serde_json = "1"
