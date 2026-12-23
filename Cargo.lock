@@ -264,6 +264,7 @@ dependencies = [
  "js-sys",
  "libc",
  "libloading 0.9.1",
+ "libm",
  "nxrt-qnn-sys",
  "objc2",
  "objc2-core-ml",
