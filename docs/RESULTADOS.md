@@ -9,15 +9,17 @@ Modelos: Qwen3-0.6B, Qwen2.5-0.5B-Instruct y Llama 3.2 1B Instruct, en `Q8_0` (l
 | Pesos | Caché y atención de llama.cpp | forja-llm | Textos idénticos |
 |---|---|---|---|
 | `f32` | `f32`, flash attention off | `--cache f32` | **36 de 36** |
-| `f32` | `f16`, flash attention off | `--cache f16` | 34 de 36 |
-| `f32` | por defecto (`f16`, flash attention auto) | `--cache f16` | 34 de 36 |
+| `f32` | `f16`, flash attention off | `--cache f16` | 35 de 36 |
+| `f32` | por defecto (`f16`, flash attention auto) | `--cache f16` | 35 de 36 |
 | `Q8_0` | `f32`, flash attention off | `--cache f32` | 14 de 36 |
 
 La tokenización del prompt coincide con `llama-tokenize` en los 36 casos de cada fila.
 
-**Por qué `Q8_0` se separa.** Con pesos cuantizados, ggml y forja redondean también las activaciones a 8 bits antes de cada producto. Una diferencia de un ulp antes de redondear cambia un código, y eso basta para cambiar el token cuando dos candidatos están empatados. `forja-llm margin` mide la diferencia de logits en el primer token distinto: en los 22 casos va de 0,005 a 0,15, con un rango de logits de 25 a 41. Son empates, no errores. Las 2 diferencias con caché `f16` son empates aún más finos (0,0014 y 0,0022).
+**Por qué `Q8_0` se separa.** Con pesos cuantizados, ggml y forja redondean también las activaciones a 8 bits antes de cada producto. Una diferencia de un ulp antes de redondear cambia un código, y eso basta para cambiar el token cuando dos candidatos están empatados. `forja-llm margin` mide la diferencia de logits en el primer token distinto: en los 22 casos va de 0,002 a 0,21, con un rango de logits de 22 a 40. Son empates, no errores. La única diferencia con caché `f16`, la misma en las dos filas, es un empate aún más fino (0,0002).
 
 ## Log-probabilidades con `Q8_0`
+
+Medidas antes de la atención en una pasada y no repetidas después.
 
 `scripts/logprob_agreement.py`: en cada posición del texto greedy de llama.cpp (32 tokens por prompt), diferencia de log-probabilidad de los 10 tokens más probables. `llama0`: llama-server con caché `f32` y flash attention off; `llama1`: llama-server por defecto; `exacto`: el mismo grafo en float64 con los pesos descuantizados (`scripts/reference_f64.py`).
 
@@ -40,18 +42,60 @@ forja está tan cerca de llama.cpp como llama.cpp de sí mismo con otra caché, 
 
 Antes de esta comparación, forja guardaba en `f32` la escala de cada bloque de 32 activaciones, y ggml en `f16`: los productos `Q8_0` diferían de ggml en 1,5e-3. Corregido en forja (`cpu_packed.rs`): ahora 3e-7.
 
-## Velocidad
+## Velocidad y memoria
 
-Qwen3-0.6B `Q8_0`, 128 tokens, tokens por segundo al generar. Con la máquina cargada por otros procesos (carga 50-75): solo vale comparar dentro de una misma ronda.
+23 de diciembre de 2026, contra llama.cpp b13548, alternando los dos programas en cada ronda (`scripts/bench.py`, 5 rondas). Cada cifra es la mediana; la proporción es la mediana de las proporciones de cada ronda, con la peor y la mejor entre paréntesis. forja-llm usa caché `f32`; llama.cpp, sus opciones por defecto (caché `f16`, flash attention).
 
-| | forja-llm | llama.cpp |
-|---|---|---|
-| CPU, en reposo | 27 | 82 |
-| CPU, cargada | 22-26 | 49-58 |
-| CUDA (RTX 5060 Ti) | 89-99 | 395-427 |
-| HIP (Radeon 880M) | 36-48 | no medido |
+**Con cuántos hilos.** Otros programas ocuparon entre 11 y 15 de los 20 hilos de la máquina todo el tiempo, así que cada programa usó 4. Con los hilos por defecto y la máquina casi libre (carga 5-7) solo hay una pasada, de una compilación anterior del mismo día: está al final.
 
-forja-llm va de 2 a 4 veces más lento. Cada capa son unas 70 operaciones pequeñas, cada token copia la caché entera y no hay atención fusionada. Pendiente en forja ([PENDIENTE.md](../../forja/docs/PENDIENTE.md)).
+### Generar 128 tokens (tokens por segundo)
+
+| Modelo | Dispositivo | forja-llm | llama.cpp | Proporción |
+|---|---|---|---|---|
+| Qwen3-0.6B `Q8_0` | CUDA (RTX 5060 Ti) | 278 | 423 | **0,65** (0,60-0,67) |
+| Qwen3-0.6B `Q4_K_M` | CUDA | 274 | 411 | **0,67** (0,60-0,69) |
+| Qwen3-4B `Q4_K_M` | CUDA | 66 | 127 | **0,52** (0,52-0,52) |
+| Qwen3-0.6B `Q8_0` | CPU | 43 | 43 | **0,90** (0,73-1,23) |
+| Qwen3-0.6B `Q4_K_M` | CPU | 64 | 73 | **0,81** (0,74-1,27) |
+| Qwen3-4B `Q4_K_M` | CPU | 11 | 12 | **0,88** (0,76-1,02) |
+
+### Leer un prompt de 512 tokens (tokens por segundo)
+
+| Modelo | Dispositivo | forja-llm | llama.cpp | Proporción |
+|---|---|---|---|---|
+| Qwen3-0.6B `Q8_0` | CUDA | 8860 | 25650 | **0,35** (0,32-0,43) |
+| Qwen3-0.6B `Q4_K_M` | CUDA | 8839 | 25622 | **0,34** (0,34-0,38) |
+| Qwen3-4B `Q4_K_M` | CUDA | 1202 | 6333 | **0,19** (0,18-0,21) |
+| Qwen3-0.6B `Q8_0` | CPU | 270 | 128 | **2,15** (1,57-2,72) |
+| Qwen3-0.6B `Q4_K_M` | CPU | 342 | 257 | **1,30** (1,26-1,46) |
+| Qwen3-4B `Q4_K_M` | CPU | 60 | 39 | **1,44** (1,34-1,62) |
+
+### Memoria máxima (MiB)
+
+La de CPU es la residente, con las páginas del archivo que llama.cpp proyecta en memoria. La de vídeo es la que da `nvidia-smi` para el proceso.
+
+| Modelo | CPU: forja-llm | CPU: llama.cpp | CUDA, vídeo: forja-llm | CUDA, vídeo: llama.cpp |
+|---|---|---|---|---|
+| Qwen3-0.6B `Q8_0` | 838 | 934 | 1194 | 1112 |
+| Qwen3-0.6B `Q4_K_M` | 609 | 908 | 822 | 880 |
+| Qwen3-4B `Q4_K_M` | 2779 | 4446 | 3484 | 2908 |
+
+### Otras medidas de Qwen3-0.6B `Q8_0`
+
+| | forja-llm | llama.cpp | Proporción |
+|---|---|---|---|
+| CPU, generar, hilos por defecto, carga 5-7 | 72 | 81 | 0,89 |
+| CPU, leer el prompt, hilos por defecto, carga 5-7 | 879 | 663 | 1,33 |
+| CUDA, generar, carga 5-7 | 281 | 439 | 0,64 |
+| CPU, generar, `scripts/speed.sh`, 4 hilos, 9 rondas con 6-8 núcleos ocupados por otros | 53 | 69 | 0,82 (0,71-0,98) |
+| CPU, lo mismo, 5 rondas sin esperar | 50 | 64 | 0,79 (0,53-0,92) |
+| CUDA, generar, `scripts/speed.sh`, 5 rondas | 253 | 406 | 0,63 (0,58-0,69) |
+
+### Qué cambió
+
+Antes de esta fase, forja-llm iba a 0,33 veces la velocidad de llama.cpp en CPU y a 0,23 en CUDA: cada token copiaba la caché entera y cada capa eran unas 70 operaciones pequeñas. Ahora la caché se escribe en su sitio, la atención, RMSNorm, RoPE y SwiGLU van en una pasada, y los productos de CPU usan hilos que no se duermen entre bucle y bucle ([detalle](../../forja/docs/BACKENDS.md#operaciones-en-una-pasada)).
+
+**Lo que queda.** Leer el prompt en CUDA va de 3 a 5 veces más lento que llama.cpp, y en el modelo de 4B generar apenas pasa de la mitad ([PENDIENTE.md](../../forja/docs/PENDIENTE.md)). HIP, Vulkan y OpenCL no se han comparado con llama.cpp.
 
 ## Cómo repetirlo
 
@@ -62,7 +106,8 @@ for m in Qwen3-0.6B-Q8_0 qwen2.5-0.5b-instruct-q8_0 Llama-3.2-1B-Instruct-Q8_0; 
 done
 PYTHON=venv/bin/python scripts/compare_all.sh LLAMA_DIR target/release/forja-llm $M OUT cpu
 PYTHON=venv/bin/python scripts/agreement_all.sh LLAMA_DIR target/release/forja-llm $M OUT 32
-scripts/speed.sh LLAMA_DIR target/release/forja-llm $M/Qwen3-0.6B-Q8_0.gguf 2 128 "cpu cuda:0" none
+scripts/speed.sh LLAMA_DIR target/release/forja-llm $M/Qwen3-0.6B-Q8_0.gguf 5 128 "cpu cuda:0" "none CUDA0"
+python scripts/bench.py LLAMA_DIR target/release/forja-llm $M/Qwen3-0.6B-Q8_0.gguf --devices cuda:0 cpu --rounds 5 --threads 4
 FORJA_LLM_MODELS=$M cargo test --release -- --ignored     # 24 tokens de cada modelo f32
 ```
 

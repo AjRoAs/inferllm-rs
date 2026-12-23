@@ -13,7 +13,9 @@ cargo run --release -- tokenize -m model.gguf -p "<|im_start|>user\nhola<|im_end
 - **Modelos:** arquitecturas `qwen2`, `qwen3` y `llama` de GGUF. Biases en las proyecciones (Qwen2), RMSNorm por cabeza en `q` y `k` (Qwen3), GQA, embeddings atados. Pesos en cualquier tipo que forja lea: `f32`, `f16`, `bf16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`.
 - **Tokenizador:** BPE a nivel de byte (`tokenizer.ggml.model = gpt2`) con los pre-tokenizadores `qwen2` y `llama3`, tokens especiales y de usuario como llama.cpp.
 - **Muestreo:** greedy (`--temp 0`, por defecto) o temperatura con top-k, top-p y min-p, en el orden de llama.cpp.
-- **Caché:** `--cache f32` (por defecto) o `--cache f16`, que además redondea `q` y las probabilidades a `f16` como hace ggml con su caché por defecto.
+- **Caché:** `--cache f32` (por defecto) o `--cache f16`, que ocupa la mitad. Cada token se escribe en su sitio, sin copiar los anteriores. Solo las claves y los valores se redondean a `f16`; ggml, sin flash attention, redondea también `q` y las probabilidades.
+- **Prompts largos:** pasan por las capas en partes de 512 tokens, como en llama.cpp.
+- **Medir:** `forja-llm bench -m MODEL.gguf [-p 512] [-n 128] [--device cuda:0]` da tokens por segundo y memoria máxima, como `llama-bench`. `scripts/bench.py` los alterna con llama.cpp en cada ronda.
 
 ## Por qué es un crate aparte
 
@@ -34,6 +36,5 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 
 - Solo `gpt2` (BPE de bytes). Faltan SentencePiece (`llama` en GGUF: LLaMA 2, Mistral, Gemma) y WordPiece.
 - RoPE sin YaRN ni NTK; solo escalado lineal.
-- La caché crece concatenando: copia la caché entera en cada token.
 - Sin plantillas de chat: el prompt se escribe con sus marcas (`<|im_start|>...`).
 - Un solo flujo; sin lotes de varias secuencias.

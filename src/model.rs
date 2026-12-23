@@ -5,7 +5,7 @@
 //! (Qwen2) and RMSNorm on each query and key head (Qwen3).
 
 use forja::io::gguf::{Gguf, Value};
-use forja::nn::{KvCache, Rope, attention};
+use forja::nn::{KvCache, Rope};
 use forja::{DType, Device, Error, Result, Tensor};
 
 #[derive(Clone, Debug)]
@@ -75,6 +75,9 @@ impl Config {
     }
 }
 
+/// Tokens that go through the layers together.
+pub const BATCH: usize = 512;
+
 struct Layer {
     attn_norm: Tensor,
     q: (Tensor, Option<Tensor>),
@@ -108,6 +111,10 @@ impl Session {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    /// Makes room for `len` positions at once, when their number is known.
+    pub fn reserve(&mut self, len: usize) {
+        self.caches.iter_mut().for_each(|c| c.reserve(len));
     }
     /// Forgets everything after the first `len` positions.
     pub fn truncate(&mut self, len: usize) {
@@ -160,6 +167,11 @@ impl Model {
         })
     }
 
+    /// Number of tokens the model knows.
+    pub fn vocabulary(&self) -> usize {
+        self.embd.shape()[0]
+    }
+
     /// An empty sequence. `cache` is the type keys and values are stored in.
     pub fn session(&self, cache: Option<DType>) -> Session {
         let c = cache.map_or_else(KvCache::new, KvCache::with_dtype);
@@ -169,11 +181,23 @@ impl Model {
     }
 
     fn norm(&self, x: &Tensor, w: &Tensor) -> Tensor {
-        &x.rms_normalize(&[-1], self.config.eps) * w
+        x.rms_norm(w, self.config.eps)
     }
 
     /// Runs `tokens` after the ones already in `s` and returns the logits of the last one.
+    ///
+    /// Long inputs go through the layers in parts of [`BATCH`] tokens, as in llama.cpp: the scores
+    /// of attention take memory in proportion to the tokens of a part times all the ones before.
     pub fn forward(&self, tokens: &[u32], s: &mut Session) -> Tensor {
+        let parts = tokens.chunks(BATCH);
+        let last = parts.map(|part| self.layers(part, s)).last().expect("no tokens to run");
+        self.norm(&last, &self.norm)
+            .matmul_t(&self.output)
+            .reshape(&[self.output.shape()[0]])
+    }
+
+    /// The hidden state of the last of `tokens` after every layer.
+    fn layers(&self, tokens: &[u32], s: &mut Session) -> Tensor {
         let c = &self.config;
         let (t, pos, hd) = (tokens.len(), s.len(), c.head_dim);
         let mut x = self.embd.select(tokens);
@@ -201,46 +225,13 @@ impl Model {
                 k = self.norm(&k, w);
             }
             let (q, k) = (c.rope.rotate(&q, &cos, &sin), c.rope.rotate(&k, &cos, &sin));
-            let (k, v) = cache.append(&k, &v);
-            let a = if cache.dtype == Some(DType::F16) {
-                attention_f16(&q, &k, &v)
-            } else {
-                attention(&q, &k, &v, None, true, None)
-            };
+            let a = cache.attention(&q, &k, &v, true, None);
             let a = a.permute(&[0, 2, 1, 3]).reshape(&[t, c.heads * hd]);
             x = &x + &a.matmul_t(&layer.out);
             let h = self.norm(&x, &layer.ffn_norm);
-            let f = &h.matmul_t(&layer.gate).silu() * &h.matmul_t(&layer.up);
+            let f = h.matmul_t(&layer.gate).swiglu(&h.matmul_t(&layer.up));
             x = &x + &f.matmul_t(&layer.down);
         }
-        let last = x.narrow(0, t - 1, 1);
-        self.norm(&last, &self.norm)
-            .matmul_t(&self.output)
-            .reshape(&[self.output.shape()[0]])
+        x.narrow(0, t - 1, 1)
     }
-}
-
-/// Causal attention over a half-precision cache with ggml's roundings: products with an `F16`
-/// matrix round the other operand to `F16` too, so queries are rounded before `q k^T` and
-/// probabilities before `p v`. This is what llama.cpp computes with its default `F16` cache and
-/// flash attention off; with it on, it also accumulates `p v` in `F16`, which this leaves out.
-fn attention_f16(q: &Tensor, k: &Tensor, v: &Tensor) -> Tensor {
-    let s = q.shape();
-    let (heads, kv_heads, tq, tk, d) = (s[1], k.shape()[1], s[2], k.shape()[2], s[3]);
-    let g = heads / kv_heads;
-    let group = |t: &Tensor| t.reshape(&[s[0], kv_heads, g * tq, d]);
-    // Queries sharing a key head are stacked, so the keys are not copied once per query head.
-    let q = group(&q.to_dtype(DType::F16).to_dtype(DType::F32));
-    let mut scores = &q.matmul(&k.transpose(-1, -2)) * (1.0 / (d as f32).sqrt());
-    if tq > 1 {
-        let offset = tk as i64 - tq as i64;
-        let hidden =
-            (0..g * tq * tk).map(|i| ((i % tk) as i64 > ((i / tk) % tq) as i64 + offset) as i32);
-        let mask = Tensor::from_i32(hidden.collect(), &[g * tq, tk], q.device());
-        scores = scores.masked_fill(&mask, f32::NEG_INFINITY);
-    }
-    let p = scores.softmax(-1);
-    p.to_dtype(DType::F16)
-        .matmul(v)
-        .reshape(&[s[0], heads, tq, d])
 }

@@ -4,6 +4,11 @@
 //! The prompt is read with special tokens, as llama.cpp does: `<|im_start|>` is one token.
 //!
 //! `forja-llm tokenize -m MODEL.gguf -p TEXT`
+//!
+//! `forja-llm bench -m MODEL.gguf [-p 512] [-n 128] [-r 3] [--device cpu] [--cache f16|f32]`: tokens
+//! per second reading a prompt of `-p` tokens and generating `-n`, as `llama-bench` measures them.
+
+mod bench;
 
 use forja::io::gguf::Gguf;
 use forja::{DType, Device};
@@ -99,8 +104,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let has = |name: &str| args.iter().any(|a| a == name);
     let path = flag(&["-m", "--model"]).ok_or("missing -m MODEL.gguf")?;
-    let prompt = flag(&["-p", "--prompt"]).ok_or("missing -p PROMPT")?;
+    let num = |names: &[&str], default: f64| -> Result<f64, Box<dyn std::error::Error>> {
+        Ok(flag(names)
+            .map(|v| v.parse())
+            .transpose()?
+            .unwrap_or(default))
+    };
+    let cache = match flag(&["--cache"]).as_deref() {
+        None | Some("f32") => None,
+        Some("f16") => Some(DType::F16),
+        Some(other) => return Err(format!("cache type {other}").into()),
+    };
+    let device_id = flag(&["--device"]).unwrap_or_else(|| "cpu".into());
     let gguf = Gguf::open(&path)?;
+    if command == "bench" {
+        let options = bench::Options {
+            prompt: num(&["-p"], 512.0)? as usize,
+            tokens: num(&["-n"], 128.0)? as usize,
+            rounds: num(&["-r"], 3.0)?.max(1.0) as usize,
+            cache,
+        };
+        let device = Device::open(&device_id)?;
+        bench::run(&Model::load(&gguf, &device)?, &device, &options);
+        return Ok(());
+    }
+    let prompt = flag(&["-p", "--prompt"]).ok_or("missing -p PROMPT")?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     let ids = tokenizer.encode(&prompt, true);
     match command {
@@ -116,23 +144,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "generate" | "margin" | "logprobs" => {}
         _ => {
             return Err(
-                "usage: forja-llm generate|tokenize|margin|logprobs -m MODEL.gguf -p PROMPT".into(),
+                "usage: forja-llm generate|tokenize|margin|logprobs|bench -m MODEL.gguf -p PROMPT".into(),
             );
         }
     }
-    let num = |names: &[&str], default: f64| -> Result<f64, Box<dyn std::error::Error>> {
-        Ok(flag(names)
-            .map(|v| v.parse())
-            .transpose()?
-            .unwrap_or(default))
-    };
     let n = num(&["-n"], 64.0)? as usize;
-    let device = Device::open(&flag(&["--device"]).unwrap_or_else(|| "cpu".into()))?;
-    let cache = match flag(&["--cache"]).as_deref() {
-        None | Some("f32") => None,
-        Some("f16") => Some(DType::F16),
-        Some(other) => return Err(format!("cache type {other}").into()),
-    };
+    let device = Device::open(&device_id)?;
     let mut sampler = Sampler::new(
         num(&["--temp"], 0.0)? as f32,
         num(&["--top-k"], 40.0)? as usize,
@@ -161,6 +178,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
+    session.reserve(ids.len() + n);
     if !has("--no-display-prompt") {
         print!("{prompt}");
         std::io::stdout().flush()?;
