@@ -1,0 +1,39 @@
+# forja-llm
+
+Generación de texto con modelos GGUF sobre [forja](https://github.com/AjRoAs/forja): el modelo, el tokenizador y el muestreo. forja pone lo genérico (lectura de GGUF, tablas RoPE, caché KV, atención con GQA, productos con pesos cuantizados); aquí va solo lo que es propio de un modelo de lenguaje.
+
+```sh
+cargo run --release -- generate -m Qwen3-0.6B-Q8_0.gguf -p "The capital of France is" -n 64
+cargo run --release -- generate -m model.gguf -p "..." --device cuda:0 --temp 0.7 --seed 3
+cargo run --release -- tokenize -m model.gguf -p "<|im_start|>user\nhola<|im_end|>"
+```
+
+## Qué incluye
+
+- **Modelos:** arquitecturas `qwen2`, `qwen3` y `llama` de GGUF. Biases en las proyecciones (Qwen2), RMSNorm por cabeza en `q` y `k` (Qwen3), GQA, embeddings atados. Pesos en cualquier tipo que forja lea: `f32`, `f16`, `bf16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`.
+- **Tokenizador:** BPE a nivel de byte (`tokenizer.ggml.model = gpt2`) con los pre-tokenizadores `qwen2` y `llama3`, tokens especiales y de usuario como llama.cpp.
+- **Muestreo:** greedy (`--temp 0`, por defecto) o temperatura con top-k, top-p y min-p, en el orden de llama.cpp.
+- **Caché:** `--cache f32` (por defecto) o `--cache f16`, que además redondea `q` y las probabilidades a `f16` como hace ggml con su caché por defecto.
+
+## Por qué es un crate aparte
+
+forja no lleva productos (regla 1 de su hoja de ruta). El tokenizador y el formato de chat solo sirven para texto, y el muestreo trabaja con los logits en la CPU, sin nada que pida un backend. Si transcribe-rs u otro producto necesita el tokenizador o el muestreo, puede depender de este crate.
+
+## Comparación con llama.cpp
+
+```sh
+python scripts/compare_llama.py LLAMA_DIR target/release/forja-llm MODEL.gguf [--llama-args "-fa off -ctk f32 -ctv f32"]
+python scripts/logprob_agreement.py target/release/forja-llm MODEL.gguf http://localhost:PORT1 http://localhost:PORT2
+```
+
+`compare_llama.py` genera con greedy en los dos, prompt a prompt (`scripts/prompts.py`), y compara el texto y la tokenización del prompt. Si difieren, `forja-llm margin` dice en qué token y con qué diferencia de logits. `logprob_agreement.py` mide la diferencia de log-probabilidades de los 10 tokens más probables en cada posición contra uno o varios `llama-server`, y entre ellos como referencia.
+
+Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
+
+## Límites
+
+- Solo `gpt2` (BPE de bytes). Faltan SentencePiece (`llama` en GGUF: LLaMA 2, Mistral, Gemma) y WordPiece.
+- RoPE sin YaRN ni NTK; solo escalado lineal.
+- La caché crece concatenando: copia la caché entera en cada token.
+- Sin plantillas de chat: el prompt se escribe con sus marcas (`<|im_start|>...`).
+- Un solo flujo; sin lotes de varias secuencias.

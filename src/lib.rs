@@ -1,0 +1,45 @@
+//! Text generation on forja: GGUF models of the LLaMA family, their tokenizer and sampling.
+//!
+//! forja provides the generic parts (GGUF reading, rotary tables, key/value cache, grouped-query
+//! attention); this crate adds what only language models need.
+
+pub mod model;
+pub mod sample;
+pub mod tokenizer;
+
+pub use model::{Config, Model, Session};
+pub use sample::Sampler;
+pub use tokenizer::Tokenizer;
+
+/// Generates up to `max` tokens after `prompt`, stopping at an end token, and calls `each` with
+/// every new one. Returns the generated ids.
+pub fn generate(
+    model: &Model,
+    session: &mut Session,
+    tokenizer: &Tokenizer,
+    sampler: &mut Sampler,
+    prompt: &[u32],
+    max: usize,
+    mut each: impl FnMut(u32),
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    if max == 0 || prompt.is_empty() {
+        return out;
+    }
+    forja::no_grad(|| {
+        let mut logits = model.forward(prompt, session);
+        loop {
+            let id = sampler.sample(&logits.to_vec());
+            if tokenizer.is_end(id) {
+                break;
+            }
+            out.push(id);
+            each(id);
+            if out.len() == max {
+                break;
+            }
+            logits = model.forward(&[id], session);
+        }
+    });
+    out
+}

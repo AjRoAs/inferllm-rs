@@ -1,0 +1,210 @@
+//! `forja-llm generate -m MODEL.gguf -p PROMPT [-n 64] [--device cpu] [--temp 0] [--top-k 40]
+//! [--top-p 0.95] [--min-p 0.05] [--seed 1] [--cache f16|f32] [--ids] [--no-display-prompt]`
+//!
+//! The prompt is read with special tokens, as llama.cpp does: `<|im_start|>` is one token.
+//!
+//! `forja-llm tokenize -m MODEL.gguf -p TEXT`
+
+use forja::io::gguf::Gguf;
+use forja::{DType, Device};
+use forja_llm::{Model, Sampler, Tokenizer, generate};
+use std::io::Write;
+use std::time::Instant;
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// Feeds a reference continuation, such as llama.cpp's greedy text, token by token and reports
+/// the first token where this model's greedy choice differs, with both logits: a gap far below
+/// the spread of the logits means the two implementations are at a tie, not that one is wrong.
+fn margin(
+    model: &Model,
+    session: &mut forja_llm::Session,
+    tokenizer: &Tokenizer,
+    prompt: &[u32],
+    text: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let reference = tokenizer.encode_raw(text, false);
+    let piece = |id: u32| format!("{:?}", String::from_utf8_lossy(&tokenizer.bytes(id, true)));
+    forja::no_grad(|| {
+        let mut logits = model.forward(prompt, session).to_vec();
+        for (i, &want) in reference.iter().enumerate() {
+            let got = forja_llm::sample::argmax(&logits);
+            if got != want {
+                let (lo, hi) = logits
+                    .iter()
+                    .fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+                println!(
+                    "token {i}: forja {} {:.4}, reference {} {:.4}, gap {:.4} of a logit range of {:.1}",
+                    piece(got),
+                    logits[got as usize],
+                    piece(want),
+                    logits[want as usize],
+                    logits[got as usize] - logits[want as usize],
+                    hi - lo
+                );
+                return;
+            }
+            logits = model.forward(&[want], session).to_vec();
+        }
+        println!(
+            "same greedy choice for all {} reference tokens",
+            reference.len()
+        );
+    });
+    Ok(())
+}
+
+/// Prints, for the prompt and then after each reference token, one line with the log
+/// probabilities of the `k` most likely next tokens: `id:logprob id:logprob ...`.
+fn logprobs(
+    model: &Model,
+    session: &mut forja_llm::Session,
+    tokenizer: &Tokenizer,
+    prompt: &[u32],
+    text: &str,
+    k: usize,
+) {
+    let reference = tokenizer.encode_raw(text, false);
+    forja::no_grad(|| {
+        let mut logits = model.forward(prompt, session);
+        for i in 0..=reference.len() {
+            let lp = logits.log_softmax(-1).to_vec();
+            let mut order: Vec<usize> = (0..lp.len()).collect();
+            order.sort_by(|&a, &b| lp[b].total_cmp(&lp[a]));
+            let line: Vec<String> = order[..k]
+                .iter()
+                .map(|&j| format!("{j}:{:.6}", lp[j]))
+                .collect();
+            println!("{}", line.join(" "));
+            if let Some(&next) = reference.get(i) {
+                logits = model.forward(&[next], session);
+            }
+        }
+    });
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = args.first().map(String::as_str).unwrap_or("");
+    let flag = |names: &[&str]| {
+        args.iter()
+            .position(|a| names.contains(&a.as_str()))
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let has = |name: &str| args.iter().any(|a| a == name);
+    let path = flag(&["-m", "--model"]).ok_or("missing -m MODEL.gguf")?;
+    let prompt = flag(&["-p", "--prompt"]).ok_or("missing -p PROMPT")?;
+    let gguf = Gguf::open(&path)?;
+    let tokenizer = Tokenizer::from_gguf(&gguf)?;
+    let ids = tokenizer.encode(&prompt, true);
+    match command {
+        "tokenize" => {
+            for id in ids {
+                println!(
+                    "{id:>7} -> {:?}",
+                    String::from_utf8_lossy(&tokenizer.bytes(id, true))
+                );
+            }
+            return Ok(());
+        }
+        "generate" | "margin" | "logprobs" => {}
+        _ => {
+            return Err(
+                "usage: forja-llm generate|tokenize|margin|logprobs -m MODEL.gguf -p PROMPT".into(),
+            );
+        }
+    }
+    let num = |names: &[&str], default: f64| -> Result<f64, Box<dyn std::error::Error>> {
+        Ok(flag(names)
+            .map(|v| v.parse())
+            .transpose()?
+            .unwrap_or(default))
+    };
+    let n = num(&["-n"], 64.0)? as usize;
+    let device = Device::open(&flag(&["--device"]).unwrap_or_else(|| "cpu".into()))?;
+    let cache = match flag(&["--cache"]).as_deref() {
+        None | Some("f32") => None,
+        Some("f16") => Some(DType::F16),
+        Some(other) => return Err(format!("cache type {other}").into()),
+    };
+    let mut sampler = Sampler::new(
+        num(&["--temp"], 0.0)? as f32,
+        num(&["--top-k"], 40.0)? as usize,
+        num(&["--top-p"], 0.95)? as f32,
+        num(&["--min-p"], 0.05)? as f32,
+        num(&["--seed"], 1.0)? as u64,
+    );
+
+    let t0 = Instant::now();
+    let model = Model::load(&gguf, &device)?;
+    let loaded = t0.elapsed();
+    let mut session = model.session(cache);
+    if command == "margin" {
+        let text = flag(&["--ref"]).ok_or("margin needs --ref TEXT, the reference continuation")?;
+        return margin(&model, &mut session, &tokenizer, &ids, &text);
+    }
+    if command == "logprobs" {
+        let text = flag(&["--ref"]).unwrap_or_default();
+        logprobs(
+            &model,
+            &mut session,
+            &tokenizer,
+            &ids,
+            &text,
+            num(&["-k"], 10.0)? as usize,
+        );
+        return Ok(());
+    }
+    if !has("--no-display-prompt") {
+        print!("{prompt}");
+        std::io::stdout().flush()?;
+    }
+    // Tokens can end in the middle of a character: print whole characters only.
+    let mut pending = Vec::new();
+    let mut first = None;
+    let t1 = Instant::now();
+    let out = generate(
+        &model,
+        &mut session,
+        &tokenizer,
+        &mut sampler,
+        &ids,
+        n,
+        |id| {
+            first.get_or_insert_with(|| t1.elapsed());
+            pending.extend(tokenizer.bytes(id, false));
+            let valid = match std::str::from_utf8(&pending) {
+                Ok(_) => pending.len(),
+                Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                Err(_) => pending.len(),
+            };
+            print!("{}", String::from_utf8_lossy(&pending[..valid]));
+            let _ = std::io::stdout().flush();
+            pending.drain(..valid);
+        },
+    );
+    println!("{}", String::from_utf8_lossy(&pending));
+    let total = t1.elapsed();
+    let first = first.unwrap_or(total);
+    let rest = out.len().saturating_sub(1).max(1);
+    eprintln!(
+        "{}: load {:.2} s, prompt {} tokens in {:.0} ms, {} tokens at {:.1} tokens/s",
+        device.name(),
+        loaded.as_secs_f64(),
+        ids.len(),
+        first.as_secs_f64() * 1e3,
+        out.len(),
+        rest as f64 / (total - first).as_secs_f64().max(1e-9),
+    );
+    if has("--ids") {
+        eprintln!("prompt ids: {ids:?}");
+        eprintln!("generated ids: {out:?}");
+    }
+    Ok(())
+}

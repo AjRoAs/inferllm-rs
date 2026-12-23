@@ -1,0 +1,16 @@
+[package]
+name = "forja-llm"
+version = "0.1.0"
+edition = "2024"
+description = "Text generation with GGUF language models on forja"
+
+[dependencies]
+forja = { path = "../forja" }
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+opt-level = 1
