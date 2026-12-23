@@ -1,7 +1,7 @@
-//! `forja-llm bench`: the two measurements of `llama-bench`, reading a prompt and generating.
+//! `inferllm-rs bench`: the two measurements of `llama-bench`, reading a prompt and generating.
 
 use forja::{DType, Device};
-use forja_llm::Model;
+use inferllm_rs::Model;
 use std::time::Instant;
 
 pub struct Options {

@@ -1,6 +1,6 @@
 """How close forja's next-token log probabilities are to llama.cpp's, position by position.
 
-Usage: python scripts/logprob_agreement.py FORJA_LLM MODEL.gguf URL [URL ...] [-n 64] [--device cpu]
+Usage: python scripts/logprob_agreement.py INFERLLM MODEL.gguf URL [URL ...] [-n 64] [--device cpu]
 
 Each URL is a running llama-server for MODEL (for example one started with
 `-dev none -ngl 0 -fa off -ctk f32 -ctv f32` and one with the defaults). The first one writes

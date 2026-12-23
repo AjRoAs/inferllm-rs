@@ -3,7 +3,7 @@
 //! found the same 128 tokens of text and the same prompt tokens. The models are large, so these
 //! tests only run when asked:
 //!
-//! `FORJA_LLM_MODELS=DIR cargo test --release -- --ignored`
+//! `INFERLLM_MODELS=DIR cargo test --release -- --ignored`
 //!
 //! DIR holds the `f32` copies that `cargo run --release --example widen` writes from the `Q8_0`
 //! files of Qwen/Qwen3-0.6B-GGUF, Qwen/Qwen2.5-0.5B-Instruct-GGUF and
@@ -11,10 +11,10 @@
 
 use forja::Device;
 use forja::io::gguf::Gguf;
-use forja_llm::{Model, Sampler, Tokenizer, generate};
+use inferllm_rs::{Model, Sampler, Tokenizer, generate};
 
 fn run(file: &str, prompt: &str, want_prompt: &[u32], want: &[u32]) {
-    let dir = std::env::var("FORJA_LLM_MODELS").expect("FORJA_LLM_MODELS is not set");
+    let dir = std::env::var("INFERLLM_MODELS").expect("INFERLLM_MODELS is not set");
     let device =
         Device::open(&std::env::var("FORJA_TEST_DEVICE").unwrap_or_else(|_| "cpu".into())).unwrap();
     let g = Gguf::open(format!("{dir}/{file}")).unwrap();
@@ -38,7 +38,7 @@ fn run(file: &str, prompt: &str, want_prompt: &[u32], want: &[u32]) {
 const PROMPT: &str = "The capital of France is";
 
 #[test]
-#[ignore = "needs FORJA_LLM_MODELS"]
+#[ignore = "needs INFERLLM_MODELS"]
 fn qwen3_matches_llama_cpp() {
     run(
         "Qwen3-0.6B-F32.gguf",
@@ -52,7 +52,7 @@ fn qwen3_matches_llama_cpp() {
 }
 
 #[test]
-#[ignore = "needs FORJA_LLM_MODELS"]
+#[ignore = "needs INFERLLM_MODELS"]
 fn qwen2_matches_llama_cpp() {
     run(
         "qwen2.5-0.5b-instruct-F32.gguf",
@@ -66,7 +66,7 @@ fn qwen2_matches_llama_cpp() {
 }
 
 #[test]
-#[ignore = "needs FORJA_LLM_MODELS"]
+#[ignore = "needs INFERLLM_MODELS"]
 fn llama3_matches_llama_cpp() {
     run(
         "Llama-3.2-1B-Instruct-F32.gguf",

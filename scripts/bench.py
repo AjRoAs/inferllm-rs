@@ -1,12 +1,12 @@
-"""Speed and peak memory of forja-llm and llama.cpp, taking turns in every round.
+"""Speed and peak memory of inferllm-rs and llama.cpp, taking turns in every round.
 
-    python scripts/bench.py LLAMA_DIR FORJA_LLM MODEL... [--devices cpu cuda:0] [--rounds 3] [--wait 600] [--threads 4]
+    python scripts/bench.py LLAMA_DIR INFERLLM MODEL... [--devices cpu cuda:0] [--rounds 3] [--wait 600] [--threads 4]
 
-Every measurement is a process of its own (`forja-llm bench` and `llama-bench`), which reads a prompt
+Every measurement is a process of its own (`inferllm-rs bench` and `llama-bench`), which reads a prompt
 of 512 tokens and generates 128. The tables give the median of the rounds and the ratio, the median
 of the ratios within each round: other programs slow both down, so only numbers of one round can be
 compared. Each row of rounds ends with the cores that other programs kept busy meanwhile, for
-forja-llm and for llama.cpp. With `--wait`, every measurement first waits up to that many seconds for
+inferllm-rs and for llama.cpp. With `--wait`, every measurement first waits up to that many seconds for
 others to use less than one core. If that never happens, `--threads` gives both programs as many
 threads as there are free cores: with more, llama.cpp loses most of its speed waiting for the thread
 that has no core. Host memory is the peak resident size, with the pages of the model
@@ -113,9 +113,9 @@ def main():
     a.add_argument("--rounds", type=int, default=3)
     a.add_argument("--wait", type=float, default=0, help="seconds to wait for a quiet machine")
     a.add_argument("--threads", type=int, default=0, help="of both programs; 0 leaves their defaults")
-    a.add_argument("--cache", default="f32", choices=["f32", "f16"], help="of forja-llm")
+    a.add_argument("--cache", default="f32", choices=["f32", "f16"], help="of inferllm-rs")
     a = a.parse_args()
-    print("| model | device | | forja-llm | llama.cpp | ratio |\n|---|---|---|---|---|---|", flush=True)
+    print("| model | device | | inferllm-rs | llama.cpp | ratio |\n|---|---|---|---|---|---|", flush=True)
     for model in a.models:
         for device in a.devices:
             us, them = [], []

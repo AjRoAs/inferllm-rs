@@ -1,7 +1,7 @@
 #!/bin/sh
 # logprob_agreement.py for each Q8_0 model: forja against llama-server with an f32 cache and
 # flash attention off, llama-server with its defaults, and the float64 reference.
-# Usage: scripts/agreement_all.sh LLAMA_DIR FORJA_LLM MODELS_DIR OUT [N]
+# Usage: scripts/agreement_all.sh LLAMA_DIR INFERLLM MODELS_DIR OUT [N]
 L=$1; B=$2; M=$3; OUT=$4; N=${5:-48}
 PY=${PYTHON:-python3}
 mkdir -p "$OUT"

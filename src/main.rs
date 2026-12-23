@@ -1,18 +1,18 @@
-//! `forja-llm generate -m MODEL.gguf -p PROMPT [-n 64] [--device cpu] [--temp 0] [--top-k 40]
+//! `inferllm-rs generate -m MODEL.gguf -p PROMPT [-n 64] [--device cpu] [--temp 0] [--top-k 40]
 //! [--top-p 0.95] [--min-p 0.05] [--seed 1] [--cache f16|f32] [--ids] [--no-display-prompt]`
 //!
 //! The prompt is read with special tokens, as llama.cpp does: `<|im_start|>` is one token.
 //!
-//! `forja-llm tokenize -m MODEL.gguf -p TEXT`
+//! `inferllm-rs tokenize -m MODEL.gguf -p TEXT`
 //!
-//! `forja-llm bench -m MODEL.gguf [-p 512] [-n 128] [-r 3] [--device cpu] [--cache f16|f32]`: tokens
+//! `inferllm-rs bench -m MODEL.gguf [-p 512] [-n 128] [-r 3] [--device cpu] [--cache f16|f32]`: tokens
 //! per second reading a prompt of `-p` tokens and generating `-n`, as `llama-bench` measures them.
 
 mod bench;
 
 use forja::io::gguf::Gguf;
 use forja::{DType, Device};
-use forja_llm::{Model, Sampler, Tokenizer, generate};
+use inferllm_rs::{Model, Sampler, Tokenizer, generate};
 use std::io::Write;
 use std::time::Instant;
 
@@ -28,7 +28,7 @@ fn main() {
 /// the spread of the logits means the two implementations are at a tie, not that one is wrong.
 fn margin(
     model: &Model,
-    session: &mut forja_llm::Session,
+    session: &mut inferllm_rs::Session,
     tokenizer: &Tokenizer,
     prompt: &[u32],
     text: &str,
@@ -38,7 +38,7 @@ fn margin(
     forja::no_grad(|| {
         let mut logits = model.forward(prompt, session).to_vec();
         for (i, &want) in reference.iter().enumerate() {
-            let got = forja_llm::sample::argmax(&logits);
+            let got = inferllm_rs::sample::argmax(&logits);
             if got != want {
                 let (lo, hi) = logits
                     .iter()
@@ -68,7 +68,7 @@ fn margin(
 /// probabilities of the `k` most likely next tokens: `id:logprob id:logprob ...`.
 fn logprobs(
     model: &Model,
-    session: &mut forja_llm::Session,
+    session: &mut inferllm_rs::Session,
     tokenizer: &Tokenizer,
     prompt: &[u32],
     text: &str,
@@ -144,7 +144,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "generate" | "margin" | "logprobs" => {}
         _ => {
             return Err(
-                "usage: forja-llm generate|tokenize|margin|logprobs|bench -m MODEL.gguf -p PROMPT".into(),
+                "usage: inferllm-rs generate|tokenize|margin|logprobs|bench -m MODEL.gguf -p PROMPT".into(),
             );
         }
     }

@@ -1,5 +1,5 @@
 [package]
-name = "forja-llm"
+name = "inferllm-rs"
 version = "0.1.0"
 edition = "2024"
 description = "Text generation with GGUF language models on forja"

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Decode speed of forja-llm and llama.cpp, interleaved in each round so both see the same load.
-# Usage: scripts/speed.sh LLAMA_DIR FORJA_LLM MODEL [ROUNDS] [N] [FORJA_DEVICES] [LLAMA_DEVICES]
+# Decode speed of inferllm-rs and llama.cpp, interleaved in each round so both see the same load.
+# Usage: scripts/speed.sh LLAMA_DIR INFERLLM MODEL [ROUNDS] [N] [FORJA_DEVICES] [LLAMA_DEVICES]
 # Devices are space-separated lists: forja ids (cpu cuda:0 ...) and llama.cpp ones (none CUDA0 ...).
 L=$1; B=$2; M=$3; ROUNDS=${4:-2}; N=${5:-128}
 FD=${6:-cpu}; LD=${7:-none}

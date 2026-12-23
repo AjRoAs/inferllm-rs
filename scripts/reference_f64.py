@@ -1,9 +1,9 @@
-"""Exact reference for qwen2, qwen3 and llama GGUF models: the same graph as forja-llm in float64,
+"""Exact reference for qwen2, qwen3 and llama GGUF models: the same graph as inferllm-rs in float64,
 with the stored weights dequantized by gguf-py and nothing else rounded.
 
 Usage (as a module): logprobs(model_path, tokens, positions_from, k=10)
 returns, for every position from `positions_from` on, a dict {token id: log probability} of the
-k most likely next tokens, as llama-server and `forja-llm logprobs` print them.
+k most likely next tokens, as llama-server and `inferllm-rs logprobs` print them.
 """
 
 import numpy as np

@@ -1,4 +1,4 @@
-# forja-llm
+# inferllm-rs
 
 Generación de texto con modelos GGUF sobre [forja](https://github.com/AjRoAs/forja): el modelo, el tokenizador y el muestreo. forja pone lo genérico (lectura de GGUF, tablas RoPE, caché KV, atención con GQA, productos con pesos cuantizados); aquí va solo lo que es propio de un modelo de lenguaje.
 
@@ -15,7 +15,7 @@ cargo run --release -- tokenize -m model.gguf -p "<|im_start|>user\nhola<|im_end
 - **Muestreo:** greedy (`--temp 0`, por defecto) o temperatura con top-k, top-p y min-p, en el orden de llama.cpp.
 - **Caché:** `--cache f32` (por defecto) o `--cache f16`, que ocupa la mitad. Cada token se escribe en su sitio, sin copiar los anteriores. Solo las claves y los valores se redondean a `f16`; ggml, sin flash attention, redondea también `q` y las probabilidades.
 - **Prompts largos:** pasan por las capas en partes de 512 tokens, como en llama.cpp.
-- **Medir:** `forja-llm bench -m MODEL.gguf [-p 512] [-n 128] [--device cuda:0]` da tokens por segundo y memoria máxima, como `llama-bench`. `scripts/bench.py` los alterna con llama.cpp en cada ronda.
+- **Medir:** `inferllm-rs bench -m MODEL.gguf [-p 512] [-n 128] [--device cuda:0]` da tokens por segundo y memoria máxima, como `llama-bench`. `scripts/bench.py` los alterna con llama.cpp en cada ronda.
 
 ## Por qué es un crate aparte
 
@@ -24,11 +24,11 @@ forja no lleva productos (regla 1 de su hoja de ruta). El tokenizador y el forma
 ## Comparación con llama.cpp
 
 ```sh
-python scripts/compare_llama.py LLAMA_DIR target/release/forja-llm MODEL.gguf [--llama-args "-fa off -ctk f32 -ctv f32"]
-python scripts/logprob_agreement.py target/release/forja-llm MODEL.gguf http://localhost:PORT1 http://localhost:PORT2
+python scripts/compare_llama.py LLAMA_DIR target/release/inferllm-rs MODEL.gguf [--llama-args "-fa off -ctk f32 -ctv f32"]
+python scripts/logprob_agreement.py target/release/inferllm-rs MODEL.gguf http://localhost:PORT1 http://localhost:PORT2
 ```
 
-`compare_llama.py` genera con greedy en los dos, prompt a prompt (`scripts/prompts.py`), y compara el texto y la tokenización del prompt. Si difieren, `forja-llm margin` dice en qué token y con qué diferencia de logits. `logprob_agreement.py` mide la diferencia de log-probabilidades de los 10 tokens más probables en cada posición contra uno o varios `llama-server`, y entre ellos como referencia.
+`compare_llama.py` genera con greedy en los dos, prompt a prompt (`scripts/prompts.py`), y compara el texto y la tokenización del prompt. Si difieren, `inferllm-rs margin` dice en qué token y con qué diferencia de logits. `logprob_agreement.py` mide la diferencia de log-probabilidades de los 10 tokens más probables en cada posición contra uno o varios `llama-server`, y entre ellos como referencia.
 
 Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 

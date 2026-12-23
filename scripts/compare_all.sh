@@ -1,6 +1,6 @@
 #!/bin/sh
 # Every comparison of docs/RESULTADOS.md, one file per run in OUT.
-# Usage: scripts/compare_all.sh LLAMA_DIR FORJA_LLM MODELS_DIR OUT [DEVICE]
+# Usage: scripts/compare_all.sh LLAMA_DIR INFERLLM MODELS_DIR OUT [DEVICE]
 L=$1; B=$2; M=$3; OUT=$4; DEV=${5:-cpu}
 PY=${PYTHON:-python3}
 mkdir -p "$OUT"
