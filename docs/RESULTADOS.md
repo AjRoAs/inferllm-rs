@@ -1,6 +1,6 @@
 # Resultados
 
-**Referencia:** transformers 5.27.1 con PyTorch 2.16.0, en `f32`, con la configuración de cada modelo (4 haces). **Textos:** FLORES-200 `devtest`, 1012 líneas por idioma. Medido el 23-12-2026 con forja `52d62d0`.
+**Referencia:** transformers 5.27.1 con PyTorch 2.16.0, en `f32`, con la configuración de cada modelo (4 haces). **Textos:** FLORES-200 `devtest`, 1012 líneas por idioma. Medido el 23-12-2026. La identidad de las 200 frases en CPU y CUDA se comprobó con forja `7f7223e`; el resto, con versiones de `main` del mismo día.
 
 ## Misma traducción que transformers
 
