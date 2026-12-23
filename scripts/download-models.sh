@@ -17,7 +17,6 @@ for model in "$@"; do
     opus-mt-es-en) rev=c96e2c5399ebfae4fc43d9669556b9afa74bb69d ;;
     opus-mt-en-es) rev=5bc4493d463cf000c1f0b50f8d56886a392ed4ab ;;
     opus-mt-tc-big-en-es) rev=8f4d4924189681076e9c642b2fd85278d793fd4d ;;
-    opus-mt-tc-big-cat_oci_spa-en) rev=bf61da0ad53492bb780ec0b2c52981b9c95332e9 ;;
     *) echo "modelo desconocido: $model" >&2; exit 1 ;;
     esac
     mkdir -p "$dir/$model"

@@ -12,13 +12,6 @@ d67ee971854b4c166da1cc281b58fbdc8596e0412441ef71fb0d422263230e0a  opus-mt-es-en/
 e236ee6d866b635c0142114f8647f39831f9d92534aa2aad75c942f6a78ad0e3  opus-mt-es-en/source.spm
 4dd547c24816a335e7b0b2e63376a8f1b3cbfc671eda5ab808dd44fdadaa8791  opus-mt-es-en/target.spm
 257f346d7a6b2ecceafcca8ba05648ce2fd68dfaf105fb0e913dca7198f3f6d5  opus-mt-es-en/vocab.json
-20bcf8051922fc896a1daed645a2d3a0790cc6fbc69a1ee6833c758ea8a2c679  opus-mt-tc-big-cat_oci_spa-en/config.json
-df26d6b6267aee9f16f8be224304864e6605a1e851f18ac14099016b8f9f26d9  opus-mt-tc-big-cat_oci_spa-en/generation_config.json
-cbd1e70a9eb5ec95aaf1407319e91acfbe0e1b0d5f7855b3e4f3cfd2422ba7e3  opus-mt-tc-big-cat_oci_spa-en/pytorch_model.bin
-b0191805e0fd4d8727148c199f9ecf93c478744500a982cde57aca34a8b9e608  opus-mt-tc-big-cat_oci_spa-en/README.md
-0a23783d3c79054e9033fa55aaaeeeb6513cf712063ea87b4eeff5014ee49134  opus-mt-tc-big-cat_oci_spa-en/source.spm
-e8ba58a95c4029a5c5a16c43f6784ee30fe197a1766bf2dbacc9f9b255f9361e  opus-mt-tc-big-cat_oci_spa-en/target.spm
-8ca07a99593025777e3d72bac2fbc8fecc225c47c9c085c1b87cc7da7246ccd1  opus-mt-tc-big-cat_oci_spa-en/vocab.json
 40cf2a78774927cd8374514a73c96a3fc2285748fae1bcdfe197e1dc1cc54692  opus-mt-tc-big-en-es/config.json
 8f8c2aeb22e87bcb1ea19cb206f4d9341d178574ab41778ab104ee7cf8db8379  opus-mt-tc-big-en-es/generation_config.json
 7e9663220a2835f22013d5fdc65cbc10e7449f91331839f630fa81b38fe3af1e  opus-mt-tc-big-en-es/pytorch_model.bin

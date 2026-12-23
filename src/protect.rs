@@ -23,6 +23,9 @@ fn pattern() -> &'static Regex {
             r"%(?:[0-9]+\$)?[0-9.]*(?:l?[sdiufxX]|@)",
             r"[@#][A-Za-z0-9_\u{00C0}-\u{024F}]+",
             &format!(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(?:{ENDINGS})\b(?:/[^\s<>]*)?"),
+            // SentencePiece reads `29¾` as `293⁄4` and `10²` as `102`.
+            r"(?:[0-9][0-9.,]*)?[\u{BC}-\u{BE}\u{2150}-\u{215E}]",
+            r"(?:[0-9][0-9.,]*|[A-Za-z]{1,3})[\u{B2}\u{B3}\u{B9}\u{2070}-\u{2079}\u{207B}]+",
             r"[^\s™®©]+[™®©]",
         ];
         Regex::new(&parts.join("|")).unwrap()
@@ -159,6 +162,7 @@ mod tests {
             ("@ana y #TraducciónLibre, el #1", &["@ana", "#TraducciónLibre"]),
             ("Abra config.json o example.com/a. Fin.Luego EE.UU. fue", &["config.json", "example.com/a"]),
             ("Con Kleenex® y Lego™.", &["Kleenex®", "Lego™"]),
+            ("Mide 29¾ por 1.024½, ½ taza, 10² km², 5·10⁻³ m³.", &["29¾", "1.024½", "½", "10²", "km²", "10⁻³", "m³"]),
         ] {
             assert_eq!(found(text, &[]), want, "{text}");
         }

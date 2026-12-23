@@ -173,11 +173,18 @@ fn in_words(number: &Value, output: &str, language: Language) -> bool {
     };
     let Value::Quantity(whole, fraction) = number else { return false };
     let n = if whole.is_empty() { Some(0) } else { whole.parse::<usize>().ok() };
-    let words = n.filter(|_| fraction.is_empty()).and_then(|n| table.get(n));
-    words.is_some_and(|words| {
-        let output = output.to_lowercase();
-        output.split(|c: char| !c.is_alphanumeric()).any(|w| words.contains(&w))
-    })
+    let Some(n) = n.filter(|_| fraction.is_empty()) else { return false };
+    let words = || output.split(|c: char| !c.is_alphanumeric());
+    // Centuries: `17th` and `XVII`, `1800s` and `XIX`.
+    let century = if n >= 1000 && n.is_multiple_of(100) { n / 100 + 1 } else { n };
+    roman(century).is_some_and(|r| words().any(|w| w == r))
+        || table.get(n).is_some_and(|table| words().any(|w| table.contains(&w.to_lowercase().as_str())))
+}
+
+/// Roman numerals up to 30: above, some are common letters or words.
+fn roman(n: usize) -> Option<String> {
+    let ones = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX"];
+    (1..=30).contains(&n).then(|| "X".repeat(n / 10) + ones[n % 10])
 }
 
 /// Different ways to say the same: `1990s` and `años 90`, `2 billion` and `2000 millones`, 15:30
@@ -238,13 +245,37 @@ pub(crate) fn check(source: &str, from: Language, output: &str, to: Language) ->
     settle(&|n, m| value(&n.text, from) == value(&m.text, to));
     settle(&|n, m| equivalent(&value(&n.text, from), &value(&m.text, to), output));
     wanted.retain(|n| !in_words(&value(&n.text, from), output, to));
+    extra.retain(|m| !in_words(&value(&m.text, to), source, from));
     Check { missing: wanted, extra }
 }
 
+/// Whether one looks like a wrong copy of the other: the same digits in another order, or at most
+/// half of them changed. `37` and `17` do; `5` and `1998` do not.
+fn alike(a: &str, b: &str) -> bool {
+    let digits = |s: &str| s.bytes().filter(u8::is_ascii_digit).collect::<Vec<u8>>();
+    let (a, b) = (digits(a), digits(b));
+    let sorted = |v: &[u8]| {
+        let mut v = v.to_vec();
+        v.sort_unstable();
+        v
+    };
+    // Edit distance.
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.iter().enumerate() {
+            let change = corner + (x != y) as usize;
+            corner = row[j + 1];
+            row[j + 1] = change.min(row[j] + 1).min(corner + 1);
+        }
+    }
+    sorted(&a) == sorted(&b) || 2 * row[b.len()] <= a.len().max(b.len())
+}
+
 /// Replaces the wrong numbers of a translation with those that it lacks, in order, when there are
-/// as many of both. `None` if it cannot tell which is which.
+/// as many of both and they look alike. `None` if it cannot tell which is which.
 pub(crate) fn repair(output: &str, c: &Check, from: Language, to: Language) -> Option<String> {
-    if c.missing.len() != c.extra.len() {
+    if c.missing.len() != c.extra.len() || !c.missing.iter().zip(&c.extra).all(|(n, m)| alike(&n.text, &m.text)) {
         return None;
     }
     let mut out = output.to_string();
@@ -296,6 +327,17 @@ mod tests {
     }
 
     #[test]
+    fn centuries() {
+        for (en, es) in [
+            ("between the 10th - 11th centuries and the 14th century", "entre los siglos X y XI y el siglo XIV"),
+            ("since the 1800s", "desde el siglo XIX"),
+            ("in the 20th century", "en el siglo XX"),
+        ] {
+            assert_eq!(check(en, English, es, Spanish), Check::default());
+        }
+    }
+
+    #[test]
     fn changed_numbers() {
         for (es, en, fixed) in [
             ("Son 1.234 casas", "They are 1.234 houses", "They are 1,234 houses"),
@@ -310,6 +352,12 @@ mod tests {
             assert!(!c.missing.is_empty());
             assert_eq!(check(es, Spanish, fixed, English), Check::default());
         }
+        // Not a wrong copy: only a warning.
+        let en = "In 1998 there were ships";
+        assert_eq!(repair(en, &check("Hubo 5 barcos", Spanish, en, English), Spanish, English), None);
+        let en = "In the 17th century ships came";
+        let c = check("En el siglo XVII llegaron 37 barcos", Spanish, en, English);
+        assert_eq!((c.missing.len(), c.extra.len(), repair(en, &c, Spanish, English)), (1, 0, None));
         let c = check("Tiene 37 gatos", Spanish, "He has cats", English);
         assert_eq!((c.missing.len(), repair("He has cats", &c, Spanish, English)), (1, None));
     }

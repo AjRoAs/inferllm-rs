@@ -1,7 +1,9 @@
-//! `parity MODEL REFERENCE.jsonl [--device cpu] [--batch 8] [--limit N] [--out FILE] [--fast]`
+//! `parity MODEL REFERENCE.jsonl [--device cpu] [--batch 8] [--limit N] [--out FILE] [--fast]
+//! [--one-by-one]`
 //!
 //! Translates the sources of a file made by scripts/reference.py and compares source tokens,
-//! generated tokens, score and text with the reference. `--out` writes one translation per line.
+//! generated tokens, score and text with the reference. `--one-by-one` waits for
+//! each sentence before the next. `--out` writes one translation per line.
 
 use std::path::Path;
 use std::time::Instant;
@@ -31,7 +33,11 @@ fn main() {
     t.hypotheses(&sources[..sources.len().min(2)]).unwrap();
     let warm = warm.elapsed();
     let start = Instant::now();
-    let all = t.hypotheses(&sources).unwrap();
+    let all = if args.iter().any(|a| a == "--one-by-one") {
+        sources.iter().flat_map(|s| t.hypotheses(std::slice::from_ref(s)).unwrap()).collect()
+    } else {
+        t.hypotheses(&sources).unwrap()
+    };
     let spent = start.elapsed().as_secs_f64();
 
     let (mut same_input, mut same_tokens, mut same_text, mut worst) = (0, 0, 0, 0f64);

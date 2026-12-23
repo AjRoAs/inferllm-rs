@@ -25,6 +25,9 @@ theirs() {
 }
 for round in $(seq "$rounds"); do
     echo "vuelta $round, $threads hilos, $count frases"
+    # Con --batch 1 translate-rs reparte las frases entre los hilos; así no.
+    ours "translate-rs cpu una a una" --one-by-one
+    ours "translate-rs cpu una a una --fast" --one-by-one --fast
     for batch in 1 8; do
         ours "translate-rs cpu lote $batch" --batch $batch
         theirs "transformers cpu lote $batch" --batch $batch
