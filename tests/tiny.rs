@@ -2,9 +2,9 @@
 //! CPU and on every GPU that is visible. `TRANSLATE_RS_TEST_DEVICES=cpu,cuda:0` chooses others;
 //! one that does not open is a failure.
 
-use forja::Device;
+use forja::{DType, Device, Setup};
 use std::path::PathBuf;
-use translate_rs::{Language, Options, Precision, Protector, Translator};
+use translate_rs::{Language, Options, Protector, Translator};
 
 fn devices() -> Vec<Device> {
     let ids: Vec<String> = match std::env::var("TRANSLATE_RS_TEST_DEVICES") {
@@ -16,9 +16,9 @@ fn devices() -> Vec<Device> {
     ids.iter().map(|id| Device::open(id).unwrap_or_else(|e| panic!("{id}: {e}"))).collect()
 }
 
-fn open(name: &str, device: &Device, precision: Precision) -> Translator {
+fn open(name: &str, setup: &Setup) -> Translator {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
-    Translator::open(&dir, Language::Spanish, Language::English, device, precision).unwrap()
+    Translator::open(&dir, Language::Spanish, Language::English, setup).unwrap()
 }
 
 type Case = (String, Vec<u32>, Vec<(Vec<u32>, f32)>, String);
@@ -43,7 +43,7 @@ fn cases(name: &str) -> Vec<Case> {
 fn same_beams_as_transformers() {
     for device in devices() {
         for name in ["tiny-a", "tiny-b"] {
-            let mut t = open(name, &device, Precision::Full);
+            let mut t = open(name, &Setup::new(&device));
             let cases = cases(name);
             let sources: Vec<Vec<u32>> = cases.iter().map(|c| t.encode(&c.0)).collect();
             for (source, c) in sources.iter().zip(&cases) {
@@ -69,7 +69,9 @@ fn same_beams_as_transformers() {
 /// A model that writes nonsense loses every mark, and even so the text keeps what it must.
 #[test]
 fn documents_keep_their_parts() {
-    let t = open("tiny-a", &Device::cpu(), Precision::Q8);
+    let mut setup = Setup::default();
+    setup.recipe = setup.recipe.quantize(DType::Q8_0).unwrap();
+    let t = open("tiny-a", &setup);
     let text = "# Título\r\n\r\n  - Ver https://example.com/a?b=1.234,5 y escriba a ana@example.org, gracias.\n\
                 \t1. Hola {nombre}. Otra frase.\n\n\n<p>Un <b>texto</b></p>\n```\nlet x = 1;\n```\n1.234,56 | --- \n   \n";
     let out = t.translate(text, &Options::default()).unwrap().text;
@@ -97,7 +99,7 @@ fn documents_keep_their_parts() {
 
 #[test]
 fn odd_texts() {
-    let t = open("tiny-b", &Device::cpu(), Precision::Full);
+    let t = open("tiny-b", &Setup::default());
     let same = |s: &str| assert_eq!(t.translate(s, &Options::default()).unwrap().text, s);
     ["", "\n", " \r\n\r\n", "...", "¿?", "1998", "😀", "https://example.com", "```\nsin cerrar"]
         .iter()
@@ -131,7 +133,7 @@ fn damaged_models() {
                 1 => std::fs::write(&path, b"{}").unwrap(),
                 _ => std::fs::remove_file(&path).unwrap(),
             }
-            let opened = Translator::open(&dir, Language::Other, Language::Other, &Device::cpu(), Precision::Full);
+            let opened = Translator::open(&dir, Language::Other, Language::Other, &Setup::default());
             // Without generation settings those of config.json are used, if they are there.
             assert!(opened.is_err() || i == 1, "{broken} {change}");
             failures += opened.is_err() as usize;

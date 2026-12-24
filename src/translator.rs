@@ -1,10 +1,9 @@
 //! Text in, text out: tokens, batches, and the bare output of the model.
 
-use crate::marian::{Marian, Precision, json};
-
+use crate::marian::{Marian, json};
 use crate::search::{Hypothesis, Search};
 use crate::{Error, Language};
-use forja::Device;
+use forja::{DType, Setup};
 use spm::Spm;
 use std::collections::HashMap;
 use std::path::Path;
@@ -18,6 +17,8 @@ pub struct Translator {
     /// Sentences translated at once. More are faster on a GPU, and take more memory.
     pub batch: usize,
     on_cpu: bool,
+    /// The type products compute in.
+    compute: DType,
     spm: Spm,
     ids: HashMap<String, u32>,
     pieces: Vec<String>,
@@ -27,14 +28,10 @@ pub struct Translator {
 impl Translator {
     /// Opens a model directory of Hugging Face: `config.json`, `vocab.json`, `source.spm` and the
     /// weights.
-    pub fn open(
-        dir: &Path,
-        from: Language,
-        to: Language,
-        device: &Device,
-        precision: Precision,
-    ) -> Result<Translator, Error> {
-        let model = Marian::load(dir, device, precision)?;
+    pub fn open(dir: &Path, from: Language, to: Language, setup: &Setup) -> Result<Translator, Error> {
+        setup.check_parts(&[])?;
+        let setup = setup.clone().whole()?;
+        let model = Marian::load(dir, &setup)?;
         let path = dir.join("source.spm");
         let bytes = std::fs::read(&path).map_err(|e| Error::File(path.clone(), e))?;
         let spm = Spm::from_bytes(&bytes).map_err(|e| Error::Model(format!("{}: {e}", path.display())))?;
@@ -50,9 +47,9 @@ impl Translator {
         let unknown = ids.get("<unk>").copied();
         let unknown = unknown.ok_or_else(|| Error::Model(format!("{}: no <unk>", path.display())))?;
         let search = model.default_search();
-        let on_cpu = device.name().starts_with("CPU");
+        let on_cpu = setup.device.name().starts_with("CPU");
         let batch = if on_cpu { 8 } else { 32 };
-        Ok(Translator { model, from, to, search, batch, on_cpu, spm, ids, pieces, unknown })
+        Ok(Translator { model, from, to, search, batch, on_cpu, compute: setup.compute, spm, ids, pieces, unknown })
     }
 
     /// The tokens of a sentence, `</s>` included.
@@ -87,7 +84,7 @@ impl Translator {
         let mut out = vec![Vec::new(); sentences.len()];
         let run = |group: &[usize]| {
             let batch: Vec<&[u32]> = group.iter().map(|&i| sentences[i].as_slice()).collect();
-            self.model.search(&batch, &self.search)
+            forja::autocast(self.compute, || self.model.search(&batch, &self.search))
         };
         let groups: Vec<&[usize]> = order.chunks(self.batch.max(1)).collect();
         let workers = if self.on_cpu { groups.len().min(rayon::current_num_threads()) } else { 1 };

@@ -1,5 +1,5 @@
-//! `parity MODEL REFERENCE.jsonl [--device cpu] [--batch 8] [--limit N] [--out FILE] [--fast]
-//! [--one-by-one]`
+//! `parity MODEL REFERENCE.jsonl [--device cpu] [--dtype f32] [--quant q8_0] [--batch 8] [--limit N]
+//! [--out FILE] [--one-by-one]`
 //!
 //! Translates the sources of a file made by scripts/reference.py and compares source tokens,
 //! generated tokens, score and text with the reference. `--one-by-one` waits for
@@ -7,15 +7,14 @@
 
 use std::path::Path;
 use std::time::Instant;
-use translate_rs::{Language, Precision, Translator};
+use translate_rs::{Language, Translator};
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let setup = forja::Setup::from_args(&mut args).unwrap();
     let option = |name: &str| args.iter().position(|a| a == name).map(|i| args[i + 1].clone());
-    let device = forja::Device::open(&option("--device").unwrap_or("cpu".into())).unwrap();
     let other = Language::Other;
-    let precision = if args.iter().any(|a| a == "--fast") { Precision::Q8 } else { Precision::Full };
-    let mut t = Translator::open(Path::new(&args[0]), other, other, &device, precision).unwrap();
+    let mut t = Translator::open(Path::new(&args[0]), other, other, &setup).unwrap();
     if let Some(n) = option("--batch") {
         t.batch = n.parse().unwrap();
     }
@@ -70,7 +69,7 @@ fn main() {
     println!(
         "{}: {} sentences; same source tokens {same_input}, same translation tokens {same_tokens}, same text {same_text}; \
          largest score difference {worst:.1e}; {spent:.2} s ({:.1} sentences/s, {:.0} tokens/s; first two {:.2} s)",
-        device.name(),
+        setup.describe(),
         rows.len(),
         rows.len() as f64 / spent,
         tokens as f64 / spent,

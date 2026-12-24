@@ -29,8 +29,9 @@ translate-rs -f es -t en --keep "Manzana Azul" "Manzana Azul abre hoy."
 |---|---|
 | `--keep TÉRMINO` | Marca o nombre que no se traduce. Se puede repetir |
 | `--join-lines` | El texto viene cortado a un ancho fijo: une las líneas de cada párrafo |
-| `--fast` | Pesos de 8 bits: más rápido en CPU, con alguna palabra distinta |
 | `--device cuda:0` | GPU. `--devices` lista las que hay (`gpu:0` es Vulkan, Metal o DX12) |
+| `--quant q8_0` | Pesos cuantizados, en cualquier formato de forja: menos memoria y, en CPU, más rápido, con alguna palabra distinta. `--fast` es lo mismo que `--quant q8_0` |
+| `--dtype f16` | Tipo de los pesos y de los productos: `f32` (por defecto), `f16` o `bf16` |
 | `--model opus-mt-tc-big-en-es` | Otro modelo. El grande en→es traduce mejor y va más lento |
 | `--sentences` | Una frase por línea, tal como sale del modelo |
 
@@ -41,11 +42,11 @@ translate-rs -f es -t en --keep "Manzana Azul" "Manzana Azul abre hoy."
 ## Como biblioteca
 
 ```rust
-use translate_rs::{Language, Options, Precision, Translator};
+use translate_rs::{Language, Options, Translator};
 
-let device = forja::Device::cpu();
+let setup = forja::Setup::default(); // dispositivo, tipos y cuantización
 let dir = std::path::Path::new("modelos/opus-mt-es-en");
-let t = Translator::open(dir, Language::Spanish, Language::English, &device, Precision::Full)?;
+let t = Translator::open(dir, Language::Spanish, Language::English, &setup)?;
 let out = t.translate("Hola, mundo.", &Options::default())?;
 println!("{}", out.text); // y out.warnings: números que faltan
 ```

@@ -27,11 +27,11 @@ for round in $(seq "$rounds"); do
     echo "vuelta $round, $threads hilos, $count frases"
     # Con --batch 1 translate-rs reparte las frases entre los hilos; así no.
     ours "translate-rs cpu una a una" --one-by-one
-    ours "translate-rs cpu una a una --fast" --one-by-one --fast
+    ours "translate-rs cpu una a una --fast" --one-by-one --quant q8_0
     for batch in 1 8; do
         ours "translate-rs cpu lote $batch" --batch $batch
         theirs "transformers cpu lote $batch" --batch $batch
-        ours "translate-rs cpu lote $batch --fast" --batch $batch --fast
+        ours "translate-rs cpu lote $batch --fast" --batch $batch --quant q8_0
     done
     if [ -z "${SOLO_CPU:-}" ]; then
         ours "translate-rs cuda lote 32" --batch 32 --device cuda:0

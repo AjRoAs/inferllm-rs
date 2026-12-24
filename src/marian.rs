@@ -1,20 +1,10 @@
 //! The Marian transformer: encoder, decoder with caches, and the files of a model directory.
 
 use crate::Error;
-use forja::{DType, Device, Tensor, io, nn};
+use forja::io::{Recipe, Remap, Weight, Weights};
+use forja::{DType, Device, Setup, Tensor, nn};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::path::Path;
-
-/// The type of the weights of the products.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Precision {
-    /// 32-bit floats: the same translations as transformers.
-    #[default]
-    Full,
-    /// 8-bit blocks (ggml's `Q8_0`): faster on a CPU, with a few different words.
-    Q8,
-}
 
 /// The search looks at the vocabulary in blocks of this many tokens.
 pub const BLOCK: usize = 64;
@@ -124,48 +114,50 @@ pub(crate) fn json(path: &Path) -> Result<Value, Error> {
 }
 
 /// Takes the weights of a file by name, checking shapes.
-struct Weights {
-    tensors: BTreeMap<String, Tensor>,
-    device: Device,
-    precision: Precision,
+struct Reader {
+    weights: Weights,
 }
 
-impl Weights {
-    fn take(&mut self, name: &str, shape: &[usize]) -> Result<Tensor, Error> {
-        Ok(self.host(name, shape)?.to_device(&self.device))
+impl Reader {
+    fn check(&self, name: &str, got: &[usize], shape: &[usize]) -> Result<(), Error> {
+        if got != shape {
+            return Err(Error::Model(format!("{name} is {got:?}, expected {shape:?}")));
+        }
+        Ok(())
     }
 
-    /// In `F32`, on the CPU.
-    fn host(&mut self, name: &str, shape: &[usize]) -> Result<Tensor, Error> {
-        let t = self.tensors.remove(name).ok_or_else(|| Error::Model(format!("missing tensor {name}")))?;
-        if t.shape() != shape {
-            return Err(Error::Model(format!("{name} is {:?}, expected {shape:?}", t.shape())));
-        }
+    /// In `F32`: for biases, scales and what is computed on the host.
+    fn take(&self, name: &str, shape: &[usize]) -> Result<Tensor, Error> {
+        let t = self.weights.tensor(name)?;
+        self.check(name, t.shape(), shape)?;
         Ok(t.to_dtype(DType::F32))
     }
 
-    fn linear(&mut self, name: &str, input: usize, output: usize) -> Result<Linear, Error> {
-        let (weight, shape) = (format!("{name}.weight"), [output, input]);
+    /// The matrix of a product, stored as the user asked.
+    fn matrix(&self, name: &str, shape: &[usize]) -> Result<Matrix, Error> {
+        let w = self.weights.weight(name)?;
+        self.check(name, &w.shape(), shape)?;
+        Ok(match w {
+            Weight::Tensor(t) if t.dtype() == DType::F32 => Matrix::Turned(t.transpose(0, 1)),
+            w => Matrix::Stored(w),
+        })
+    }
+
+    fn linear(&self, name: &str, input: usize, output: usize) -> Result<Linear, Error> {
         Ok(Linear {
-            weight: match self.precision {
-                // Blocks of 32.
-                Precision::Q8 if input.is_multiple_of(32) => {
-                    self.host(&weight, &shape)?.to_dtype(DType::Q8_0).to_device(&self.device)
-                }
-                _ => self.host(&weight, &shape)?.transpose(0, 1).to_device(&self.device),
-            },
+            weight: self.matrix(&format!("{name}.weight"), &[output, input])?,
             bias: self.take(&format!("{name}.bias"), &[output])?,
         })
     }
 
-    fn norm(&mut self, name: &str, size: usize) -> Result<Norm, Error> {
+    fn norm(&self, name: &str, size: usize) -> Result<Norm, Error> {
         Ok(Norm {
             weight: self.take(&format!("{name}.weight"), &[size])?,
             bias: self.take(&format!("{name}.bias"), &[size])?,
         })
     }
 
-    fn attention(&mut self, name: &str, size: usize, heads: usize) -> Result<Attention, Error> {
+    fn attention(&self, name: &str, size: usize, heads: usize) -> Result<Attention, Error> {
         Ok(Attention {
             q: self.linear(&format!("{name}.q_proj"), size, size)?,
             k: self.linear(&format!("{name}.k_proj"), size, size)?,
@@ -176,9 +168,8 @@ impl Weights {
         })
     }
 
-    fn feed_forward(&mut self, name: &str, c: &Config) -> Result<FeedForward, Error> {
-        let weight = format!("{name}.fc1.weight");
-        let hidden = self.tensors.get(&weight).map_or(0, |t| t.shape()[0]);
+    fn feed_forward(&self, name: &str, c: &Config) -> Result<FeedForward, Error> {
+        let hidden = self.weights.info(&format!("{name}.fc1.weight")).map_or(0, |i| i.shape[0]);
         Ok(FeedForward {
             fc1: self.linear(&format!("{name}.fc1"), c.size, hidden)?,
             fc2: self.linear(&format!("{name}.fc2"), hidden, c.size)?,
@@ -188,15 +179,23 @@ impl Weights {
     }
 }
 
+enum Matrix {
+    /// `[input, output]`, in `F32`: several times faster with the few rows of a decoder.
+    Turned(Tensor),
+    Stored(Weight),
+}
+
 struct Linear {
-    /// Transposed in `F32`, `[input, output]`: several times faster with the few rows of a decoder.
-    weight: Tensor,
+    weight: Matrix,
     bias: Tensor,
 }
 
 impl Linear {
     fn forward(&self, x: &Tensor) -> Tensor {
-        let y = if self.weight.dtype() == DType::F32 { x.matmul(&self.weight) } else { x.matmul_t(&self.weight) };
+        let y = match &self.weight {
+            Matrix::Turned(w) => x.matmul(w),
+            Matrix::Stored(w) => w.product(x),
+        };
         &y + &self.bias
     }
 }
@@ -268,7 +267,7 @@ struct DecoderLayer {
 pub struct Marian {
     pub config: Config,
     embedding: Tensor,
-    output: Tensor,
+    output: Weight,
     output_bias: Tensor,
     positions: Tensor,
     encoder: Vec<(Attention, FeedForward)>,
@@ -285,36 +284,42 @@ pub struct State {
 }
 
 impl Marian {
-    /// Reads `config.json` and `model.safetensors` or `pytorch_model.bin`. The latter is a pickle,
-    /// which forja reads without executing anything.
-    pub fn load(dir: &Path, device: &Device, precision: Precision) -> Result<Marian, Error> {
+    /// Reads `config.json` and the weights of a directory, in any format that forja opens, to the
+    /// device and in the types of `setup`.
+    pub fn load(dir: &Path, setup: &Setup) -> Result<Marian, Error> {
         let config = Config::read(dir)?;
-        let safe = dir.join("model.safetensors");
-        let host = Device::cpu();
-        let tensors =
-            if safe.exists() { io::load(&safe, &host) } else { io::load_pt(dir.join("pytorch_model.bin"), &host) };
-        let tensors = tensors.map_err(|e| Error::Model(format!("weights of {}: {e}", dir.display())))?;
-        let mut w = Weights { tensors, device: device.clone(), precision };
+        let device = &setup.device;
         let (size, vocabulary) = (config.size, config.vocabulary);
         // Whole blocks, for the search, with tokens that nothing can choose.
         let padded = vocabulary.next_multiple_of(BLOCK);
-        let pad = |t: Tensor| t.pad(&[(0, padded - vocabulary), (0, 0)]);
-        let mut bias = w.host("final_logits_bias", &[1, vocabulary])?.to_vec();
+        let (table, head) = ("model.shared.weight", "lm_head.weight");
+        let open = |recipe: Recipe| -> Result<Reader, Error> {
+            let pad = move |t: Tensor| match t.shape() {
+                &[rows, _] if rows == vocabulary => t.pad(&[(0, padded - vocabulary), (0, 0)]),
+                _ => t,
+            };
+            let remap = Remap::new().map("^(model\\.shared|lm_head)\\.weight$", pad)?;
+            Ok(Reader { weights: Weights::open(dir)?.to(device).recipe(recipe).remap(remap)? })
+        };
+        // The files have `F16`, which is slower to multiply by.
+        let full = |recipe: Recipe| recipe.float(DType::F32);
+        let w = open(if setup.compute == DType::F32 { full(setup.recipe.clone())? } else { setup.recipe.clone() })?;
+        let mut bias = w.take("final_logits_bias", &[1, vocabulary])?.to_vec();
         // Not an infinity: WebGPU may assume that there are none.
         config.banned.iter().for_each(|&id| bias[id as usize] = -1e9);
         bias.resize(padded, -1e9);
         let output_bias = Tensor::from_vec(bias, &[1, padded], device);
         // The table is the same tensor for the source, the translation and the output, unless there
         // is a separate one for the latter.
-        let table = pad(w.host("model.shared.weight", &[vocabulary, size])?);
-        let embedding = table.to_device(device);
-        let own = w.tensors.contains_key("lm_head.weight");
-        let head = if own { pad(w.host("lm_head.weight", &[vocabulary, size])?) } else { table };
-        let output = match precision {
-            Precision::Full if !own => embedding.clone(),
-            Precision::Q8 if size.is_multiple_of(32) => head.to_dtype(DType::Q8_0).to_device(device),
-            _ => head.to_device(device),
+        let shape = [padded, size];
+        let output = w.weights.weight(if w.weights.contains(head) { head } else { table })?;
+        w.check("the output matrix", &output.shape(), &shape)?;
+        let embedding = match &output {
+            Weight::Tensor(t) if t.dtype().is_float() && !w.weights.contains(head) => t.clone(),
+            // Rows that are only looked up are not worth rounding.
+            _ => open(Recipe::new())?.weights.tensor(table)?,
         };
+        w.check(table, embedding.shape(), &shape)?;
         let encoder = (0..config.encoder_layers)
             .map(|i| {
                 let name = format!("model.encoder.layers.{i}");
@@ -345,7 +350,7 @@ impl Marian {
     /// `[batch, time, size]` for `ids` of `batch` rows, the first at position `start`.
     fn embed(&self, ids: &[u32], batch: usize, start: usize) -> Tensor {
         let time = ids.len() / batch;
-        let x = self.embedding.select(ids).reshape(&[batch, time, self.config.size]);
+        let x = self.embedding.select(ids).to_dtype(DType::F32).reshape(&[batch, time, self.config.size]);
         &(&x * self.config.embedding_scale) + &self.positions.narrow(0, start, time)
     }
 
@@ -398,7 +403,7 @@ impl Marian {
             x = layer.feed.forward(&x).reshape(&[rows, 1, size]);
         }
         state.time += 1;
-        &x.reshape(&[rows, size]).matmul_t(&self.output) + &self.output_bias
+        &self.output.product(&x.reshape(&[rows, size])) + &self.output_bias
     }
 }
 

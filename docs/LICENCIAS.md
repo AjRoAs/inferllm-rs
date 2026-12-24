@@ -20,7 +20,7 @@ Un producto que distribuya estos modelos tiene que incluir algo así:
 
 > Traducción con modelos OPUS-MT del Language Technology Research Group de la Universidad de Helsinki (Jörg Tiedemann y Santhosh Thottingal, *OPUS-MT – Building open translation services for the World*, EAMT 2020), https://github.com/Helsinki-NLP/Opus-MT, con licencia CC-BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Sin cambios.
 
-Con pesos convertidos o cuantizados y redistribuidos hay que cambiar «Sin cambios» por lo que se haya hecho. `--fast` cuantiza en memoria y no redistribuye nada.
+Con pesos convertidos o cuantizados y redistribuidos hay que cambiar «Sin cambios» por lo que se haya hecho. `--quant` cuantiza en memoria y no redistribuye nada.
 
 ## Dependencias de Rust
 

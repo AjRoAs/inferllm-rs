@@ -7,15 +7,8 @@ version = "0.1.0"
 edition = "2024"
 description = "Offline text translation in pure Rust, on forja"
 
-[features]
-default = ["gpu", "native"]
-# Vulkan, Metal y DX12
-gpu = ["forja/gpu"]
-# CUDA, HIP y OpenCL
-native = ["forja/native"]
-
 [dependencies]
-forja = { package = "forja-rs", path = "../forja-rs", default-features = false, features = ["std"] }
+forja = { package = "forja-rs", path = "../forja-rs" }
 rayon = "1.12"
 regex-lite = "0.1"
 serde_json = "1"
@@ -27,3 +20,9 @@ codegen-units = 1
 
 [profile.dev]
 opt-level = 1
+
+# For tests: rebuilds much faster than release. Never measure speed with it.
+[profile.quick]
+inherits = "release"
+lto = "off"
+codegen-units = 16

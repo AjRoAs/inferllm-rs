@@ -12,7 +12,6 @@ mod text;
 mod translator;
 
 pub use document::{Options, Output, Warning};
-pub use marian::Precision;
 pub use protect::Protector;
 pub use search::{Hypothesis, Search};
 pub use text::split_sentences;
@@ -42,6 +41,12 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl From<forja::Error> for Error {
+    fn from(e: forja::Error) -> Error {
+        Error::Model(e.to_string())
+    }
+}
 
 /// A language of the pair, where it matters: abbreviations, number formats and number words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

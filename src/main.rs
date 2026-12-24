@@ -1,6 +1,7 @@
+use forja::{DType, Setup};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use translate_rs::{Language, Options, Precision, Protector, Translator};
+use translate_rs::{Language, Options, Protector, Translator};
 
 const HELP: &str = "\
 Traduce texto sin conexión con modelos OPUS-MT.
@@ -20,9 +21,12 @@ Traduce texto sin conexión con modelos OPUS-MT.
                         por defecto opus-mt-IDIOMA-IDIOMA
       --models DIR      directorio de modelos; por defecto $TRANSLATE_RS_MODELS o
                         ~/.local/share/translate-rs
-  -d, --device ID       cpu (por defecto), cuda:0, gpu:0 (Vulkan, Metal, DX12), hip:0...
+  -d, --device ID       cpu (por defecto), cuda:0, gpu:0 (Vulkan, Metal, DX12), hip:0... o best
       --devices         lista los dispositivos y termina
-      --fast            pesos de 8 bits: más rápido en CPU, con alguna palabra distinta
+      --dtype TIPO      f32 (por defecto), f16 o bf16: tipo de los pesos y de los productos
+      --quant FORMATO   pesos cuantizados: q8_0, q4_k, iq4_xs, nf4... PATRÓN=FORMATO decide para los
+                        nombres que encajan: q4_k,shared=q8_0
+      --fast            lo mismo que --quant q8_0: más rápido en CPU, con alguna palabra distinta
       --beams N         haces de la búsqueda; por defecto los del modelo (4)
       --batch N         frases a la vez; por defecto 8 en CPU y 32 en GPU
       --threads N       hilos de CPU
@@ -46,11 +50,16 @@ fn models_dir() -> PathBuf {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (mut from, mut to, mut input, mut output, mut model) = (None, None, None::<PathBuf>, None::<PathBuf>, None);
-    let (mut models, mut device) = (models_dir(), "cpu".to_string());
+    let mut models = models_dir();
     let (mut beams, mut batch, mut threads) = (None::<usize>, None::<usize>, None::<usize>);
     let (mut keep, mut words, mut join_lines, mut raw) = (Vec::new(), Vec::new(), false, false);
-    let mut precision = Precision::Full;
-    let mut args = std::env::args().skip(1);
+    let mut fast = false;
+    // `-d` is `--device` here; forja takes the rest of its options.
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let own = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    args[..own].iter_mut().filter(|a| *a == "-d").for_each(|a| *a = "--device".into());
+    let mut setup = Setup::from_args(&mut args)?;
+    let mut args = args.into_iter();
     let mut only_text = false;
     while let Some(arg) = args.next() {
         if only_text || !arg.starts_with('-') || arg == "-" {
@@ -75,13 +84,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "-k" | "--keep" => keep.push(value()?),
             "-m" | "--model" => model = Some(value()?),
             "--models" => models = value()?.into(),
-            "-d" | "--device" => device = value()?,
             "--beams" => beams = Some(number(value()?)?),
             "--batch" => batch = Some(number(value()?)?),
             "--threads" => threads = Some(number(value()?)?),
             "--join-lines" => join_lines = true,
             "--sentences" => raw = true,
-            "--fast" => precision = Precision::Q8,
+            "--fast" => fast = true,
             "--devices" => {
                 for d in forja::Device::list() {
                     println!("{:12} {}", d.id, d.name);
@@ -126,9 +134,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             format!("no está el modelo {model} en {models}; scripts/download-models.sh baja los de es y en").into()
         );
     }
-    let device = forja::Device::open(&device)?;
-    let mut translator =
-        Translator::open(&dir, Language::from_code(&from), Language::from_code(&to), &device, precision)?;
+    if fast {
+        setup.recipe = setup.recipe.quantize(DType::Q8_0)?;
+    }
+    let mut translator = Translator::open(&dir, Language::from_code(&from), Language::from_code(&to), &setup)?;
     if let Some(n) = beams {
         translator.search.beams = n;
     }
