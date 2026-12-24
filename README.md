@@ -89,3 +89,4 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 - **El servidor** rechaza con un error lo que cambiaría la respuesta y no hace: herramientas, `response_format`, `logprobs`, `logit_bias`, penalizaciones, `echo`, `suffix`, imágenes y sonido. Los campos que no conoce los ignora sin avisar. No cifra (sin HTTPS) y solo compara una clave.
 - Un cliente que cierra su mitad de escritura de la conexión cuenta como uno que se va, y su texto se cancela.
 - La caché se reutiliza desde el principio del prompt; un trozo común en medio se vuelve a leer. No se guarda en disco.
+- Con Qwen3.5, cuya atención lineal no puede volver atrás, solo sirve si el prompt nuevo sigue a todo lo ya leído. Además, sus textos simultáneos se calculan uno a uno en cada capa de atención, sin la ventaja del lote. Probado con un modelo pequeño de pesos al azar, no con uno real.
