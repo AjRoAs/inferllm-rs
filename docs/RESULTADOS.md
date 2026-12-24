@@ -214,7 +214,7 @@ Antes de esta fase, inferllm-rs iba a 0,33 veces la velocidad de llama.cpp en CP
 | Gemma 3 270M | 16 de 16 | 16 de 16 | 16 de 16 | 16 de 16 | 16 de 16 |
 | Qwen2.5-0.5B | | 16 de 16 | 16 de 16 | | |
 
-En cada tanda, entre 863 y 1811 tokens salieron de la caché de otro texto.
+En casi todas las tandas, entre 863 y 1811 tokens salieron de la caché de otro texto; depende del orden en que llegan y de los sitios libres.
 
 **Con pesos cuantizados, en la CPU el texto puede cambiar.** Gemma 3 270M `Q8_0` da 8 de 16 iguales y Qwen3-0.6B `Q4_K_M`, 9 de 16; en HIP, 16 de 16 los dos. No es por ir acompañado: los logits de un texto en un lote son los mismos, bit a bit, que solo. Es por partir su lectura, cosa que el servidor hace para repartir el paso o seguir desde la caché. Leer los mismos tokens de golpe o en trozos, sin más textos, mueve los logits entre 0,3 y 0,8 con pesos cuantizados en la CPU, que redondea las activaciones a 8 bits, y 0,00002 con `f32`.
 
