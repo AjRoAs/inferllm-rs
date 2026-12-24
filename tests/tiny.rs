@@ -210,6 +210,12 @@ fn requests_say_terms_and_context() {
 }
 
 #[test]
+fn spaces_do_not_change_the_tokens_of_t5() {
+    let t = open("tiny-t5", &Setup::default());
+    assert_eq!(t.encode("  uno  dos   tres ").unwrap(), t.encode("uno dos tres").unwrap());
+}
+
+#[test]
 fn unknown_languages_are_errors() {
     let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/tiny-t5");
     let opened = Translator::open(&data, "es", "ca", &Setup::default());
