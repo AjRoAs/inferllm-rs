@@ -536,7 +536,8 @@ impl Model {
     /// of attention take memory in proportion to the tokens of a part times all the ones before.
     pub fn forward(&self, tokens: &[u32], s: &mut Session) -> Tensor {
         let parts = tokens.chunks(BATCH);
-        let last = parts.map(|part| self.layers(part, s)).last().expect("no tokens to run");
+        let last = parts.map(|part| self.layers(self.embed(part), s)).last();
+        let last = last.expect("no tokens to run");
         self.head(&last).reshape(&[self.vocabulary()])
     }
 
@@ -548,10 +549,28 @@ impl Model {
         self.head(&x.narrow(0, first, count))
     }
 
+    /// [`Model::forward`] of states `[positions, embd]` in place of tokens, for networks that add
+    /// something else to the embeddings, such as those of speech. Returns the last state after the
+    /// final normalization, `[1, embd]`: [`Model::output`] gives its logits.
+    pub fn advance(&self, x: &Tensor, s: &mut Session) -> Tensor {
+        let len = x.shape()[0];
+        let part = |at: usize| x.narrow(0, at, BATCH.min(len - at));
+        let last = (0..len).step_by(BATCH).map(|at| self.layers(part(at), s)).last();
+        self.normalized(&last.expect("no states to run"))
+    }
+
+    fn normalized(&self, x: &Tensor) -> Tensor {
+        self.config.norm(&x.to_device(self.norm.device()), &self.norm)
+    }
+
     /// The logits of some states after the last layer.
     fn head(&self, x: &Tensor) -> Tensor {
-        let x = x.to_device(self.norm.device());
-        let logits = self.output.forward(&self.config.norm(&x, &self.norm));
+        self.output(&self.normalized(x))
+    }
+
+    /// The logits `[positions, vocabulary]` of what [`Model::advance`] returns.
+    pub fn output(&self, x: &Tensor) -> Tensor {
+        let logits = self.output.forward(x);
         match self.config.logit_cap {
             Some(cap) => &(&logits * (1.0 / cap)).tanh() * cap,
             None => logits,
@@ -559,7 +578,7 @@ impl Model {
     }
 
     /// The state before the first layer, in F32 whatever the table is stored in.
-    pub(crate) fn embed(&self, tokens: &[u32]) -> Tensor {
+    pub fn embed(&self, tokens: &[u32]) -> Tensor {
         let x = self.embd.select(tokens).to_dtype(DType::F32);
         match self.config.embd_scale {
             Some(scale) => &x * scale,
@@ -580,10 +599,9 @@ impl Model {
         self.config.attention(layer, h, &places, &mut KvCache::new())
     }
 
-    /// The hidden state of the last of `tokens` after every layer.
-    fn layers(&self, tokens: &[u32], s: &mut Session) -> Tensor {
-        let (t, pos) = (tokens.len(), s.len());
-        let mut x = self.embed(tokens);
+    /// The last of the states `x` after every layer.
+    fn layers(&self, mut x: Tensor, s: &mut Session) -> Tensor {
+        let (t, pos) = (x.shape()[0], s.len());
         let mut places = None;
         for (layer, cache) in self.layers.iter().zip(&mut s.caches) {
             let device = layer.device();

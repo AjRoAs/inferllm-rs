@@ -16,7 +16,7 @@ pub mod tokenizer;
 pub use chat::Chat;
 pub use model::{Config, Model, RopeScaling, Session};
 pub use sample::Sampler;
-pub use source::Source;
+pub use source::{Source, gguf_names};
 pub use template::Template;
 pub use tokenizer::Tokenizer;
 

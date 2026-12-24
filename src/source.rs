@@ -75,8 +75,14 @@ pub fn hugging_face_name(gguf: &str) -> Option<String> {
 
 /// From the names of Hugging Face to those of GGUF. If `tied`, the output matrix is left out.
 fn names(tied: bool) -> Result<Remap> {
+    gguf_names(Remap::new(), tied)
+}
+
+/// Adds to `remap` the changes from the names of Hugging Face, `model.layers.0.mlp.up_proj.weight`,
+/// to those that [`Model::with_config`] reads. For a language model inside a larger network: rename
+/// its part to these names first.
+pub fn gguf_names(mut remap: Remap, tied: bool) -> Result<Remap> {
     let escape = |s: &str| s.replace('.', "\\.");
-    let mut remap = Remap::new();
     for (from, to) in GPTQMODEL {
         remap = remap.rename(from, to)?;
     }
@@ -194,8 +200,7 @@ impl Source {
         if let Ok(template) = std::fs::read_to_string(dir.join("chat_template.jinja")) {
             about["chat_template"] = template.into();
         }
-        let tokenizer = read_json(&dir.join("tokenizer.json"))?;
-        metadata.extend(tokenizer_metadata(&tokenizer, &about, &config)?);
+        metadata.extend(tokenizer_metadata(&tokenizer_json(dir, &about)?, &about, &config)?);
         Ok(Source {
             weights,
             metadata,
@@ -361,6 +366,54 @@ impl Source {
         let text = serde_json::to_string_pretty(&config).map_err(bad)?;
         Ok(std::fs::write(out.join("config.json"), text + "\n")?)
     }
+}
+
+impl Config {
+    /// From what `config.json` of Hugging Face says of a language model.
+    pub fn from_hugging_face(config: &Json) -> Result<Config> {
+        Config::from_metadata(&model_metadata(config)?)
+    }
+}
+
+impl Tokenizer {
+    /// From a directory of Hugging Face, with `tokenizer.json` or with `vocab.json` and
+    /// `merges.txt`.
+    pub fn from_hugging_face(dir: &Path) -> Result<Tokenizer> {
+        let path = dir.join("tokenizer_config.json");
+        let about = if path.is_file() { read_json(&path)? } else { Json::Null };
+        let file = tokenizer_json(dir, &about)?;
+        Tokenizer::from_metadata(&tokenizer_metadata(&file, &about, &Json::Null)?)
+    }
+}
+
+/// `tokenizer.json`, or the same made of the older `vocab.json`, `merges.txt` and
+/// `tokenizer_config.json`, which is `about`. Those do not say how to cut text into words, so only
+/// the tokenizer of Qwen is known.
+fn tokenizer_json(dir: &Path, about: &Json) -> Result<Json> {
+    let path = dir.join("tokenizer.json");
+    if path.is_file() || !dir.join("vocab.json").is_file() {
+        return read_json(&path);
+    }
+    let class = about["tokenizer_class"].as_str().unwrap_or("of an unknown class");
+    if !class.starts_with("Qwen2Tokenizer") {
+        return Err(bad(format!("a tokenizer {class} without tokenizer.json is not supported")));
+    }
+    let path = dir.join("merges.txt");
+    let merges = std::fs::read_to_string(&path);
+    let merges = merges.map_err(|e| bad(format!("{}: {e}", path.display())))?;
+    let merges = merges.lines().filter(|l| !l.is_empty() && !l.starts_with("#version"));
+    let added = about["added_tokens_decoder"].as_object().into_iter().flatten();
+    let added = added.map(|(id, token)| {
+        let id: u64 = id.parse().map_err(|_| bad(format!("added token {id:?} is not a number")))?;
+        Ok(json!({"id": id, "content": token["content"], "special": token["special"]}))
+    });
+    Ok(json!({
+        "added_tokens": added.collect::<Result<Vec<_>>>()?,
+        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"Regex": SPLITS[0].0}}, {"type": "ByteLevel"}]},
+        "model": {"type": "BPE", "vocab": read_json(&dir.join("vocab.json"))?,
+            "merges": merges.collect::<Vec<_>>()},
+    }))
 }
 
 /// `config.json` in the keys of GGUF.
@@ -782,6 +835,41 @@ mod tests {
         for (a, b) in f[15..18].iter().zip([1.6513293, 3.2922628, 9.666731]) {
             assert!((a / b - 1.0f32).abs() < 3e-7, "{a} {b}");
         }
+    }
+
+    /// Two calls with states give the logits of one with tokens.
+    #[test]
+    fn states_run_like_tokens() {
+        let dir = small_model("states", &small_config("qwen2"), &[]);
+        let model = Source::open(&dir, &Setup::default()).unwrap().load().unwrap();
+        let want = model.forward(&[3, 5, 0, 1, 4], &mut model.session(None)).to_vec();
+        let mut session = model.session(None);
+        model.advance(&model.embed(&[3, 5, 0]), &mut session);
+        let state = model.advance(&model.embed(&[1, 4]), &mut session);
+        assert_eq!((state.shape(), session.len()), (&[1, 16][..], 5));
+        for (a, b) in want.iter().zip(model.output(&state).to_vec()) {
+            assert!((a - b).abs() < 1e-5, "{a} {b}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_tokenizer_in_the_older_files() {
+        let dir = std::env::temp_dir().join(format!("inferllm-older-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        let about = json!({"tokenizer_class": "Qwen2Tokenizer", "eos_token": "<|end|>",
+            "added_tokens_decoder": {"8": {"content": "<|end|>", "special": true}}});
+        write("vocab.json", &small_tokenizer()["model"]["vocab"].to_string());
+        write("merges.txt", "#version: 0.2\na b\nĠ ab\n");
+        write("tokenizer_config.json", &about.to_string());
+        let t = Tokenizer::from_hugging_face(&dir).unwrap();
+        assert_eq!(t.encode("ab ab<|end|>", true), [3, 4, 8]);
+        assert_eq!((t.eos, t.add_bos), (Some(8), false));
+        // Another class would cut words in another way.
+        write("tokenizer_config.json", &json!({"tokenizer_class": "GPT2Tokenizer"}).to_string());
+        assert!(Tokenizer::from_hugging_face(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
