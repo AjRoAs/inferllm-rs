@@ -1,10 +1,11 @@
-//! Decoder-only transformers of the LLaMA family read from GGUF: `llama`, `qwen2` and `qwen3`.
+//! Decoder-only transformers of the LLaMA family described by GGUF: `llama`, `qwen2` and `qwen3`.
 //!
 //! The graph is llama.cpp's: RMSNorm before attention and before the SwiGLU feed-forward,
 //! rotary positions, grouped-query attention with a cache, optional biases on the projections
 //! (Qwen2) and RMSNorm on each query and key head (Qwen3).
 
 use forja::io::gguf::{Gguf, Value};
+use forja::io::{Weight, Weights};
 use forja::nn::{KvCache, Rope};
 use forja::{DType, Device, Error, Result, Tensor};
 
@@ -78,25 +79,40 @@ impl Config {
 /// Tokens that go through the layers together.
 pub const BATCH: usize = 512;
 
+struct Linear {
+    weight: Weight,
+    bias: Option<Tensor>,
+}
+
+impl Linear {
+    fn forward(&self, x: &Tensor) -> Tensor {
+        let y = self.weight.product(x);
+        match &self.bias {
+            Some(b) => &y + b,
+            None => y,
+        }
+    }
+}
+
 struct Layer {
     attn_norm: Tensor,
-    q: (Tensor, Option<Tensor>),
-    k: (Tensor, Option<Tensor>),
-    v: (Tensor, Option<Tensor>),
+    q: Linear,
+    k: Linear,
+    v: Linear,
     q_norm: Option<Tensor>,
     k_norm: Option<Tensor>,
-    out: Tensor,
+    out: Linear,
     ffn_norm: Tensor,
-    gate: Tensor,
-    up: Tensor,
-    down: Tensor,
+    gate: Linear,
+    up: Linear,
+    down: Linear,
 }
 
 pub struct Model {
     pub config: Config,
     embd: Tensor,
     norm: Tensor,
-    output: Tensor,
+    output: Weight,
     layers: Vec<Layer>,
 }
 
@@ -123,23 +139,24 @@ impl Session {
 }
 
 impl Model {
-    /// Reads the weights in the types they are stored in.
-    pub fn load(g: &Gguf, device: &Device) -> Result<Model> {
+    /// Reads the weights to the device and in the types that `w` says.
+    pub fn load(w: &Weights) -> Result<Model> {
+        let g = w.gguf().ok_or_else(|| Error::Format("the model is not a GGUF file".into()))?;
         let mut config = Config::from_gguf(g)?;
-        if g.tensors.contains_key("rope_freqs.weight") {
+        if w.contains("rope_freqs.weight") {
             // LLaMA 3.1 and later: divisors of the rotary frequencies.
             config.rope.factors = Some(g.tensor("rope_freqs.weight", &Device::cpu())?.to_vec());
         }
-        let t = |name: &str| g.tensor(name, device);
-        let opt = |name: &str| g.tensors.contains_key(name).then(|| t(name)).transpose();
+        let t = |name: &str| w.tensor(name);
+        let opt = |name: &str| w.find(name);
         let mut layers = Vec::with_capacity(config.layers);
         for i in 0..config.layers {
             let p = |s: &str| format!("blk.{i}.{s}");
-            let proj = |s: &str| -> Result<(Tensor, Option<Tensor>)> {
-                Ok((
-                    t(&p(&format!("{s}.weight")))?,
-                    opt(&p(&format!("{s}.bias")))?,
-                ))
+            let proj = |s: &str| -> Result<Linear> {
+                Ok(Linear {
+                    weight: w.weight(&p(&format!("{s}.weight")))?,
+                    bias: opt(&p(&format!("{s}.bias")))?,
+                })
             };
             layers.push(Layer {
                 attn_norm: t(&p("attn_norm.weight"))?,
@@ -148,16 +165,19 @@ impl Model {
                 v: proj("attn_v")?,
                 q_norm: opt(&p("attn_q_norm.weight"))?,
                 k_norm: opt(&p("attn_k_norm.weight"))?,
-                out: t(&p("attn_output.weight"))?,
+                out: proj("attn_output")?,
                 ffn_norm: t(&p("ffn_norm.weight"))?,
-                gate: t(&p("ffn_gate.weight"))?,
-                up: t(&p("ffn_up.weight"))?,
-                down: t(&p("ffn_down.weight"))?,
+                gate: proj("ffn_gate")?,
+                up: proj("ffn_up")?,
+                down: proj("ffn_down")?,
             });
         }
         let embd = t("token_embd.weight")?;
         // Tied embeddings when there is no separate output matrix.
-        let output = opt("output.weight")?.unwrap_or_else(|| embd.clone());
+        let output = match w.contains("output.weight") {
+            true => w.weight("output.weight")?,
+            false => embd.clone().into(),
+        };
         Ok(Model {
             embd,
             norm: t("output_norm.weight")?,
@@ -191,27 +211,23 @@ impl Model {
     pub fn forward(&self, tokens: &[u32], s: &mut Session) -> Tensor {
         let parts = tokens.chunks(BATCH);
         let last = parts.map(|part| self.layers(part, s)).last().expect("no tokens to run");
-        self.norm(&last, &self.norm)
-            .matmul_t(&self.output)
-            .reshape(&[self.output.shape()[0]])
+        self.output
+            .product(&self.norm(&last, &self.norm))
+            .reshape(&[self.vocabulary()])
     }
 
     /// The hidden state of the last of `tokens` after every layer.
     fn layers(&self, tokens: &[u32], s: &mut Session) -> Tensor {
         let c = &self.config;
         let (t, pos, hd) = (tokens.len(), s.len(), c.head_dim);
-        let mut x = self.embd.select(tokens);
+        // The state is in F32, whatever the table is stored in.
+        let mut x = self.embd.select(tokens).to_dtype(DType::F32);
         let positions: Vec<usize> = (pos..pos + t).collect();
         let (cos, sin) = c.rope.tables(&positions, x.device());
         for (layer, cache) in self.layers.iter().zip(&mut s.caches) {
             let h = self.norm(&x, &layer.attn_norm);
-            let proj = |(w, b): &(Tensor, Option<Tensor>), heads: usize| {
-                let y = h.matmul_t(w);
-                let y = match b {
-                    Some(b) => &y + b,
-                    None => y,
-                };
-                y.reshape(&[1, t, heads, hd]).permute(&[0, 2, 1, 3])
+            let proj = |l: &Linear, heads: usize| {
+                l.forward(&h).reshape(&[1, t, heads, hd]).permute(&[0, 2, 1, 3])
             };
             let (mut q, mut k, v) = (
                 proj(&layer.q, c.heads),
@@ -227,10 +243,10 @@ impl Model {
             let (q, k) = (c.rope.rotate(&q, &cos, &sin), c.rope.rotate(&k, &cos, &sin));
             let a = cache.attention(&q, &k, &v, true, None);
             let a = a.permute(&[0, 2, 1, 3]).reshape(&[t, c.heads * hd]);
-            x = &x + &a.matmul_t(&layer.out);
+            x = &x + &layer.out.forward(&a);
             let h = self.norm(&x, &layer.ffn_norm);
-            let f = h.matmul_t(&layer.gate).swiglu(&h.matmul_t(&layer.up));
-            x = &x + &f.matmul_t(&layer.down);
+            let f = layer.gate.forward(&h).swiglu(&layer.up.forward(&h));
+            x = &x + &layer.down.forward(&f);
         }
         x.narrow(0, t - 1, 1)
     }

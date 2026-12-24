@@ -1,17 +1,20 @@
-//! `inferllm-rs generate -m MODEL.gguf -p PROMPT [-n 64] [--device cpu] [--temp 0] [--top-k 40]
+//! `inferllm-rs generate -m MODEL.gguf -p PROMPT [-n 64] [--temp 0] [--top-k 40]
 //! [--top-p 0.95] [--min-p 0.05] [--seed 1] [--cache f16|f32] [--ids] [--no-display-prompt]`
 //!
 //! The prompt is read with special tokens, as llama.cpp does: `<|im_start|>` is one token.
 //!
 //! `inferllm-rs tokenize -m MODEL.gguf -p TEXT`
 //!
-//! `inferllm-rs bench -m MODEL.gguf [-p 512] [-n 128] [-r 3] [--device cpu] [--cache f16|f32]`: tokens
+//! `inferllm-rs bench -m MODEL.gguf [-p 512] [-n 128] [-r 3] [--cache f16|f32]`: tokens
 //! per second reading a prompt of `-p` tokens and generating `-n`, as `llama-bench` measures them.
+//!
+//! `inferllm-rs convert -m MODEL.gguf -o OUT.gguf --quant q4_k`: writes the weights as they are loaded.
+//!
+//! All of them take forja's options, `--device`, `--dtype` and `--quant`: see [`forja::Setup`].
 
 mod bench;
 
-use forja::io::gguf::Gguf;
-use forja::{DType, Device};
+use forja::{DType, Setup};
 use inferllm_rs::{Model, Sampler, Tokenizer, generate};
 use std::io::Write;
 use std::time::Instant;
@@ -94,7 +97,8 @@ fn logprobs(
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let setup = Setup::from_args(&mut args)?;
     let command = args.first().map(String::as_str).unwrap_or("");
     let flag = |names: &[&str]| {
         args.iter()
@@ -115,8 +119,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some("f16") => Some(DType::F16),
         Some(other) => return Err(format!("cache type {other}").into()),
     };
-    let device_id = flag(&["--device"]).unwrap_or_else(|| "cpu".into());
-    let gguf = Gguf::open(&path)?;
+    let weights = setup.open(&path)?;
+    if command == "convert" {
+        let out = flag(&["-o"]).ok_or("missing -o OUT.gguf")?;
+        weights.save(&out)?;
+        for (storage, (tensors, bytes)) in weights.summary() {
+            eprintln!("{storage}: {tensors} tensors, {:.1} MiB", bytes as f64 / (1 << 20) as f64);
+        }
+        return Ok(());
+    }
     if command == "bench" {
         let options = bench::Options {
             prompt: num(&["-p"], 512.0)? as usize,
@@ -124,12 +135,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             rounds: num(&["-r"], 3.0)?.max(1.0) as usize,
             cache,
         };
-        let device = Device::open(&device_id)?;
-        bench::run(&Model::load(&gguf, &device)?, &device, &options);
+        println!("{}", setup.describe());
+        let model = Model::load(&weights)?;
+        setup.run(|| bench::run(&model, &options));
         return Ok(());
     }
     let prompt = flag(&["-p", "--prompt"]).ok_or("missing -p PROMPT")?;
-    let tokenizer = Tokenizer::from_gguf(&gguf)?;
+    let tokenizer = Tokenizer::from_gguf(weights.gguf().ok_or("the model is not a GGUF file")?)?;
     let ids = tokenizer.encode(&prompt, true);
     match command {
         "tokenize" => {
@@ -144,12 +156,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "generate" | "margin" | "logprobs" => {}
         _ => {
             return Err(
-                "usage: inferllm-rs generate|tokenize|margin|logprobs|bench -m MODEL.gguf -p PROMPT".into(),
+                "usage: inferllm-rs generate|tokenize|margin|logprobs|bench|convert -m MODEL.gguf -p PROMPT".into(),
             );
         }
     }
     let n = num(&["-n"], 64.0)? as usize;
-    let device = Device::open(&device_id)?;
     let mut sampler = Sampler::new(
         num(&["--temp"], 0.0)? as f32,
         num(&["--top-k"], 40.0)? as usize,
@@ -159,23 +170,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let t0 = Instant::now();
-    let model = Model::load(&gguf, &device)?;
+    let model = Model::load(&weights)?;
     let loaded = t0.elapsed();
     let mut session = model.session(cache);
     if command == "margin" {
         let text = flag(&["--ref"]).ok_or("margin needs --ref TEXT, the reference continuation")?;
-        return margin(&model, &mut session, &tokenizer, &ids, &text);
+        return setup.run(|| margin(&model, &mut session, &tokenizer, &ids, &text));
     }
     if command == "logprobs" {
         let text = flag(&["--ref"]).unwrap_or_default();
-        logprobs(
-            &model,
-            &mut session,
-            &tokenizer,
-            &ids,
-            &text,
-            num(&["-k"], 10.0)? as usize,
-        );
+        let k = num(&["-k"], 10.0)? as usize;
+        setup.run(|| logprobs(&model, &mut session, &tokenizer, &ids, &text, k));
         return Ok(());
     }
     session.reserve(ids.len() + n);
@@ -187,14 +192,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut pending = Vec::new();
     let mut first = None;
     let t1 = Instant::now();
-    let out = generate(
-        &model,
-        &mut session,
-        &tokenizer,
-        &mut sampler,
-        &ids,
-        n,
-        |id| {
+    let out = setup.run(|| {
+        generate(&model, &mut session, &tokenizer, &mut sampler, &ids, n, |id| {
             first.get_or_insert_with(|| t1.elapsed());
             pending.extend(tokenizer.bytes(id, false));
             let valid = match std::str::from_utf8(&pending) {
@@ -205,15 +204,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             print!("{}", String::from_utf8_lossy(&pending[..valid]));
             let _ = std::io::stdout().flush();
             pending.drain(..valid);
-        },
-    );
+        })
+    });
     println!("{}", String::from_utf8_lossy(&pending));
     let total = t1.elapsed();
     let first = first.unwrap_or(total);
     let rest = out.len().saturating_sub(1).max(1);
     eprintln!(
         "{}: load {:.2} s, prompt {} tokens in {:.0} ms, {} tokens at {:.1} tokens/s",
-        device.name(),
+        setup.describe(),
         loaded.as_secs_f64(),
         ids.len(),
         first.as_secs_f64() * 1e3,

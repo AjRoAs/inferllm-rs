@@ -1,6 +1,6 @@
 //! `inferllm-rs bench`: the two measurements of `llama-bench`, reading a prompt and generating.
 
-use forja::{DType, Device};
+use forja::DType;
 use inferllm_rs::Model;
 use std::time::Instant;
 
@@ -32,7 +32,7 @@ fn peak_memory() -> Option<f64> {
 }
 
 /// Prints the tokens per second of each round, after one that is not counted.
-pub fn run(model: &Model, device: &Device, o: &Options) {
+pub fn run(model: &Model, o: &Options) {
     let vocabulary = model.vocabulary();
     let time = |name: &str, tokens: usize, f: &dyn Fn(usize)| {
         if tokens == 0 {
@@ -51,7 +51,6 @@ pub fn run(model: &Model, device: &Device, o: &Options) {
         println!("{name}{tokens}: {mean:.1} tokens/s ({})", list.join(" "));
     };
     forja::no_grad(|| {
-        println!("{}", device.name());
         time("pp", o.prompt, &|round| {
             let mut s = model.session(o.cache);
             s.reserve(o.prompt);

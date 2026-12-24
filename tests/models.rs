@@ -10,16 +10,16 @@
 //! bartowski/Llama-3.2-1B-Instruct-GGUF. A missing model is a failure, not a skip.
 
 use forja::Device;
-use forja::io::gguf::Gguf;
+use forja::io::Weights;
 use inferllm_rs::{Model, Sampler, Tokenizer, generate};
 
 fn run(file: &str, prompt: &str, want_prompt: &[u32], want: &[u32]) {
     let dir = std::env::var("INFERLLM_MODELS").expect("INFERLLM_MODELS is not set");
     let device =
         Device::open(&std::env::var("FORJA_TEST_DEVICE").unwrap_or_else(|_| "cpu".into())).unwrap();
-    let g = Gguf::open(format!("{dir}/{file}")).unwrap();
-    let tokenizer = Tokenizer::from_gguf(&g).unwrap();
-    let model = Model::load(&g, &device).unwrap();
+    let w = Weights::open(format!("{dir}/{file}")).unwrap().to(&device);
+    let tokenizer = Tokenizer::from_gguf(w.gguf().unwrap()).unwrap();
+    let model = Model::load(&w).unwrap();
     let ids = tokenizer.encode(prompt, true);
     assert_eq!(ids, want_prompt, "{file}: prompt tokens");
     let mut session = model.session(None);
