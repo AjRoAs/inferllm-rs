@@ -1,7 +1,11 @@
 //! Text in, text out: tokens, batches, and the bare output of the model.
 
-use crate::marian::{Marian, json};
+use crate::llm::{Hints, Llm};
+use crate::marian::Marian;
 use crate::search::{Hypothesis, Search};
+use crate::seq2seq::Seq2Seq;
+use crate::t5::T5;
+use crate::weights::json;
 use crate::{Error, Language};
 use forja::{DType, Setup};
 use spm::Spm;
@@ -9,72 +13,124 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+pub enum Engine {
+    /// An encoder and a decoder, which translate sentences.
+    Pair { model: Box<dyn Seq2Seq>, words: Box<Words> },
+    /// A language model that is asked for the translation, of whole paragraphs.
+    Llm(Box<Llm>),
+}
+
+/// How text becomes tokens of a [`Seq2Seq`].
+pub enum Words {
+    /// The vocabulary joins both languages and numbers its pieces apart from the `.spm` file, so
+    /// the search is by text.
+    Marian { spm: Spm, ids: HashMap<String, u32>, pieces: Vec<String>, unknown: u32 },
+    /// One file for all the languages. The text starts with the token of the one to translate to.
+    T5 { spm: Spm, target: String },
+}
+
 pub struct Translator {
-    pub model: Marian,
+    pub engine: Engine,
     pub from: Language,
     pub to: Language,
+    /// A language model only uses the limit of length.
     pub search: Search,
-    /// Sentences translated at once. More are faster on a GPU, and take more memory.
+    /// Sentences translated at once. More are faster on a GPU, and take more memory. A language
+    /// model takes them one by one.
     pub batch: usize,
     on_cpu: bool,
     /// The type products compute in.
     compute: DType,
-    spm: Spm,
-    ids: HashMap<String, u32>,
-    pieces: Vec<String>,
-    unknown: u32,
+}
+
+fn spm(path: &Path) -> Result<Spm, Error> {
+    let bytes = std::fs::read(path).map_err(|e| Error::File(path.to_path_buf(), e))?;
+    Spm::from_bytes(&bytes).map_err(|e| Error::Model(format!("{}: {e}", path.display())))
 }
 
 impl Translator {
-    /// Opens a model directory of Hugging Face: `config.json`, `vocab.json`, `source.spm` and the
-    /// weights.
-    pub fn open(dir: &Path, from: Language, to: Language, setup: &Setup) -> Result<Translator, Error> {
+    /// Opens the directory of a model of Hugging Face, or a GGUF file of a language model, to
+    /// translate between two languages given by their codes. `config.json` says the kind of model.
+    pub fn open(path: &Path, from: &str, to: &str, setup: &Setup) -> Result<Translator, Error> {
+        let kind = match path.is_dir() {
+            true => json(&path.join("config.json"))?["model_type"].as_str().unwrap_or("").to_string(),
+            false => String::new(),
+        };
         setup.check_parts(&[])?;
-        let setup = setup.clone().whole()?;
-        let model = Marian::load(dir, &setup)?;
-        let path = dir.join("source.spm");
-        let bytes = std::fs::read(&path).map_err(|e| Error::File(path.clone(), e))?;
-        let spm = Spm::from_bytes(&bytes).map_err(|e| Error::Model(format!("{}: {e}", path.display())))?;
-        let path = dir.join("vocab.json");
-        let mut pieces = vec![String::new(); model.config.vocabulary];
-        let mut ids = HashMap::new();
-        for (piece, id) in json(&path)?.as_object().into_iter().flatten() {
-            let id = id.as_u64().filter(|&id| id < pieces.len() as u64);
-            let id = id.ok_or_else(|| Error::Model(format!("{}: wrong id of {piece:?}", path.display())))?;
-            pieces[id as usize] = piece.clone();
-            ids.insert(piece.clone(), id as u32);
-        }
-        let unknown = ids.get("<unk>").copied();
-        let unknown = unknown.ok_or_else(|| Error::Model(format!("{}: no <unk>", path.display())))?;
-        let search = model.default_search();
+        let engine = match kind.as_str() {
+            "marian" => {
+                let model = Marian::load(path, &setup.clone().whole()?)?;
+                let words = Words::marian(path, model.config.vocabulary)?;
+                Engine::Pair { model: Box::new(model), words: Box::new(words) }
+            }
+            "t5" => {
+                let model = T5::load(path, &setup.clone().whole()?)?;
+                let spm = spm(&path.join("spiece.model"))?;
+                let target = format!("<2{}>", to.replace('-', "_"));
+                if spm.id(&target).is_none_or(|id| id as usize >= model.config.vocabulary) {
+                    return Err(Error::Language { code: to.into(), model: path.into() });
+                }
+                Engine::Pair { model: Box::new(model), words: Box::new(Words::T5 { spm, target }) }
+            }
+            _ => Engine::Llm(Box::new(Llm::open(path, from, to, setup)?)),
+        };
+        let search = match &engine {
+            Engine::Pair { model, .. } => Search::of(model.as_ref()),
+            Engine::Llm(_) => Search { beams: 1, max_length: 1024, length_penalty: 1.0 },
+        };
         let on_cpu = setup.device.name().starts_with("CPU");
         let batch = if on_cpu { 8 } else { 32 };
-        Ok(Translator { model, from, to, search, batch, on_cpu, compute: setup.compute, spm, ids, pieces, unknown })
+        let (from, to) = (Language::from_code(from), Language::from_code(to));
+        Ok(Translator { engine, from, to, search, batch, on_cpu, compute: setup.compute })
     }
 
-    /// The tokens of a sentence, `</s>` included.
-    pub fn encode(&self, sentence: &str) -> Vec<u32> {
-        // The vocabulary joins both languages and numbers its pieces apart from the `.spm` file, so
-        // the search is by text. Special tokens written in the text are only text.
-        let special = [self.model.config.eos, self.model.config.pad];
-        let id =
-            |t: spm::Token| self.ids.get(&t.text).copied().filter(|id| !special.contains(id)).unwrap_or(self.unknown);
-        let mut out: Vec<u32> = self.spm.encode(sentence).into_iter().map(id).collect();
-        out.push(self.model.config.eos);
-        out
+    /// The tokens that the model reads to translate a text.
+    pub fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
+        self.encode_with(text, &Hints::default())
+    }
+
+    /// The same, with what a language model has to take into account. The others ignore it.
+    pub fn encode_with(&self, text: &str, hints: &Hints) -> Result<Vec<u32>, Error> {
+        match &self.engine {
+            Engine::Pair { model, words } => {
+                let settings = model.settings();
+                let mut out = words.encode(text, &[settings.eos, settings.pad]);
+                out.push(settings.eos);
+                Ok(out)
+            }
+            Engine::Llm(llm) => llm.encode(text, hints),
+        }
     }
 
     pub fn decode(&self, tokens: &[u32]) -> String {
-        let c = &self.model.config;
-        let text: String = (tokens.iter().filter(|&&t| t != c.eos && t != c.pad && t != self.unknown))
-            .map(|&t| self.pieces[t as usize].as_str())
-            .collect();
-        text.replace(spm::SPACE, " ").trim().to_string()
+        match &self.engine {
+            Engine::Pair { model, words } => words.decode(tokens, &[model.settings().eos, model.settings().pad]),
+            Engine::Llm(llm) => llm.decode(tokens),
+        }
+    }
+
+    /// Whether a text is short enough to translate it whole. Models with an encoder were trained on
+    /// sentences and tend to skip parts of longer texts.
+    pub(crate) fn fits(&self, text: &str) -> bool {
+        match &self.engine {
+            Engine::Pair { model, words } => words.encode(text, &[]).len() < 256.min(model.settings().max_positions),
+            Engine::Llm(llm) => llm.length(text) <= 384.min(self.search.max_length / 2),
+        }
     }
 
     /// Hypotheses for every tokenized sentence, best first.
     pub fn hypotheses(&self, sentences: &[Vec<u32>]) -> Result<Vec<Vec<Hypothesis>>, Error> {
-        let limit = self.model.config.max_positions;
+        let model = match &self.engine {
+            Engine::Pair { model, .. } => model.as_ref(),
+            Engine::Llm(llm) => {
+                let answer = |s: &Vec<u32>| {
+                    let tokens = forja::autocast(self.compute, || llm.answer(s, self.search.max_length))?;
+                    Ok(vec![Hypothesis { tokens, score: 0.0 }])
+                };
+                return sentences.iter().map(answer).collect();
+            }
+        };
+        let limit = model.settings().max_positions;
         if let Some(s) = sentences.iter().find(|s| s.len() > limit) {
             return Err(Error::TooLong { tokens: s.len(), limit });
         }
@@ -84,7 +140,7 @@ impl Translator {
         let mut out = vec![Vec::new(); sentences.len()];
         let run = |group: &[usize]| {
             let batch: Vec<&[u32]> = group.iter().map(|&i| sentences[i].as_slice()).collect();
-            forja::autocast(self.compute, || self.model.search(&batch, &self.search))
+            forja::autocast(self.compute, || self.search.run(model, &batch))
         };
         let groups: Vec<&[usize]> = order.chunks(self.batch.max(1)).collect();
         let workers = if self.on_cpu { groups.len().min(rayon::current_num_threads()) } else { 1 };
@@ -125,8 +181,53 @@ impl Translator {
 
     /// The translation that the model gives to each sentence, with nothing done before or after.
     pub fn sentences(&self, sentences: &[&str]) -> Result<Vec<String>, Error> {
-        let tokens: Vec<Vec<u32>> = sentences.iter().map(|s| self.encode(s)).collect();
+        let tokens = sentences.iter().map(|s| self.encode(s)).collect::<Result<Vec<_>, _>>()?;
         let all = self.hypotheses(&tokens)?;
         Ok(all.iter().map(|h| h.first().map_or(String::new(), |h| self.decode(&h.tokens))).collect())
+    }
+}
+
+impl Words {
+    /// `vocab.json` and `source.spm`.
+    fn marian(dir: &Path, vocabulary: usize) -> Result<Words, Error> {
+        let spm = spm(&dir.join("source.spm"))?;
+        let path = dir.join("vocab.json");
+        let mut pieces = vec![String::new(); vocabulary];
+        let mut ids = HashMap::new();
+        for (piece, id) in json(&path)?.as_object().into_iter().flatten() {
+            let id = id.as_u64().filter(|&id| id < pieces.len() as u64);
+            let id = id.ok_or_else(|| Error::Model(format!("{}: wrong id of {piece:?}", path.display())))?;
+            pieces[id as usize] = piece.clone();
+            ids.insert(piece.clone(), id as u32);
+        }
+        let unknown = ids.get("<unk>").copied();
+        let unknown = unknown.ok_or_else(|| Error::Model(format!("{}: no <unk>", path.display())))?;
+        Ok(Words::Marian { spm, ids, pieces, unknown })
+    }
+
+    /// Special tokens written in the text are only text.
+    fn encode(&self, text: &str, special: &[u32]) -> Vec<u32> {
+        match self {
+            Words::Marian { spm, ids, unknown, .. } => {
+                let id = |t: spm::Token| ids.get(&t.text).copied().filter(|id| !special.contains(id));
+                spm.encode(text).into_iter().map(|t| id(t).unwrap_or(*unknown)).collect()
+            }
+            Words::T5 { spm, target } => spm.encode_ids(&format!("{target} {text}")),
+        }
+    }
+
+    fn decode(&self, tokens: &[u32], special: &[u32]) -> String {
+        match self {
+            Words::Marian { pieces, unknown, .. } => {
+                let text: String = (tokens.iter().filter(|&t| !special.contains(t) && t != unknown))
+                    .map(|&t| pieces[t as usize].as_str())
+                    .collect();
+                text.replace(spm::SPACE, " ").trim().to_string()
+            }
+            Words::T5 { spm, .. } => {
+                let known: Vec<u32> = tokens.iter().copied().filter(|t| !special.contains(t)).collect();
+                spm.decode(&known).trim().to_string()
+            }
+        }
     }
 }

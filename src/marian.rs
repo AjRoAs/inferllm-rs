@@ -1,13 +1,12 @@
 //! The Marian transformer: encoder, decoder with caches, and the files of a model directory.
 
 use crate::Error;
+use crate::seq2seq::{BLOCK, Seq2Seq, Settings, State, pad};
+use crate::weights::{Matrix, Reader, json};
 use forja::io::{Recipe, Remap, Weight, Weights};
 use forja::{DType, Device, Setup, Tensor, nn};
 use serde_json::Value;
 use std::path::Path;
-
-/// The search looks at the vocabulary in blocks of this many tokens.
-pub const BLOCK: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -17,17 +16,10 @@ pub struct Config {
     pub encoder_heads: usize,
     pub decoder_layers: usize,
     pub decoder_heads: usize,
-    /// Positions of the sinusoidal table: the longest source or translation, in tokens.
-    pub max_positions: usize,
     pub embedding_scale: f32,
     activation: Activation,
-    pub start: u32,
-    pub eos: u32,
-    pub pad: u32,
-    pub beams: usize,
-    /// Tokens of a translation, the start one included.
-    pub max_length: usize,
-    pub length_penalty: f32,
+    /// The positions are those of the sinusoidal table.
+    pub settings: Settings,
     /// Tokens that are never generated.
     pub banned: Vec<u32>,
 }
@@ -66,6 +58,7 @@ impl Config {
         if model["share_encoder_decoder_embeddings"].as_bool() == Some(false) {
             return Err(Error::Model("separate source and target vocabularies are not supported".into()));
         }
+        let max_positions = size("max_position_embeddings")?;
         let config = Config {
             size: size("d_model")?,
             vocabulary,
@@ -73,7 +66,6 @@ impl Config {
             encoder_heads: size("encoder_attention_heads")?,
             decoder_layers: size("decoder_layers")?,
             decoder_heads: size("decoder_attention_heads")?,
-            max_positions: size("max_position_embeddings")?,
             embedding_scale: match model["scale_embedding"].as_bool() {
                 Some(true) => (size("d_model")? as f32).sqrt(),
                 _ => 1.0,
@@ -84,12 +76,15 @@ impl Config {
                 Some("gelu") => Activation::Gelu,
                 _ => return Err(bad("activation_function")),
             },
-            start: token("decoder_start_token_id")?,
-            eos: token("eos_token_id")?,
-            pad: token("pad_token_id")?,
-            beams: either("num_beams").as_u64().unwrap_or(1).clamp(1, 64) as usize,
-            max_length: either("max_length").as_u64().unwrap_or(512).clamp(2, 1 << 16) as usize,
-            length_penalty: either("length_penalty").as_f64().unwrap_or(1.0) as f32,
+            settings: Settings {
+                start: token("decoder_start_token_id")?,
+                eos: token("eos_token_id")?,
+                pad: token("pad_token_id")?,
+                max_positions,
+                beams: either("num_beams").as_u64().unwrap_or(1).clamp(1, 64) as usize,
+                max_length: (either("max_length").as_u64().unwrap_or(512).max(2) as usize).min(max_positions),
+                length_penalty: either("length_penalty").as_f64().unwrap_or(1.0) as f32,
+            },
             banned: match either("bad_words_ids") {
                 Value::Null => Vec::new(),
                 words => (words.as_array().ok_or_else(|| bad("bad_words_ids"))?.iter())
@@ -108,41 +103,7 @@ impl Config {
     }
 }
 
-pub(crate) fn json(path: &Path) -> Result<Value, Error> {
-    let text = std::fs::read(path).map_err(|e| Error::File(path.to_path_buf(), e))?;
-    serde_json::from_slice(&text).map_err(|e| Error::Model(format!("{}: {e}", path.display())))
-}
-
-/// Takes the weights of a file by name, checking shapes.
-struct Reader {
-    weights: Weights,
-}
-
 impl Reader {
-    fn check(&self, name: &str, got: &[usize], shape: &[usize]) -> Result<(), Error> {
-        if got != shape {
-            return Err(Error::Model(format!("{name} is {got:?}, expected {shape:?}")));
-        }
-        Ok(())
-    }
-
-    /// In `F32`: for biases, scales and what is computed on the host.
-    fn take(&self, name: &str, shape: &[usize]) -> Result<Tensor, Error> {
-        let t = self.weights.tensor(name)?;
-        self.check(name, t.shape(), shape)?;
-        Ok(t.to_dtype(DType::F32))
-    }
-
-    /// The matrix of a product, stored as the user asked.
-    fn matrix(&self, name: &str, shape: &[usize]) -> Result<Matrix, Error> {
-        let w = self.weights.weight(name)?;
-        self.check(name, &w.shape(), shape)?;
-        Ok(match w {
-            Weight::Tensor(t) if t.dtype() == DType::F32 => Matrix::Turned(t.transpose(0, 1)),
-            w => Matrix::Stored(w),
-        })
-    }
-
     fn linear(&self, name: &str, input: usize, output: usize) -> Result<Linear, Error> {
         Ok(Linear {
             weight: self.matrix(&format!("{name}.weight"), &[output, input])?,
@@ -179,12 +140,6 @@ impl Reader {
     }
 }
 
-enum Matrix {
-    /// `[input, output]`, in `F32`: several times faster with the few rows of a decoder.
-    Turned(Tensor),
-    Stored(Weight),
-}
-
 struct Linear {
     weight: Matrix,
     bias: Tensor,
@@ -192,11 +147,7 @@ struct Linear {
 
 impl Linear {
     fn forward(&self, x: &Tensor) -> Tensor {
-        let y = match &self.weight {
-            Matrix::Turned(w) => x.matmul(w),
-            Matrix::Stored(w) => w.product(x),
-        };
-        &y + &self.bias
+        &self.weight.product(x) + &self.bias
     }
 }
 
@@ -274,15 +225,6 @@ pub struct Marian {
     decoder: Vec<DecoderLayer>,
 }
 
-/// What the decoder keeps of a batch: per layer, the keys and values of the source, one row per
-/// sentence, and those of the tokens generated so far, one row per beam.
-pub struct State {
-    cross: Vec<(Tensor, Tensor)>,
-    own: Vec<Option<(Tensor, Tensor)>>,
-    mask: Option<Tensor>,
-    time: usize,
-}
-
 impl Marian {
     /// Reads `config.json` and the weights of a directory, in any format that forja opens, to the
     /// device and in the types of `setup`.
@@ -339,7 +281,11 @@ impl Marian {
                 })
             })
             .collect::<Result<_, Error>>()?;
-        let positions = Tensor::from_vec(sinusoids(config.max_positions, size), &[config.max_positions, size], device);
+        let positions = Tensor::from_vec(
+            sinusoids(config.settings.max_positions, size),
+            &[config.settings.max_positions, size],
+            device,
+        );
         Ok(Marian { config, embedding, output, output_bias, positions, encoder, decoder })
     }
 
@@ -353,72 +299,39 @@ impl Marian {
         let x = self.embedding.select(ids).to_dtype(DType::F32).reshape(&[batch, time, self.config.size]);
         &(&x * self.config.embedding_scale) + &self.positions.narrow(0, start, time)
     }
+}
 
-    /// Encodes a batch of sentences and prepares the decoder for it.
-    pub fn encode(&self, sentences: &[&[u32]]) -> State {
-        let (batch, time) = (sentences.len(), sentences.iter().map(|s| s.len()).max().unwrap_or(0));
-        assert!(time > 0 && time <= self.config.max_positions, "sentence of {time} tokens");
-        let mut ids = Vec::with_capacity(batch * time);
-        for s in sentences {
-            ids.extend_from_slice(s);
-            ids.resize(ids.len() + time - s.len(), self.config.pad);
-        }
-        let padded = sentences.iter().any(|s| s.len() < time);
-        let mask = padded.then(|| {
-            let mask =
-                sentences.iter().flat_map(|s| (0..time).map(|i| if i < s.len() { 0.0 } else { f32::NEG_INFINITY }));
-            Tensor::from_vec(mask.collect(), &[batch, 1, 1, time], self.device())
-        });
-        let mut x = self.embed(&ids, batch, 0);
+impl Seq2Seq for Marian {
+    fn settings(&self) -> &Settings {
+        &self.config.settings
+    }
+
+    fn encode(&self, sentences: &[&[u32]]) -> State {
+        let (ids, time, mask) = pad(sentences, self.config.settings.pad, self.device());
+        assert!(time > 0 && time <= self.config.settings.max_positions, "sentence of {time} tokens");
+        let mut x = self.embed(&ids, sentences.len(), 0);
         for (attention, feed) in &self.encoder {
             let (k, v) = attention.keys(&x);
             x = feed.forward(&attention.forward(&x, (&k, &v), mask.as_ref()));
         }
-        State {
-            cross: self.decoder.iter().map(|l| l.cross.keys(&x)).collect(),
-            own: vec![None; self.decoder.len()],
-            mask,
-            time: 0,
-        }
+        State::new(self.decoder.iter().map(|l| l.cross.keys(&x)).collect(), mask)
     }
 
-    /// Logits of what follows the last token of every beam, the beams of a sentence being
-    /// consecutive and as many in each: `[rows, vocabulary]`, with the vocabulary padded to a
-    /// multiple of [`BLOCK`]. Those of banned tokens and of the padding are -1e9.
-    pub fn step(&self, tokens: &[u32], state: &mut State) -> Tensor {
+    fn step(&self, tokens: &[u32], state: &mut State) -> Tensor {
         let (rows, size) = (tokens.len(), self.config.size);
         let sentences = state.cross[0].0.shape()[0];
         let mut x = self.embed(tokens, rows, state.time);
-        for ((layer, own), (ck, cv)) in self.decoder.iter().zip(&mut state.own).zip(&state.cross) {
-            let (k, v) = layer.own.keys(&x);
-            let (k, v) = match own.take() {
-                Some((k0, v0)) => (Tensor::cat(&[&k0, &k], 2), Tensor::cat(&[&v0, &v], 2)),
-                None => (k, v),
-            };
+        for (i, layer) in self.decoder.iter().enumerate() {
+            let (k, v) = state.extend(i, layer.own.keys(&x));
             x = layer.own.forward(&x, (&k, &v), None);
-            *own = Some((k, v));
             // The beams of a sentence look at the same source: they are the queries of one product.
             x = x.reshape(&[sentences, rows / sentences, size]);
+            let (ck, cv) = &state.cross[i];
             x = layer.cross.forward(&x, (ck, cv), state.mask.as_ref());
             x = layer.feed.forward(&x).reshape(&[rows, 1, size]);
         }
         state.time += 1;
         &self.output.product(&x.reshape(&[rows, size])) + &self.output_bias
-    }
-}
-
-impl State {
-    /// Keeps `sentences`, and for their beams the history of the old beams `rows`.
-    pub fn reorder(&mut self, sentences: Option<&[u32]>, rows: &[u32]) {
-        let pick = |(k, v): &(Tensor, Tensor), idx: &[u32]| (k.index_select(0, idx), v.index_select(0, idx));
-        if let Some(sentences) = sentences {
-            self.cross = self.cross.iter().map(|kv| pick(kv, sentences)).collect();
-            self.mask = self.mask.as_ref().map(|m| m.index_select(0, sentences));
-        }
-        let beams = self.own[0].as_ref().map_or(0, |(k, _)| k.shape()[0]);
-        if !rows.iter().copied().eq(0..beams as u32) {
-            self.own = self.own.iter().map(|kv| kv.as_ref().map(|kv| pick(kv, rows))).collect();
-        }
     }
 }
 

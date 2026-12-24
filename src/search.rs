@@ -1,13 +1,14 @@
 //! Beam search with the rules of transformers, so that translations are the same.
 
-use crate::marian::{BLOCK, Marian, State};
+use crate::seq2seq::{BLOCK, Seq2Seq, State};
 use forja::Tensor;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hypothesis {
     /// Generated tokens, the final `</s>` included.
     pub tokens: Vec<u32>,
-    /// Sum of log-probabilities over `tokens.len()` to the length penalty.
+    /// Sum of log-probabilities over `tokens.len()` to the length penalty. 0 from a language model,
+    /// which gives only one.
     pub score: f32,
 }
 
@@ -38,21 +39,23 @@ struct Candidate {
     token: u32,
 }
 
-impl Marian {
-    pub fn default_search(&self) -> Search {
-        let c = &self.config;
-        Search { beams: c.beams, max_length: c.max_length.min(c.max_positions), length_penalty: c.length_penalty }
+impl Search {
+    /// The one that the model asks for.
+    pub fn of(model: &dyn Seq2Seq) -> Search {
+        let s = model.settings();
+        Search { beams: s.beams, max_length: s.max_length.min(s.max_positions), length_penalty: s.length_penalty }
     }
 
     /// Translates a batch of tokenized sentences. Every one gets up to `beams` hypotheses, best first.
-    pub fn search(&self, sentences: &[&[u32]], s: &Search) -> Vec<Vec<Hypothesis>> {
+    pub fn run(&self, model: &dyn Seq2Seq, sentences: &[&[u32]]) -> Vec<Vec<Hypothesis>> {
+        let s = self;
         let mut done = vec![Vec::new(); sentences.len()];
         if sentences.is_empty() {
             return done;
         }
-        assert!(s.beams > 0 && s.max_length >= 2 && s.max_length <= self.config.max_positions);
+        assert!(s.beams > 0 && s.max_length >= 2 && s.max_length <= model.settings().max_positions);
         forja::no_grad(|| {
-            let mut state = self.encode(sentences);
+            let mut state = model.encode(sentences);
             // All beams would start equal, so there is one until the first choice.
             let mut live: Vec<Live> = (0..sentences.len())
                 .map(|index| Live {
@@ -62,16 +65,17 @@ impl Marian {
                 })
                 .collect();
             while !live.is_empty() {
-                self.advance(&mut live, &mut state, s, &mut done);
+                self.advance(model, &mut live, &mut state, &mut done);
             }
         });
         done
     }
 
-    fn advance(&self, live: &mut Vec<Live>, state: &mut State, s: &Search, done: &mut [Vec<Hypothesis>]) {
-        let eos = self.config.eos;
+    fn advance(&self, model: &dyn Seq2Seq, live: &mut Vec<Live>, state: &mut State, done: &mut [Vec<Hypothesis>]) {
+        let s = self;
+        let eos = model.settings().eos;
         let per_sentence = live[0].running.len();
-        let last = |b: &Beam| b.tokens.last().copied().unwrap_or(self.config.start);
+        let last = |b: &Beam| b.tokens.last().copied().unwrap_or(model.settings().start);
         let tokens: Vec<u32> = live.iter().flat_map(|l| l.running.iter().map(last)).collect();
         let length = live[0].running[0].tokens.len() + 1;
         // At the length limit only `</s>` is allowed, whatever its probability.
@@ -81,7 +85,7 @@ impl Marian {
             live.iter().map(|l| l.running.iter().enumerate().map(close).collect()).collect()
         } else {
             let scores: Vec<f32> = live.iter().flat_map(|l| l.running.iter().map(|b| b.score)).collect();
-            best(&self.step(&tokens, state).log_softmax(-1), &scores, live.len(), 2 * s.beams)
+            best(&model.step(&tokens, state).log_softmax(-1), &scores, live.len(), 2 * s.beams)
         };
         let mut candidates = candidates.into_iter();
         let penalty = (length as f32).powf(s.length_penalty);

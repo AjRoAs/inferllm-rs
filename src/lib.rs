@@ -1,21 +1,29 @@
-//! Offline text translation with OPUS-MT (Marian) models, on forja.
+//! Offline text translation on forja, with OPUS-MT (Marian), MADLAD-400 (T5), Hy-MT2 and
+//! Index-Translate.
 //!
 //! [`Translator::translate`] takes a whole text and keeps its lines, URLs, markup and numbers;
 //! [`Translator::sentences`] gives the bare output of the model, the same as transformers.
 
 mod document;
+mod glossary;
+mod languages;
+pub mod llm;
 pub mod marian;
 mod numbers;
 mod protect;
 mod search;
+pub mod seq2seq;
+pub mod t5;
 mod text;
 mod translator;
+mod weights;
 
 pub use document::{Options, Output, Warning};
+pub use glossary::Glossary;
 pub use protect::Protector;
 pub use search::{Hypothesis, Search};
 pub use text::split_sentences;
-pub use translator::Translator;
+pub use translator::{Engine, Translator};
 
 use std::path::PathBuf;
 
@@ -28,6 +36,13 @@ pub enum Error {
         tokens: usize,
         limit: usize,
     },
+    /// A language that the model does not have.
+    Language {
+        code: String,
+        model: PathBuf,
+    },
+    /// Something that this kind of model does not do.
+    Unsupported(&'static str),
 }
 
 impl std::fmt::Display for Error {
@@ -36,6 +51,8 @@ impl std::fmt::Display for Error {
             Error::File(path, e) => write!(f, "{}: {e}", path.display()),
             Error::Model(m) => write!(f, "{m}"),
             Error::TooLong { tokens, limit } => write!(f, "sentence of {tokens} tokens; the model takes {limit}"),
+            Error::Language { code, model } => write!(f, "{} has no language {code:?}", model.display()),
+            Error::Unsupported(what) => write!(f, "{what}"),
         }
     }
 }

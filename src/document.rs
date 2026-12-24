@@ -1,15 +1,22 @@
 //! [`Translator::translate`]: whole texts, with what has to come out as it went in.
 
+use crate::glossary::{Glossary, mentions};
+use crate::llm::Hints;
 use crate::protect::Protector;
 use crate::search::Hypothesis;
 use crate::text::{halve, split_line, split_sentences};
-use crate::translator::Translator;
+use crate::translator::{Engine, Translator};
 use crate::{Error, numbers};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     pub protector: Protector,
+    /// Terms whose translation is decided.
+    pub glossary: Glossary,
+    /// How many lines before each one, without counting the empty ones, are given to the model to
+    /// understand it. Only for language models.
+    pub context: usize,
     /// Reads consecutive lines as one paragraph, for texts cut at a fixed width.
     pub join_lines: bool,
 }
@@ -28,10 +35,21 @@ pub struct Output {
     pub warnings: Vec<Warning>,
 }
 
-/// A sentence for the model, with its protected parts.
+/// A part of a text that the model does not decide.
+#[derive(Debug, Clone, PartialEq)]
+struct Span {
+    range: Range<usize>,
+    /// What comes out in its place.
+    out: String,
+    /// Whether it is a term of the glossary, and not something to keep.
+    term: bool,
+}
+
+/// What the model translates at once, a sentence or a paragraph, with its fixed parts.
 struct Job {
     source: String,
-    spans: Vec<Range<usize>>,
+    spans: Vec<Span>,
+    context: String,
 }
 
 /// A piece of the output: text that is copied, or the result of a job.
@@ -44,10 +62,15 @@ impl Translator {
     /// Translates a text of any length. Lines, indentation, list marks and empty lines stay as they
     /// are; protected parts (see [`Protector`]) come out unchanged, and numbers keep their value.
     pub fn translate(&self, text: &str, options: &Options) -> Result<Output, Error> {
+        let paragraphs = matches!(self.engine, Engine::Llm(_));
+        if options.context > 0 && !paragraphs {
+            return Err(Error::Unsupported("only language models use the lines before as context"));
+        }
         let text = if options.join_lines { join_lines(text) } else { text.to_string() };
         let mut parts = Vec::new();
         let mut jobs = Vec::new();
         let mut fenced = false;
+        let mut before: Vec<String> = Vec::new();
         for line in text.split_inclusive('\n') {
             // Code blocks of Markdown.
             let fence = line.trim_start().starts_with("```");
@@ -59,11 +82,18 @@ impl Translator {
             let (head, body, tail) = split_line(line);
             parts.push(Part::Copy(head.to_string()));
             let mut at = 0;
-            for r in split_sentences(body, self.from) {
+            let context = before[before.len().saturating_sub(options.context)..].join("\n");
+            if options.context > 0 && has_words(body, &[]) {
+                before.push(body.to_string());
+            }
+            // A language model understands each sentence better with those around it.
+            let whole = 0..body.len();
+            let units = if paragraphs { vec![whole] } else { split_sentences(body, self.from) };
+            for r in units.into_iter().filter(|r| !r.is_empty()) {
                 parts.push(Part::Copy(body[at..r.start].to_string()));
                 at = r.end;
                 let sentence = &body[r];
-                self.plan(sentence, &options.protector.find(sentence), &mut parts, &mut jobs);
+                self.plan(sentence, &spans(sentence, options), &context, &mut parts, &mut jobs);
             }
             parts.push(Part::Copy(body[at..].to_string()));
             parts.push(Part::Copy(tail.to_string()));
@@ -79,60 +109,68 @@ impl Translator {
     }
 
     /// Splits a sentence into what is copied and what is translated.
-    fn plan(&self, sentence: &str, spans: &[Range<usize>], parts: &mut Vec<Part>, jobs: &mut Vec<Job>) {
+    fn plan(&self, sentence: &str, spans: &[Span], context: &str, parts: &mut Vec<Part>, jobs: &mut Vec<Job>) {
         if !has_words(sentence, spans) {
-            parts.push(Part::Copy(sentence.to_string()));
+            parts.push(Part::Copy(replaced(sentence, spans)));
             return;
         }
         // Tags around the sentence are not part of it.
-        let tag = |r: &Range<usize>| sentence[r.clone()].starts_with('<');
+        let tag = |s: &Span| !s.term && sentence[s.range.clone()].starts_with('<');
         let (mut start, mut end, mut inner) = (0, sentence.len(), spans);
         while let [first, rest @ ..] = inner
             && tag(first)
-            && sentence[start..first.start].trim().is_empty()
+            && sentence[start..first.range.start].trim().is_empty()
         {
-            (start, inner) = (first.end, rest);
+            (start, inner) = (first.range.end, rest);
         }
         while let [rest @ .., last] = inner
             && tag(last)
-            && sentence[last.end..end].trim().is_empty()
+            && sentence[last.range.end..end].trim().is_empty()
         {
-            (end, inner) = (last.start, rest);
+            (end, inner) = (last.range.start, rest);
         }
         start += sentence[start..end].len() - sentence[start..end].trim_start().len();
         end = start + sentence[start..end].trim_end().len();
-        let inside = |r: Range<usize>| -> Vec<Range<usize>> {
-            let inner = inner.iter().filter(|s| r.start <= s.start && s.end <= r.end);
-            inner.map(|s| s.start - r.start..s.end - r.start).collect()
+        let inside = |r: Range<usize>| -> Vec<Span> {
+            let inner = inner.iter().filter(|s| r.start <= s.range.start && s.range.end <= r.end);
+            inner.map(|s| Span { range: s.range.start - r.start..s.range.end - r.start, ..s.clone() }).collect()
         };
-        let job = Job { source: sentence[start..end].to_string(), spans: inside(start..end) };
+        let job =
+            Job { source: sentence[start..end].to_string(), spans: inside(start..end), context: context.to_string() };
         parts.push(Part::Copy(sentence[..start].to_string()));
-        if self.encode(&mask(&job, Marks::Letters).0).len() <= self.longest() {
+        if self.fits(&mask(&job, Marks::Letters).0) {
             parts.push(Part::Job(jobs.len()));
             jobs.push(job);
         } else {
             // What does not fit is translated in halves.
-            let cut = start + halve(&job.source, &job.spans);
+            let fixed: Vec<Range<usize>> = job.spans.iter().map(|s| s.range.clone()).collect();
+            let cut = start + halve(&job.source, &fixed);
             let next = cut + sentence[cut..end].len() - sentence[cut..end].trim_start().len();
-            self.plan(&sentence[start..cut], &inside(start..cut), parts, jobs);
+            self.plan(&sentence[start..cut], &inside(start..cut), context, parts, jobs);
             parts.push(Part::Copy(sentence[cut..next].to_string()));
-            self.plan(&sentence[next..end], &inside(next..end), parts, jobs);
+            self.plan(&sentence[next..end], &inside(next..end), context, parts, jobs);
         }
         parts.push(Part::Copy(sentence[end..].to_string()));
     }
 
-    /// Longest sentence that is translated whole, in tokens. The models were trained on sentences,
-    /// not on paragraphs, and tend to skip parts of longer ones.
-    fn longest(&self) -> usize {
-        256.min(self.model.config.max_positions)
-    }
-
     fn run(&self, jobs: &[Job], warnings: &mut Vec<Warning>) -> Result<Vec<String>, Error> {
         let mut out = vec![None; jobs.len()];
-        for style in [Marks::Letters, Marks::Brackets] {
+        let styles = match self.engine {
+            Engine::Pair { .. } => &[Marks::Letters, Marks::Brackets][..],
+            Engine::Llm(_) => &[Marks::None, Marks::Letters, Marks::Brackets],
+        };
+        for &style in styles {
             let left: Vec<usize> = (0..jobs.len()).filter(|&i| out[i].is_none()).collect();
             let masked: Vec<(String, Vec<String>)> = left.iter().map(|&i| mask(&jobs[i], style)).collect();
-            let tokens: Vec<Vec<u32>> = masked.iter().map(|(text, _)| self.encode(text)).collect();
+            let tokens = left.iter().zip(&masked).map(|(&i, (text, _))| {
+                let terms = jobs[i].spans.iter().filter(|s| s.term && matches!(style, Marks::None));
+                let mut terms: Vec<_> =
+                    terms.map(|s| (jobs[i].source[s.range.clone()].to_string(), s.out.clone())).collect();
+                terms.sort();
+                terms.dedup();
+                self.encode_with(text, &Hints { terms, context: jobs[i].context.clone() })
+            });
+            let tokens = tokens.collect::<Result<Vec<_>, _>>()?;
             for ((&i, (text, marks)), hypotheses) in left.iter().zip(&masked).zip(self.hypotheses(&tokens)?) {
                 out[i] = self.choose(&jobs[i], text, marks, &hypotheses, warnings);
             }
@@ -154,7 +192,13 @@ impl Translator {
         let mut best: Option<(String, numbers::Check)> = None;
         for h in hypotheses {
             let text = self.decode(&h.tokens);
-            if !marks.iter().all(|m| appears_once(&text, m)) {
+            // A paragraph is a line.
+            let text = if text.contains('\n') { text.split_whitespace().collect::<Vec<_>>().join(" ") } else { text };
+            let kept = match marks {
+                [] => job.spans.iter().all(|s| s.kept(job, &text)),
+                _ => marks.iter().all(|m| appears_once(&text, m)),
+            };
+            if !kept {
                 continue;
             }
             let check = numbers::check(masked, self.from, &text, self.to);
@@ -184,28 +228,67 @@ impl Translator {
     fn around(&self, job: &Job, warnings: &mut Vec<Warning>) -> Result<String, Error> {
         let mut out = String::new();
         let mut at = 0;
-        let end = job.source.len()..job.source.len();
-        for r in job.spans.iter().cloned().chain([end]) {
+        let end = Span { range: job.source.len()..job.source.len(), out: String::new(), term: false };
+        for span in job.spans.iter().chain([&end]) {
+            let r = &span.range;
             let between = &job.source[at..r.start];
             let words = between.trim_matches(|c: char| !c.is_alphanumeric());
             if has_words(words, &[]) {
                 let start = between.find(words).unwrap();
-                let inner = Job { source: words.to_string(), spans: Vec::new() };
+                let inner = Job { source: words.to_string(), spans: Vec::new(), context: job.context.clone() };
                 out.push_str(&between[..start]);
                 out.push_str(&self.run(&[inner], warnings)?[0]);
                 out.push_str(&between[start + words.len()..]);
             } else {
                 out.push_str(between);
             }
-            out.push_str(&job.source[r.clone()]);
+            out.push_str(&span.out);
             at = r.end;
         }
         Ok(out)
     }
 }
 
-fn has_words(text: &str, protected: &[Range<usize>]) -> bool {
-    text.char_indices().any(|(i, c)| c.is_alphabetic() && !protected.iter().any(|r| r.contains(&i)))
+impl Span {
+    /// Whether a translation made without marks has it: as many times as the source for what is
+    /// kept, and at least once for a term, which may be a pronoun the second time.
+    fn kept(&self, job: &Job, translation: &str) -> bool {
+        if self.term {
+            return mentions(translation, &self.out);
+        }
+        let same = job.spans.iter().filter(|s| !s.term && s.out == self.out).count();
+        translation.matches(self.out.as_str()).count() >= same
+    }
+}
+
+/// The fixed parts of a text, in order and disjoint. What is kept goes before the glossary.
+fn spans(text: &str, options: &Options) -> Vec<Span> {
+    let kept = options.protector.find(text).into_iter();
+    let mut out: Vec<Span> =
+        kept.map(|range| Span { out: text[range.clone()].to_string(), range, term: false }).collect();
+    for (range, translation) in options.glossary.find(text) {
+        if out.iter().all(|s| s.range.end <= range.start || range.end <= s.range.start) {
+            out.push(Span { range, out: translation, term: true });
+        }
+    }
+    out.sort_by_key(|s| s.range.start);
+    out
+}
+
+/// The text with its fixed parts as they come out.
+fn replaced(text: &str, spans: &[Span]) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    for s in spans {
+        out.push_str(&text[at..s.range.start]);
+        out.push_str(&s.out);
+        at = s.range.end;
+    }
+    out + &text[at..]
+}
+
+fn has_words(text: &str, fixed: &[Span]) -> bool {
+    text.char_indices().any(|(i, c)| c.is_alphabetic() && !fixed.iter().any(|s| s.range.contains(&i)))
 }
 
 /// What stands for a protected part inside the model. Of 21 kinds tried in 150 sentences from
@@ -217,10 +300,15 @@ enum Marks {
     Letters,
     /// `[0]`, `[1]`...
     Brackets,
+    /// The text as it is, for models that copy what they should and are told the glossary.
+    None,
 }
 
 /// The sentence with marks that it did not have, and the marks.
 fn mask(job: &Job, style: Marks) -> (String, Vec<String>) {
+    if matches!(style, Marks::None) {
+        return (job.source.clone(), Vec::new());
+    }
     let candidate = |i: usize| match style {
         Marks::Letters => {
             const NAMES: [&str; 5] = ["XYZ", "XKW", "QZX", "ZKX", "KQZ"];
@@ -228,13 +316,13 @@ fn mask(job: &Job, style: Marks) -> (String, Vec<String>) {
             let spelled = || i.to_string().bytes().map(|d| char::from(b"XZKQWJVBDG"[(d - b'0') as usize])).collect();
             NAMES.get(i).map_or_else(spelled, |s| s.to_string())
         }
-        Marks::Brackets => format!("[{i}]"),
+        _ => format!("[{i}]"),
     };
     let mut marks: Vec<String> = Vec::new();
     let mut fresh = (0..).map(candidate).filter(|m| m.len() >= 3 && !job.source.contains(m.as_str()));
     let mut text = String::new();
     let mut at = 0;
-    for r in &job.spans {
+    for r in job.spans.iter().map(|s| &s.range) {
         let apart = |m: &String| marks.iter().all(|o| !o.contains(m.as_str()) && !m.contains(o.as_str()));
         let mark = fresh.find(apart).expect("there is always another mark");
         text.push_str(&job.source[at..r.start]);
@@ -255,7 +343,7 @@ fn unmask(text: &str, marks: &[String], job: &Job) -> String {
     let mut at = 0;
     for (i, k) in found {
         out.push_str(&text[at..i]);
-        out.push_str(&job.source[job.spans[k].clone()]);
+        out.push_str(&job.spans[k].out);
         at = i + marks[k].len();
     }
     out + &text[at..]
@@ -292,7 +380,7 @@ mod tests {
     use super::*;
 
     fn job(source: &str) -> Job {
-        Job { spans: Protector::default().find(source), source: source.to_string() }
+        Job { spans: spans(source, &Options::default()), source: source.to_string(), context: String::new() }
     }
 
     #[test]

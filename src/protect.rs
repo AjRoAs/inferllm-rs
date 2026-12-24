@@ -89,7 +89,8 @@ fn before(text: &str, i: usize) -> char {
     text[..i].chars().next_back().unwrap_or(' ')
 }
 
-fn whole(text: &str, r: &Range<usize>) -> bool {
+/// Whether the range does not start or end in the middle of a word.
+pub(crate) fn whole(text: &str, r: &Range<usize>) -> bool {
     let edge = |inside: char, outside: char| !(inside.is_alphanumeric() && outside.is_alphanumeric());
     let part = &text[r.clone()];
     edge(part.chars().next().unwrap(), before(text, r.start))

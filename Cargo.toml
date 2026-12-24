@@ -9,6 +9,7 @@ description = "Offline text translation in pure Rust, on forja"
 
 [dependencies]
 forja = { package = "forja-rs", path = "../forja-rs" }
+inferllm-rs = { path = "../inferllm-rs" }
 rayon = "1.12"
 regex-lite = "0.1"
 serde_json = "1"

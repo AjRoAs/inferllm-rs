@@ -1,10 +1,10 @@
 use forja::{DType, Setup};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use translate_rs::{Language, Options, Protector, Translator};
+use translate_rs::{Glossary, Options, Protector, Translator};
 
 const HELP: &str = "\
-Traduce texto sin conexión con modelos OPUS-MT.
+Traduce texto sin conexión con OPUS-MT, Hy-MT2, Index-Translate o MADLAD-400.
 
     translate-rs --from es --to en \"Hola, mundo.\"
     translate-rs --from en --to es -i entrada.txt -o salida.txt
@@ -15,9 +15,13 @@ Traduce texto sin conexión con modelos OPUS-MT.
   -i, --input ARCHIVO   texto UTF-8 que traducir; sin él ni texto, la entrada estándar
   -o, --output ARCHIVO  dónde escribir; sin él, la salida estándar
   -k, --keep TÉRMINO    marca o nombre que no se traduce; se puede repetir
+  -g, --glossary G      término con traducción obligatoria, 'red=grid', o un archivo con uno por línea;
+                        se puede repetir
+  -c, --context N       da al modelo las N líneas anteriores para que entienda cada una
+                        (solo Hy-MT2 e Index-Translate)
       --join-lines      une las líneas seguidas de un párrafo (texto cortado a un ancho fijo)
       --sentences       una frase por línea, tal como sale del modelo: sin separar ni proteger nada
-  -m, --model DIR       directorio del modelo, o su nombre dentro del de modelos;
+  -m, --model DIR       directorio del modelo o archivo GGUF, o su nombre dentro del de modelos;
                         por defecto opus-mt-IDIOMA-IDIOMA
       --models DIR      directorio de modelos; por defecto $TRANSLATE_RS_MODELS o
                         ~/.local/share/translate-rs
@@ -48,11 +52,25 @@ fn models_dir() -> PathBuf {
     PathBuf::from(home).join(".local/share/translate-rs")
 }
 
+/// `term=translation`, or a file with one in each line.
+fn read_glossary(value: &str) -> Result<Vec<(String, String)>, String> {
+    let path = std::path::Path::new(value);
+    if !path.is_file() {
+        let pair = Glossary::pair(value);
+        return pair
+            .map(|p| vec![p])
+            .ok_or_else(|| format!("--glossary: {value:?} no es un archivo ni término=traducción"));
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{value}: {e}"))?;
+    Glossary::parse(&text).map_err(|line| format!("{value}, línea {line}: se espera término = traducción"))
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (mut from, mut to, mut input, mut output, mut model) = (None, None, None::<PathBuf>, None::<PathBuf>, None);
     let mut models = models_dir();
     let (mut beams, mut batch, mut threads) = (None::<usize>, None::<usize>, None::<usize>);
     let (mut keep, mut words, mut join_lines, mut raw) = (Vec::new(), Vec::new(), false, false);
+    let (mut glossary, mut context) = (Vec::new(), 0);
     let mut fast = false;
     // `-d` is `--device` here; forja takes the rest of its options.
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -82,6 +100,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "-i" | "--input" => input = Some(value()?.into()),
             "-o" | "--output" => output = Some(value()?.into()),
             "-k" | "--keep" => keep.push(value()?),
+            "-g" | "--glossary" => glossary.extend(read_glossary(&value()?)?),
+            "-c" | "--context" => context = number(value()?)?,
             "-m" | "--model" => model = Some(value()?),
             "--models" => models = value()?.into(),
             "--beams" => beams = Some(number(value()?)?),
@@ -127,8 +147,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("la entrada no es UTF-8 (octeto {})", e.utf8_error().valid_up_to()))?;
 
     let model = model.unwrap_or_else(|| format!("opus-mt-{from}-{to}"));
-    let dir = Some(models.join(&model)).filter(|d| d.is_dir()).unwrap_or_else(|| PathBuf::from(&model));
-    if !dir.is_dir() {
+    let dir = Some(models.join(&model)).filter(|d| d.exists()).unwrap_or_else(|| PathBuf::from(&model));
+    if !dir.exists() {
         let models = models.display();
         return Err(
             format!("no está el modelo {model} en {models}; scripts/download-models.sh baja los de es y en").into()
@@ -137,7 +157,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if fast {
         setup.recipe = setup.recipe.quantize(DType::Q8_0)?;
     }
-    let mut translator = Translator::open(&dir, Language::from_code(&from), Language::from_code(&to), &setup)?;
+    let mut translator = Translator::open(&dir, &from, &to, &setup)?;
     if let Some(n) = beams {
         translator.search.beams = n;
     }
@@ -148,7 +168,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let lines: Vec<&str> = text.lines().collect();
         translator.sentences(&lines)?.join("\n")
     } else {
-        let options = Options { protector: Protector::new(keep), join_lines };
+        let options =
+            Options { protector: Protector::new(keep), glossary: Glossary::new(glossary), context, join_lines };
         let out = translator.translate(&text, &options)?;
         for w in &out.warnings {
             eprintln!("aviso: falta el número {} en la traducción: {:?} -> {:?}", w.number, w.source, w.translation);

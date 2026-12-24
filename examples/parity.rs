@@ -1,25 +1,27 @@
-//! `parity MODEL REFERENCE.jsonl [--device cpu] [--dtype f32] [--quant q8_0] [--batch 8] [--limit N]
+//! `parity MODEL FROM TO REFERENCE.jsonl [--device cpu] [--dtype f32] [--quant q8_0] [--batch 8] [--limit N]
 //! [--out FILE] [--one-by-one]`
 //!
-//! Translates the sources of a file made by scripts/reference.py and compares source tokens,
-//! generated tokens, score and text with the reference. `--one-by-one` waits for
+//! Translates the sources of a file made by scripts/reference.py or reference_llm.py and compares
+//! source tokens, generated tokens, score and text with the reference. `--one-by-one` waits for
 //! each sentence before the next. `--out` writes one translation per line.
 
 use std::path::Path;
 use std::time::Instant;
-use translate_rs::{Language, Translator};
+use translate_rs::{Engine, Translator};
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let setup = forja::Setup::from_args(&mut args).unwrap();
     let option = |name: &str| args.iter().position(|a| a == name).map(|i| args[i + 1].clone());
-    let other = Language::Other;
-    let mut t = Translator::open(Path::new(&args[0]), other, other, &setup).unwrap();
+    let mut t = Translator::open(Path::new(&args[0]), &args[1], &args[2], &setup).unwrap();
+    if matches!(t.engine, Engine::Llm(_)) {
+        t.search.max_length = 512;
+    }
     if let Some(n) = option("--batch") {
         t.batch = n.parse().unwrap();
     }
     let limit = option("--limit").map_or(usize::MAX, |n| n.parse().unwrap());
-    let rows: Vec<serde_json::Value> = std::fs::read_to_string(&args[1])
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(&args[3])
         .unwrap()
         .lines()
         .take(limit)
@@ -27,7 +29,7 @@ fn main() {
         .collect();
     let ids = |v: &serde_json::Value| -> Vec<u32> { serde_json::from_value(v.clone()).unwrap() };
 
-    let sources: Vec<Vec<u32>> = rows.iter().map(|r| t.encode(r["source"].as_str().unwrap())).collect();
+    let sources: Vec<Vec<u32>> = rows.iter().map(|r| t.encode(r["source"].as_str().unwrap()).unwrap()).collect();
     let warm = Instant::now();
     t.hypotheses(&sources[..sources.len().min(2)]).unwrap();
     let warm = warm.elapsed();
@@ -47,9 +49,12 @@ fn main() {
         let want = row["text"].as_str().unwrap();
         same_input += (*source == ids(&row["input"])) as usize;
         same_text += (text == want) as usize;
-        if best.tokens == ids(&row["tokens"]) {
+        // Only the references of Marian have the final token.
+        let want_tokens = ids(&row["tokens"]);
+        let ended = best.tokens.split_last().is_some_and(|(_, tokens)| tokens == want_tokens);
+        if best.tokens == want_tokens || (row["score"].is_null() && ended) {
             same_tokens += 1;
-            worst = worst.max((best.score as f64 - row["score"].as_f64().unwrap()).abs());
+            worst = worst.max((best.score as f64 - row["score"].as_f64().unwrap_or(best.score as f64)).abs());
         } else {
             println!(
                 "source: {}\n  here:      {:.6} {text}\n  reference: {:.6} {want}",

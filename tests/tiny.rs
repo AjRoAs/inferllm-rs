@@ -4,7 +4,7 @@
 
 use forja::{DType, Device, Setup};
 use std::path::PathBuf;
-use translate_rs::{Language, Options, Protector, Translator};
+use translate_rs::{Options, Protector, Translator};
 
 fn devices() -> Vec<Device> {
     let ids: Vec<String> = match std::env::var("TRANSLATE_RS_TEST_DEVICES") {
@@ -18,7 +18,7 @@ fn devices() -> Vec<Device> {
 
 fn open(name: &str, setup: &Setup) -> Translator {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
-    Translator::open(&dir, Language::Spanish, Language::English, setup).unwrap()
+    Translator::open(&dir, "es", "en", setup).unwrap()
 }
 
 type Case = (String, Vec<u32>, Vec<(Vec<u32>, f32)>, String);
@@ -42,10 +42,10 @@ fn cases(name: &str) -> Vec<Case> {
 #[test]
 fn same_beams_as_transformers() {
     for device in devices() {
-        for name in ["tiny-a", "tiny-b"] {
+        for name in ["tiny-a", "tiny-b", "tiny-t5"] {
             let mut t = open(name, &Setup::new(&device));
             let cases = cases(name);
-            let sources: Vec<Vec<u32>> = cases.iter().map(|c| t.encode(&c.0)).collect();
+            let sources: Vec<Vec<u32>> = cases.iter().map(|c| t.encode(&c.0).unwrap()).collect();
             for (source, c) in sources.iter().zip(&cases) {
                 assert_eq!(*source, c.1, "{:?}", c.0);
             }
@@ -92,7 +92,8 @@ fn documents_keep_their_parts() {
     ] {
         assert_eq!(out.matches(kept).count(), text.matches(kept).count(), "{kept:?} in {out:?}");
     }
-    let options = Options { protector: Protector::new(["Marca Azul".to_string()]), join_lines: true };
+    let options =
+        Options { protector: Protector::new(["Marca Azul".to_string()]), join_lines: true, ..Options::default() };
     let out = t.translate("La\nMarca Azul\nes así", &options).unwrap().text;
     assert!(out.contains("Marca Azul") && !out.contains('\n'), "{out:?}");
 }
@@ -108,7 +109,9 @@ fn odd_texts() {
     for s in ["palabra ".repeat(400), "ñ".repeat(900), format!("<a href='{}'>x</a> y", "z ".repeat(900))] {
         t.translate(&s, &Options::default()).unwrap();
     }
-    assert!(!t.encode("a </s> <pad> <unk>")[..].iter().rev().skip(1).any(|&i| i == t.model.config.eos));
+    let ids = t.encode("a </s> <pad> <unk>").unwrap();
+    let (end, text) = ids.split_last().unwrap();
+    assert!(!text.contains(end));
     assert!(matches!(t.sentences(&[&"ñ ".repeat(900)]), Err(translate_rs::Error::TooLong { .. })));
     assert_eq!(t.sentences(&[]).unwrap(), Vec::<String>::new());
 }
@@ -133,7 +136,7 @@ fn damaged_models() {
                 1 => std::fs::write(&path, b"{}").unwrap(),
                 _ => std::fs::remove_file(&path).unwrap(),
             }
-            let opened = Translator::open(&dir, Language::Other, Language::Other, &Setup::default());
+            let opened = Translator::open(&dir, "", "", &Setup::default());
             // Without generation settings those of config.json are used, if they are there.
             assert!(opened.is_err() || i == 1, "{broken} {change}");
             failures += opened.is_err() as usize;
