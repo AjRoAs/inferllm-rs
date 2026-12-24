@@ -200,6 +200,44 @@ Antes de esta fase, inferllm-rs iba a 0,33 veces la velocidad de llama.cpp en CP
 
 **Lo que queda.** Leer el prompt en CUDA va de 3 a 5 veces más lento que llama.cpp, y en el modelo de 4B generar apenas pasa de la mitad ([PENDIENTE.md](../../forja-rs/docs/PENDIENTE.md)). HIP, Vulkan y OpenCL no se han comparado con llama.cpp.
 
+## Modelo repartido entre dispositivos
+
+24 de diciembre de 2026, RTX 5060 Ti (16 GB), Radeon 880M, XDNA 2 y CPU.
+
+**Un modelo que no cabe en la GPU.** Qwen3-8B en `f32` ocupa 32,8 GB (el `Q8_0` pasado a `f32` con `llama-quantize`). Con `--device cuda:0+cpu`, 17 capas y la salida van a la RTX y 19 capas a la CPU. Con el prompt `The history of the Roman Empire can be divided into`, los 64 tokens greedy son **los mismos, byte a byte**, que con todo en la CPU.
+
+**Modelos pequeños,** `f32`, 48 tokens de un prompt, comparados con la CPU sola:
+
+| Modelo | `--device` con el mismo texto |
+|---|---|
+| Qwen3-0.6B | `cuda:0`, `cuda:0+cpu`, `8@cuda:0+cpu`, `8@cuda:0+4@gpu:1+cpu`, `6@xdna+cuda:0`, `auto` |
+| Llama 3.2 1B | `cuda:0`, `cuda:0+cpu`, `8@cuda:0+cpu`, `8@cuda:0+4@gpu:1+cpu` |
+
+Las pruebas de `tests/models.rs` contra llama.cpp y transformers (con GPTQ, AWQ y bitsandbytes) también pasan con `FORJA_TEST_DEVICE=8@cuda:0+cpu`; las de Mistral, Gemma y YaRN no se han ejecutado repartidas. Con `Q8_0` el texto puede cambiar al mover capas: la CPU redondea las activaciones a 8 bits y las GPU no, y los empates se resuelven distinto, como se explica arriba.
+
+**Velocidad con el mismo reparto que llama.cpp,** en tokens/s y con la proporción de cada ronda entre paréntesis. 6 hilos en los dos, `scripts/bench.py --devices N@cuda:0+cpu`. Otros procesos ocupaban entre 14 y 19 de los 20 hilos, así que solo sirven las proporciones, y con mucho margen:
+
+| Modelo | Capas en la GPU | Rondas | Leer 128 tokens: inferllm-rs / llama.cpp | Generar: inferllm-rs / llama.cpp |
+|---|---|---:|---|---|
+| Qwen3-8B `f32`, 32,8 GB | 12 de 36 | 2 | 9,4 / 34 y 15 / 40 (0,27 y 0,37) | 0,85 / 2,1 y 1,2 / 2,7 (0,40 y 0,44) |
+| Qwen3-8B `Q8_0` | 18 de 36 | 3 | 32 / 82 (0,23 a 0,42) | 3,7 / 1,8 (1,37 a 2,05) |
+| Llama 3.2 1B `f32` | 8 de 16 | 3 | 60 / 157 (0,27 a 0,43) | 7,5 / 2,5 (1,21 a 2,99) |
+| Llama 3.2 1B `f32`, repetido | 8 de 16 | 3 | 63 / 154 (0,31 a 0,41) | 8,4 / 7,3 (0,51 a 2,89) |
+
+- **Leer el prompt es 2,5 a 4 veces más lento.** No es por repartir: con todo en la CPU la proporción es la misma (0,38). llama.cpp además sube a la GPU los pesos de las capas de la CPU cuando el prompt es largo; sin eso (`-nopo 1`) sigue ganando en Llama 3.2 1B (0,34).
+- **Generar:** en el modelo de 8B en `f32`, inferllm-rs va a menos de la mitad. En los otros dos las rondas se contradicen, y no se puede decir quién gana.
+- **Repartir frente a la CPU sola,** Qwen3-8B `f32` con 17 capas en la GPU y todos los hilos, una medida: 1,8 tokens/s contra 0,8.
+
+**`--device auto`** frente al mejor dispositivo solo, generando 64 tokens, por rondas alternadas (mediana de las proporciones; en las dos filas de 6 rondas, con una segunda copia del dispositivo como control):
+
+| Modelo | Dispositivos | Elige | `auto` / mejor | Control |
+|---|---|---|---:|---:|
+| Qwen3-0.6B `Q8_0`, 5 rondas | RTX, Radeon, CPU | RTX (282 tokens/s; Radeon 61, CPU 32) | 0,99 | |
+| Qwen3-0.6B `f32`, 6 rondas | RTX, Radeon, CPU | RTX | 0,99 | 1,00 |
+| Qwen3-0.6B `Q8_0`, 6 rondas | sin la RTX | CPU (60-63; Radeon 50) | 1,03 | |
+
+Una tanda anterior de 5 rondas con el `f32`, sin control, dio 0,80 eligiendo también la RTX: otro proceso entrenaba en la misma GPU.
+
 ## Cuantización: perplejidad
 
 WikiText-2 (test) entero, 584 fragmentos de 512 tokens, contando la segunda mitad de cada uno como `llama-perplexity`. La calibración usa los primeros 128 fragmentos de 512 tokens del conjunto de entrenamiento. Menos es mejor. El programa que mide es inferllm-rs en CUDA.

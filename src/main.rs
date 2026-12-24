@@ -37,6 +37,8 @@
 //!
 //! `-m` takes a GGUF file or a directory of Hugging Face. All of them take forja's options, `--device`,
 //! `--dtype`, `--quant` and `--imatrix`: see [`forja::Setup`].
+//!
+//! `--device cuda:0+cpu` puts on the CPU the layers that the GPU has no memory for.
 
 mod bench;
 
@@ -264,7 +266,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             cache,
         };
         println!("{}", setup.describe());
-        let model = source.load()?;
+        let model = source.place(&setup, options.prompt.max(options.tokens), cache)?.load()?;
         setup.run(|| bench::run(&model, &options));
         return Ok(());
     }
@@ -278,6 +280,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let chunks = text::chunks(&source.tokenizer()?, &text, size, most)?;
         let (start, count) = (Instant::now(), chunks.len());
         eprintln!("{}, {count} chunks of {size} tokens", setup.describe());
+        let source = source.place(&setup, size, None)?;
         let mut model = source.load()?;
         let progress = |i: usize, of: usize| {
             eprint!("\r{}/{of}, {:.0} s", i + 1, start.elapsed().as_secs_f64());
@@ -363,7 +366,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         num(&["--seed"], 1.0)? as u64,
     );
 
+    let reference = flag(&["--ref"]);
+    let after = reference.as_ref().map_or(n, |text| tokenizer.encode_raw(text, false).len());
+    let context = num(&["-c"], 0.0)? as usize;
     let t0 = Instant::now();
+    let source = source.place(&setup, context.max(ids.len() + after), cache)?;
     let mut model = source.load()?;
     let loaded = t0.elapsed();
     let factor = num(&["--rope-scale"], 1.0)? as f32;
@@ -390,11 +397,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let model = model;
     let mut session = model.session(cache);
     if command == "margin" {
-        let text = flag(&["--ref"]).ok_or("margin needs --ref TEXT, the reference continuation")?;
+        let text = reference.ok_or("margin needs --ref TEXT, the reference continuation")?;
         return setup.run(|| margin(&model, &mut session, &tokenizer, &ids, &text));
     }
     if command == "logprobs" {
-        let text = flag(&["--ref"]).unwrap_or_default();
+        let text = reference.unwrap_or_default();
         let k = num(&["-k"], 10.0)? as usize;
         setup.run(|| logprobs(&model, &mut session, &tokenizer, &ids, &text, k));
         return Ok(());

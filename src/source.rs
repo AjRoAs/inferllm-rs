@@ -4,9 +4,12 @@
 //! Inside, both look like GGUF: the weights take its names and the JSON files become its metadata,
 //! so the rest of the crate knows only one format.
 
+use crate::model::{HEAD, Layer, TABLE};
 use crate::{Config, Model, Template, Tokenizer};
 use forja::io::gguf::{self, Value};
 use forja::io::{Remap, Storage, Weight, Weights};
+use forja::nn::KvCache;
+use forja::placement::Blocks;
 use forja::{DType, Device, Error, Result, Setup, Tensor};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
@@ -210,15 +213,52 @@ impl Source {
         Template::from_metadata(&self.metadata, &self.tokenizer()?)
     }
 
-    /// Reads the weights.
-    pub fn load(&self) -> Result<Model> {
+    /// Decides which device holds each layer, when `--device` gives several, for sequences of up to
+    /// `context` tokens with a cache stored as `cache`. [`Source::load`] then reads them there.
+    pub fn place(self, setup: &Setup, context: usize, cache: Option<DType>) -> Result<Source> {
+        setup.check_parts(&[])?;
+        if !setup.devices.is_split() {
+            return Ok(self);
+        }
+        let config = self.config()?;
+        let entries = config.kv_heads * config.head_dim * context.max(64);
+        let mut blocks = Blocks::new("blk.")
+            .output(["output.", "output_norm."])
+            .state([cache.unwrap_or(DType::F32).bytes(entries); 2]);
+        if !self.weights.contains(HEAD) {
+            blocks = blocks.tied(TABLE);
+        }
+        let state = [1, config.embd];
+        let (weights, placement) = setup.place(self.weights, &blocks, &state, |w| {
+            let (layer, config) = (Layer::load(w, 0, config.windows[0])?, config.clone());
+            let mut cache = cache.map_or_else(KvCache::new, KvCache::with_dtype);
+            Ok(Box::new(move |x| {
+                let at = cache.len();
+                let places = config.places(at..at + 1, x.device());
+                config.step(&layer, x, &places, &mut cache)
+            }))
+        })?;
+        for m in placement.measured() {
+            let (name, block, copy) = (m.device.name(), m.block, m.copy);
+            eprintln!("{name}: {block:.1?} a layer and token, {copy:.1?} to copy the state both ways");
+        }
+        eprintln!("{placement}");
+        Ok(Source { weights, ..self })
+    }
+
+    fn config(&self) -> Result<Config> {
         let mut config = Config::from_metadata(&self.metadata)?;
         if self.dir.is_some() {
             // The rows of queries and keys are read as they are: reordering them, as the converter
             // to GGUF does, would open the weights that are in blocks.
             config.rope.interleaved = false;
         }
-        Model::with_config(&self.weights, config)
+        Ok(config)
+    }
+
+    /// Reads the weights.
+    pub fn load(&self) -> Result<Model> {
+        Model::with_config(&self.weights, self.config()?)
     }
 
     /// Writes the weights as they are loaded. A model of Hugging Face becomes a GGUF file, like

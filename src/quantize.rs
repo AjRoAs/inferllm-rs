@@ -206,7 +206,7 @@ fn awq_layer(
         false => None,
     };
     let feed = search(&["ffn_gate", "ffn_up"], &inputs[2], &|l, h| {
-        model.feed(l, h)
+        model.config.feed(l, h)
     })?;
     let down = search(&["ffn_down"], &inputs[3], &|l, x| l.down.forward(x))?;
 

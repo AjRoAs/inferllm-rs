@@ -14,16 +14,17 @@
 //! and unsloth/Qwen3-0.6B-bnb-4bit, by the last part of their names. A missing model is a failure,
 //! not a skip.
 
-use forja::{DType, Device, Setup, io::Recipe};
+use forja::{DType, Setup, io::Recipe};
 use inferllm_rs::{Chat, Model, RopeScaling, Sampler, Source, Tokenizer, generate};
 
 fn open(file: &str) -> Source {
     let dir = std::env::var("INFERLLM_MODELS").expect("INFERLLM_MODELS is not set");
-    let device =
-        Device::open(&std::env::var("FORJA_TEST_DEVICE").unwrap_or_else(|_| "cpu".into())).unwrap();
-    let mut setup = Setup::new(&device);
+    // What `--device` takes, also several: `8@cuda:0+cpu`.
+    let device = std::env::var("FORJA_TEST_DEVICE").unwrap_or_else(|_| "cpu".into());
+    let mut setup = Setup::from_args(&mut vec!["--device".into(), device]).unwrap();
     setup.recipe = Recipe::new().float(DType::F32).unwrap();
-    Source::open(format!("{dir}/{file}"), &setup).unwrap()
+    let source = Source::open(format!("{dir}/{file}"), &setup).unwrap();
+    source.place(&setup, 1024, None).unwrap()
 }
 
 fn greedy(model: &Model, tokenizer: &Tokenizer, ids: &[u32], max: usize) -> Vec<u32> {

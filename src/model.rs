@@ -5,6 +5,9 @@
 //! positions and grouped-query attention with a cache. What changes from one family to another is
 //! in [`Config`] or in which tensors the file has: biases on the projections (Qwen2), RMSNorm on
 //! each query and key head (Qwen3, Gemma 3), RMSNorm after each block (Gemma 2 and 3).
+//!
+//! Each layer computes where its weights are, so they may be on several devices: see
+//! [`crate::Source::place`].
 
 use crate::source::{Metadata, ROPE_FACTORS};
 use forja::io::gguf::{Gguf, Value};
@@ -61,6 +64,9 @@ pub struct Config {
     yarn: Yarn,
     yarn_weight: f32,
 }
+
+pub(crate) const TABLE: &str = "token_embd.weight";
+pub(crate) const HEAD: &str = "output.weight";
 
 impl Config {
     pub fn from_gguf(g: &Gguf) -> Result<Config> {
@@ -304,7 +310,7 @@ pub(crate) struct Layer {
 }
 
 /// What attention needs to know of the positions of some tokens.
-struct Places {
+pub(crate) struct Places {
     /// Rotary tables, and those of the layers with a window where they differ.
     global: (Tensor, Tensor),
     local: Option<(Tensor, Tensor)>,
@@ -313,6 +319,38 @@ struct Places {
 }
 
 impl Layer {
+    /// `window` is that of [`Config::windows`].
+    pub fn load(w: &Weights, i: usize, window: Option<usize>) -> Result<Layer> {
+        let p = |s: &str| format!("blk.{i}.{s}");
+        let linear = |s: &str| -> Result<Linear> {
+            let name = p(&format!("{s}.weight"));
+            Ok(Linear {
+                weight: w.weight(&name)?,
+                name,
+                bias: w.find(&p(&format!("{s}.bias")))?,
+            })
+        };
+        Ok(Layer {
+            attn_norm: w.tensor(&p("attn_norm.weight"))?,
+            q: linear("attn_q")?,
+            k: linear("attn_k")?,
+            v: linear("attn_v")?,
+            q_norm: w.find(&p("attn_q_norm.weight"))?,
+            k_norm: w.find(&p("attn_k_norm.weight"))?,
+            out: linear("attn_output")?,
+            attn_post_norm: w.find(&p("post_attention_norm.weight"))?,
+            ffn_norm: w.tensor(&p("ffn_norm.weight"))?,
+            gate: linear("ffn_gate")?,
+            up: linear("ffn_up")?,
+            down: linear("ffn_down")?,
+            ffn_post_norm: w.find(&p("post_ffw_norm.weight"))?,
+            window,
+        })
+    }
+    /// Where its weights are.
+    pub fn device(&self) -> &Device {
+        self.attn_norm.device()
+    }
     pub fn linears(&self) -> [&Linear; 7] {
         [&self.q, &self.k, &self.v, &self.out, &self.gate, &self.up, &self.down]
     }
@@ -357,121 +395,15 @@ impl Session {
     }
 }
 
-impl Model {
-    /// Reads a GGUF model to the device and in the types that `w` says. [`crate::Source`] opens the
-    /// other formats too.
-    pub fn load(w: &Weights) -> Result<Model> {
-        let g = w.gguf().ok_or_else(|| Error::Format("the model is not a GGUF file".into()))?;
-        Model::with_config(w, Config::from_gguf(g)?)
-    }
-
-    /// Reads weights with the names of GGUF.
-    pub fn with_config(w: &Weights, mut config: Config) -> Result<Model> {
-        if w.contains("rope_freqs.weight") {
-            // LLaMA 3.1 and later: divisors of the rotary frequencies.
-            config.rope.factors = Some(w.tensor("rope_freqs.weight")?.to_vec());
-        }
-        let t = |name: &str| w.tensor(name);
-        let opt = |name: &str| w.find(name);
-        let mut layers = Vec::with_capacity(config.layers);
-        for (i, &window) in config.windows.iter().enumerate() {
-            let p = |s: &str| format!("blk.{i}.{s}");
-            let linear = |s: &str| -> Result<Linear> {
-                let name = p(&format!("{s}.weight"));
-                Ok(Linear {
-                    weight: w.weight(&name)?,
-                    name,
-                    bias: opt(&p(&format!("{s}.bias")))?,
-                })
-            };
-            layers.push(Layer {
-                attn_norm: t(&p("attn_norm.weight"))?,
-                q: linear("attn_q")?,
-                k: linear("attn_k")?,
-                v: linear("attn_v")?,
-                q_norm: opt(&p("attn_q_norm.weight"))?,
-                k_norm: opt(&p("attn_k_norm.weight"))?,
-                out: linear("attn_output")?,
-                attn_post_norm: opt(&p("post_attention_norm.weight"))?,
-                ffn_norm: t(&p("ffn_norm.weight"))?,
-                gate: linear("ffn_gate")?,
-                up: linear("ffn_up")?,
-                down: linear("ffn_down")?,
-                ffn_post_norm: opt(&p("post_ffw_norm.weight"))?,
-                window,
-            });
-        }
-        let embd = t("token_embd.weight")?;
-        // Tied embeddings when there is no separate output matrix.
-        let (name, weight) = match w.contains("output.weight") {
-            true => ("output.weight", w.weight("output.weight")?),
-            false => ("token_embd.weight", embd.clone().into()),
-        };
-        let output = Linear { name: name.into(), weight, bias: None };
-        Ok(Model {
-            embd,
-            norm: t("output_norm.weight")?,
-            output,
-            layers,
-            config,
-        })
-    }
-
-    /// Number of tokens the model knows.
-    pub fn vocabulary(&self) -> usize {
-        self.embd.shape()[0]
-    }
-
-    /// An empty sequence. `cache` is the type keys and values are stored in.
-    pub fn session(&self, cache: Option<DType>) -> Session {
-        let c = cache.map_or_else(KvCache::new, KvCache::with_dtype);
-        Session {
-            caches: vec![c; self.layers.len()],
-        }
-    }
-
+/// What a layer computes. It depends on the configuration alone, so a layer can run without the rest
+/// of the model.
+impl Config {
     fn norm(&self, x: &Tensor, w: &Tensor) -> Tensor {
-        x.rms_norm(w, self.config.eps)
+        x.rms_norm(w, self.eps)
     }
 
-    /// Runs `tokens` after the ones already in `s` and returns the logits of the last one.
-    ///
-    /// Long inputs go through the layers in parts of [`BATCH`] tokens, as in llama.cpp: the scores
-    /// of attention take memory in proportion to the tokens of a part times all the ones before.
-    pub fn forward(&self, tokens: &[u32], s: &mut Session) -> Tensor {
-        let parts = tokens.chunks(BATCH);
-        let last = parts.map(|part| self.layers(part, s)).last().expect("no tokens to run");
-        self.head(&last).reshape(&[self.vocabulary()])
-    }
-
-    /// Runs `tokens` on their own and returns the logits after `count` of them from `first` on,
-    /// `[count, vocabulary]`.
-    pub fn logits(&self, tokens: &[u32], first: usize, count: usize) -> Tensor {
-        let layers = self.layers.iter();
-        let x = layers.fold(self.embed(tokens), |x, layer| self.through(layer, &x));
-        self.head(&x.narrow(0, first, count))
-    }
-
-    /// The logits of some states after the last layer.
-    fn head(&self, x: &Tensor) -> Tensor {
-        let logits = self.output.forward(&self.norm(x, &self.norm));
-        match self.config.logit_cap {
-            Some(cap) => &(&logits * (1.0 / cap)).tanh() * cap,
-            None => logits,
-        }
-    }
-
-    /// The state before the first layer, in F32 whatever the table is stored in.
-    pub(crate) fn embed(&self, tokens: &[u32]) -> Tensor {
-        let x = self.embd.select(tokens).to_dtype(DType::F32);
-        match self.config.embd_scale {
-            Some(scale) => &x * scale,
-            None => x,
-        }
-    }
-
-    fn places(&self, positions: std::ops::Range<usize>, device: &Device) -> Places {
-        let c = &self.config;
+    pub(crate) fn places(&self, positions: std::ops::Range<usize>, device: &Device) -> Places {
+        let c = self;
         let positions: Vec<usize> = positions.collect();
         let tables = |rope: &Rope| rope.tables(&positions, device);
         let growth = c.query_growth.and_then(|(beta, length)| {
@@ -489,14 +421,8 @@ impl Model {
         }
     }
 
-    /// The state after `layer` of a text of its own.
-    pub(crate) fn through(&self, layer: &Layer, x: &Tensor) -> Tensor {
-        let places = self.places(0..x.shape()[0], x.device());
-        self.step(layer, x, &places, &mut KvCache::new())
-    }
-
     /// The state after `layer`, with what came before in `cache`.
-    fn step(&self, layer: &Layer, x: &Tensor, places: &Places, cache: &mut KvCache) -> Tensor {
+    pub(crate) fn step(&self, layer: &Layer, x: &Tensor, places: &Places, cache: &mut KvCache) -> Tensor {
         let after = |x: Tensor, norm: &Option<Tensor>| match norm {
             Some(w) => self.norm(&x, w),
             None => x,
@@ -507,23 +433,6 @@ impl Model {
         &x + &after(f, &layer.ffn_post_norm)
     }
 
-    /// Attention over a text of its own.
-    pub(crate) fn attend(&self, layer: &Layer, h: &Tensor) -> Tensor {
-        let places = self.places(0..h.shape()[0], h.device());
-        self.attention(layer, h, &places, &mut KvCache::new())
-    }
-
-    /// The hidden state of the last of `tokens` after every layer.
-    fn layers(&self, tokens: &[u32], s: &mut Session) -> Tensor {
-        let (t, pos) = (tokens.len(), s.len());
-        let mut x = self.embed(tokens);
-        let places = self.places(pos..pos + t, x.device());
-        for (layer, cache) in self.layers.iter().zip(&mut s.caches) {
-            x = self.step(layer, &x, &places, cache);
-        }
-        x.narrow(0, t - 1, 1)
-    }
-
     fn attention(
         &self,
         layer: &Layer,
@@ -531,7 +440,7 @@ impl Model {
         places: &Places,
         cache: &mut KvCache,
     ) -> Tensor {
-        let c = &self.config;
+        let c = self;
         let (t, hd) = (h.shape()[0], c.head_dim);
         let proj = |l: &Linear, heads: usize| {
             l.forward(h).reshape(&[1, t, heads, hd]).permute(&[0, 2, 1, 3])
@@ -566,11 +475,124 @@ impl Model {
 
     pub(crate) fn feed(&self, layer: &Layer, h: &Tensor) -> Tensor {
         let (gate, up) = (layer.gate.forward(h), layer.up.forward(h));
-        let f = if self.config.gelu {
+        let f = if self.gelu {
             &gate.gelu() * &up
         } else {
             gate.swiglu(&up)
         };
         layer.down.forward(&f)
+    }
+}
+
+impl Model {
+    /// Reads a GGUF model to the devices and in the types that `w` says. [`crate::Source`] opens the
+    /// other formats too.
+    pub fn load(w: &Weights) -> Result<Model> {
+        let g = w.gguf().ok_or_else(|| Error::Format("the model is not a GGUF file".into()))?;
+        Model::with_config(w, Config::from_gguf(g)?)
+    }
+
+    /// Reads weights with the names of GGUF.
+    pub fn with_config(w: &Weights, mut config: Config) -> Result<Model> {
+        if w.contains("rope_freqs.weight") {
+            // LLaMA 3.1 and later: divisors of the rotary frequencies.
+            config.rope.factors = Some(w.tensor("rope_freqs.weight")?.to_vec());
+        }
+        let layers = config.windows.iter().enumerate();
+        let layers = layers.map(|(i, &window)| Layer::load(w, i, window)).collect::<Result<_>>()?;
+        let (embd, norm) = (w.tensor(TABLE)?, w.tensor("output_norm.weight")?);
+        // Tied embeddings when there is no separate output matrix.
+        let (name, weight) = match w.contains(HEAD) {
+            true => (HEAD, w.weight(HEAD)?),
+            false if embd.device() == norm.device() => (TABLE, embd.clone().into()),
+            false => (TABLE, w.weight_on(TABLE, norm.device())?),
+        };
+        let output = Linear { name: name.into(), weight, bias: None };
+        Ok(Model {
+            embd,
+            norm,
+            output,
+            layers,
+            config,
+        })
+    }
+
+    /// Number of tokens the model knows.
+    pub fn vocabulary(&self) -> usize {
+        self.embd.shape()[0]
+    }
+
+    /// An empty sequence. `cache` is the type keys and values are stored in.
+    pub fn session(&self, cache: Option<DType>) -> Session {
+        let c = cache.map_or_else(KvCache::new, KvCache::with_dtype);
+        Session {
+            caches: vec![c; self.layers.len()],
+        }
+    }
+
+    /// Runs `tokens` after the ones already in `s` and returns the logits of the last one.
+    ///
+    /// Long inputs go through the layers in parts of [`BATCH`] tokens, as in llama.cpp: the scores
+    /// of attention take memory in proportion to the tokens of a part times all the ones before.
+    pub fn forward(&self, tokens: &[u32], s: &mut Session) -> Tensor {
+        let parts = tokens.chunks(BATCH);
+        let last = parts.map(|part| self.layers(part, s)).last().expect("no tokens to run");
+        self.head(&last).reshape(&[self.vocabulary()])
+    }
+
+    /// Runs `tokens` on their own and returns the logits after `count` of them from `first` on,
+    /// `[count, vocabulary]`.
+    pub fn logits(&self, tokens: &[u32], first: usize, count: usize) -> Tensor {
+        let layers = self.layers.iter();
+        let x = layers.fold(self.embed(tokens), |x, layer| self.through(layer, &x));
+        self.head(&x.narrow(0, first, count))
+    }
+
+    /// The logits of some states after the last layer.
+    fn head(&self, x: &Tensor) -> Tensor {
+        let x = x.to_device(self.norm.device());
+        let logits = self.output.forward(&self.config.norm(&x, &self.norm));
+        match self.config.logit_cap {
+            Some(cap) => &(&logits * (1.0 / cap)).tanh() * cap,
+            None => logits,
+        }
+    }
+
+    /// The state before the first layer, in F32 whatever the table is stored in.
+    pub(crate) fn embed(&self, tokens: &[u32]) -> Tensor {
+        let x = self.embd.select(tokens).to_dtype(DType::F32);
+        match self.config.embd_scale {
+            Some(scale) => &x * scale,
+            None => x,
+        }
+    }
+
+    /// The state after `layer` of a text of its own.
+    pub(crate) fn through(&self, layer: &Layer, x: &Tensor) -> Tensor {
+        let x = x.to_device(layer.device());
+        let places = self.config.places(0..x.shape()[0], x.device());
+        self.config.step(layer, &x, &places, &mut KvCache::new())
+    }
+
+    /// Attention over a text of its own.
+    pub(crate) fn attend(&self, layer: &Layer, h: &Tensor) -> Tensor {
+        let places = self.config.places(0..h.shape()[0], h.device());
+        self.config.attention(layer, h, &places, &mut KvCache::new())
+    }
+
+    /// The hidden state of the last of `tokens` after every layer.
+    fn layers(&self, tokens: &[u32], s: &mut Session) -> Tensor {
+        let (t, pos) = (tokens.len(), s.len());
+        let mut x = self.embed(tokens);
+        let mut places = None;
+        for (layer, cache) in self.layers.iter().zip(&mut s.caches) {
+            let device = layer.device();
+            if places.is_none() || x.device() != device {
+                x = x.to_device(device);
+                places = Some(self.config.places(pos..pos + t, device));
+            }
+            x = self.config.step(layer, &x, places.as_ref().expect("just made"), cache);
+        }
+        x.narrow(0, t - 1, 1)
     }
 }
