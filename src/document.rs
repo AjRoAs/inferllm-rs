@@ -1,6 +1,6 @@
 //! [`Translator::translate`]: whole texts, with what has to come out as it went in.
 
-use crate::glossary::{Glossary, mentions};
+use crate::glossary::{Glossary, capitalized, mentions};
 use crate::llm::Hints;
 use crate::protect::Protector;
 use crate::search::Hypothesis;
@@ -226,9 +226,9 @@ impl Translator {
         let (text, mut check) = best?;
         numbers::rewrite(&mut check, masked, self.from, &text, self.to);
         if let Some(fixed) = numbers::repair(&text, &check, self.from, self.to) {
-            return Some(unmask(&fixed, marks, job));
+            return Some(started(unmask(&fixed, marks, job), job));
         }
-        let text = unmask(&text, marks, job);
+        let text = started(unmask(&text, marks, job), job);
         warnings.extend(check.missing.into_iter().map(|n| Warning {
             number: n.text,
             source: job.source.clone(),
@@ -396,6 +396,17 @@ fn unmask(text: &str, marks: &[String], job: &Job) -> String {
     out + &text[at..]
 }
 
+/// The translation with a capital letter if a term of the glossary in lower case came to start it
+/// and the source starts with one.
+fn started(text: String, job: &Job) -> String {
+    let first = |s: &str| s.chars().find(|c| c.is_alphabetic());
+    let term = job.spans.iter().any(|s| s.term && text.starts_with(&s.out) && s.out.to_lowercase() == s.out);
+    match term && first(&job.source).is_some_and(char::is_uppercase) {
+        true => capitalized(&text),
+        false => text,
+    }
+}
+
 /// As a word of its own.
 fn appears_once(text: &str, mark: &str) -> bool {
     let mut found = text.match_indices(mark);
@@ -434,6 +445,21 @@ mod tests {
     fn paragraphs() {
         let text = "Una frase\ncortada en\ntres.\n\nOtra\r\n  más.\n- lista\n- dos\n\n\nFin\n";
         assert_eq!(join_lines(text), "Una frase cortada en tres.\n\nOtra más.\n- lista\n- dos\n\n\nFin\n");
+    }
+
+    #[test]
+    fn terms_start_sentences() {
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let options = Options {
+            glossary: Glossary::new([pair("banco", "pantry"), pair("teléfono", "iPhone")]),
+            ..Options::default()
+        };
+        let job = |s: &str| Job { spans: spans(s, &options), source: s.to_string(), context: String::new() };
+        let start = |text: &str, source: &str| started(text.to_string(), &job(source));
+        assert_eq!(start("pantry opens.", "El banco abre."), "Pantry opens.");
+        assert_eq!(start("pantry opens", "el banco abre"), "pantry opens");
+        assert_eq!(start("iPhone rings.", "El teléfono suena."), "iPhone rings.");
+        assert_eq!(start("the pantry", "El banco"), "the pantry");
     }
 
     #[test]

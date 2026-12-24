@@ -17,7 +17,7 @@ export HF_HUB_OFFLINE=1 OMP_WAIT_POLICY=passive
 row() { printf '%-34s carga %5s  %s\n' "$1" "$(cut -d' ' -f1 /proc/loadavg)" "$2"; }
 ours() {
     name=$1; shift
-    row "$name" "$(RAYON_NUM_THREADS=$threads "$parity" "$model" "$reference" --limit "$count" "$@" | tail -1 | grep -o '[0-9.]* s (.*tokens/s')"
+    row "$name" "$(RAYON_NUM_THREADS=$threads "$parity" "$model" "" "" "$reference" --limit "$count" "$@" | tail -1 | grep -o '[0-9.]* s (.*tokens/s')"
 }
 theirs() {
     name=$1; shift

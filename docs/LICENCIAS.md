@@ -9,6 +9,11 @@
 | [opus-mt-es-en](https://huggingface.co/Helsinki-NLP/opus-mt-es-en) | es → en | Apache-2.0 | CC-BY 4.0 | Atribución |
 | [opus-mt-en-es](https://huggingface.co/Helsinki-NLP/opus-mt-en-es) | en → es | Apache-2.0 | CC-BY 4.0 | Atribución |
 | [opus-mt-tc-big-en-es](https://huggingface.co/Helsinki-NLP/opus-mt-tc-big-en-es) (opcional) | en → es | CC-BY 4.0 | CC-BY 4.0 | Atribución |
+| [Index-Translate-2B](https://huggingface.co/IndexTeam/Index-Translate-2B) (opcional) | 150 idiomas | Apache-2.0 | Apache-2.0 | Conservar los avisos |
+| [Hy-MT2-1.8B](https://huggingface.co/tencent/Hy-MT2-1.8B) (opcional) | 33 idiomas | Apache-2.0 | Apache-2.0, © 2026 Tencent | Conservar los avisos |
+| [madlad400-3b-mt](https://huggingface.co/google/madlad400-3b-mt) (opcional) | más de 400 idiomas | Apache-2.0 | Apache-2.0 | Conservar los avisos |
+
+**MADLAD-400 es un modelo de investigación.** Su licencia permite el uso comercial, pero su ficha avisa de que no se ha evaluado para producción.
 
 **Las dos fuentes no coinciden en los pequeños.** Su ficha dice Apache-2.0, pero el [README de OPUS-MT](https://github.com/Helsinki-NLP/Opus-MT) dice que los modelos del Tatoeba Challenge, y estos lo son, están bajo CC-BY 4.0. Cumplir la más exigente, CC-BY 4.0, vale para ambas.
 
@@ -24,12 +29,12 @@ Con pesos convertidos o cuantizados y redistribuidos hay que cambiar «Sin cambi
 
 ## Dependencias de Rust
 
-Todas permisivas: MIT, Apache-2.0, Zlib, ISC, BSD-2-Clause, Unlicense y Unicode-3.0 (`cargo tree -e normal --prefix none -f '{l} {p}'`). `forja` es propia. `crates/spm` está escrito para este proyecto y no contiene código de Google.
+Todas permisivas: MIT, Apache-2.0, Zlib, ISC, BSD-2-Clause, Unlicense y Unicode-3.0 (`cargo tree -e normal --prefix none -f '{l} {p}'`). `forja` e `inferllm-rs` son propias. `crates/spm` está escrito para este proyecto y no contiene código de Google.
 
 ## Solo para pruebas
 
 - **FLORES-200** (CC-BY-SA 4.0): para medir. No está en el repositorio, ni sus frases en los datos de prueba.
-- **transformers, PyTorch, sentencepiece, sacrebleu:** referencias, fuera del programa.
+- **transformers, PyTorch, sentencepiece, sacrebleu, unbabel-comet y [wmt22-comet-da](https://huggingface.co/Unbabel/wmt22-comet-da) (Apache-2.0):** referencias, fuera del programa.
 - Los modelos diminutos de `tests/data` tienen pesos al azar; los de `crates/spm/tests/data` se entrenaron con la documentación de forja.
 
 ## No usar

@@ -31,8 +31,8 @@ Traduce texto sin conexión con OPUS-MT, Hy-MT2, Index-Translate o MADLAD-400.
       --quant FORMATO   pesos cuantizados: q8_0, q4_k, iq4_xs, nf4... PATRÓN=FORMATO decide para los
                         nombres que encajan: q4_k,shared=q8_0
       --fast            lo mismo que --quant q8_0: más rápido en CPU, con alguna palabra distinta
-      --beams N         haces de la búsqueda; por defecto los del modelo (4)
-      --batch N         frases a la vez; por defecto 8 en CPU y 32 en GPU
+      --beams N         haces de la búsqueda; por defecto los del modelo (4 en OPUS-MT, 1 en los demás)
+      --batch N         frases a la vez; por defecto 8 en CPU y 32 en GPU (16 con MADLAD-400)
       --threads N       hilos de CPU
   -h, --help            esta ayuda
 ";
