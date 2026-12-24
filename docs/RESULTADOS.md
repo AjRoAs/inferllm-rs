@@ -93,9 +93,9 @@ La de CPU es la residente, con las páginas del archivo que llama.cpp proyecta e
 
 ### Qué cambió
 
-Antes de esta fase, inferllm-rs iba a 0,33 veces la velocidad de llama.cpp en CPU y a 0,23 en CUDA: cada token copiaba la caché entera y cada capa eran unas 70 operaciones pequeñas. Ahora la caché se escribe en su sitio, la atención, RMSNorm, RoPE y SwiGLU van en una pasada, y los productos de CPU usan hilos que no se duermen entre bucle y bucle ([detalle](../../forja/docs/BACKENDS.md#operaciones-en-una-pasada)).
+Antes de esta fase, inferllm-rs iba a 0,33 veces la velocidad de llama.cpp en CPU y a 0,23 en CUDA: cada token copiaba la caché entera y cada capa eran unas 70 operaciones pequeñas. Ahora la caché se escribe en su sitio, la atención, RMSNorm, RoPE y SwiGLU van en una pasada, y los productos de CPU usan hilos que no se duermen entre bucle y bucle ([detalle](../../forja-rs/docs/BACKENDS.md#operaciones-en-una-pasada)).
 
-**Lo que queda.** Leer el prompt en CUDA va de 3 a 5 veces más lento que llama.cpp, y en el modelo de 4B generar apenas pasa de la mitad ([PENDIENTE.md](../../forja/docs/PENDIENTE.md)). HIP, Vulkan y OpenCL no se han comparado con llama.cpp.
+**Lo que queda.** Leer el prompt en CUDA va de 3 a 5 veces más lento que llama.cpp, y en el modelo de 4B generar apenas pasa de la mitad ([PENDIENTE.md](../../forja-rs/docs/PENDIENTE.md)). HIP, Vulkan y OpenCL no se han comparado con llama.cpp.
 
 ## Cómo repetirlo
 

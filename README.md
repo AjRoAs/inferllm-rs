@@ -1,6 +1,6 @@
 # inferllm-rs
 
-Generación de texto con modelos GGUF sobre [forja](https://github.com/AjRoAs/forja): el modelo, el tokenizador y el muestreo. forja pone lo genérico (lectura de GGUF, tablas RoPE, caché KV, atención con GQA, productos con pesos cuantizados); aquí va solo lo que es propio de un modelo de lenguaje.
+Generación de texto con modelos GGUF sobre [forja-rs](https://github.com/AjRoAs/forja-rs): el modelo, el tokenizador y el muestreo. forja-rs pone lo genérico (lectura de GGUF, tablas RoPE, caché KV, atención con GQA, productos con pesos cuantizados); aquí va solo lo que es propio de un modelo de lenguaje.
 
 ```sh
 cargo run --release -- generate -m Qwen3-0.6B-Q8_0.gguf -p "The capital of France is" -n 64

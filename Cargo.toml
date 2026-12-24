@@ -5,7 +5,7 @@ edition = "2024"
 description = "Text generation with GGUF language models on forja"
 
 [dependencies]
-forja = { path = "../forja" }
+forja = { package = "forja-rs", path = "../forja-rs" }
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 
 [profile.release]
