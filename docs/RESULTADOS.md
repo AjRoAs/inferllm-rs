@@ -124,7 +124,7 @@ Segundos en es→en, **frase a frase**, con 4 hilos, sin contar la carga del mod
 | Hy-MT2 | 16,0 / 7,9 / 8,2 | 7,5 / 9,1 / 12,5 | 34,8 / 32,2 / 59,1 | 84,3 / 83,0 / — |
 | MADLAD-400 | — / 10,2 / 14,9 | 9,9 / 10,3 / — | 34,8 / 35,2 / 44,4 | — / 77,8 / 48,3 |
 
-- **OPUS-MT es de 5 a 15 veces más rápido** que los demás en CPU. Por eso sigue siendo el modelo por defecto.
+- **OPUS-MT es de 4 a 15 veces más rápido** que los demás en CPU. Por eso sigue siendo el modelo por defecto.
 - **CPU:** `q8_0` tarda más o menos la mitad que transformers. En `bf16` la ventaja es de 1 a 1,5 veces.
 - **La ventaja en CUDA está inflada por la carga.** transformers lanza muchas operaciones pequeñas desde la CPU, y con la máquina llena espera por ella. No es de esperar tanta diferencia en una máquina libre.
 - **Por lotes gana transformers** con Index-Translate y Hy-MT2, que aquí van de uno en uno. Las 1012 líneas: 299 y 332 s en lotes de 8, frente a 665 y 772 s (es→en, `bf16`, en momentos distintos).
