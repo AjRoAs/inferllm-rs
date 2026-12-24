@@ -162,19 +162,30 @@ impl Translator {
         for &style in styles {
             let left: Vec<usize> = (0..jobs.len()).filter(|&i| out[i].is_none()).collect();
             let masked: Vec<(String, Vec<String>)> = left.iter().map(|&i| mask(&jobs[i], style)).collect();
-            let tokens = left.iter().zip(&masked).map(|(&i, (text, _))| {
-                let terms = jobs[i].spans.iter().filter(|s| s.term && matches!(style, Marks::None));
-                let mut terms: Vec<_> =
-                    terms.map(|s| (jobs[i].source[s.range.clone()].to_string(), s.out.clone())).collect();
-                terms.sort();
-                terms.dedup();
-                // What fails with context may work without it.
-                let context = if matches!(style, Marks::None) { jobs[i].context.clone() } else { String::new() };
-                self.encode_with(text, &Hints { terms, context })
-            });
-            let tokens = tokens.collect::<Result<Vec<_>, _>>()?;
-            for ((&i, (text, marks)), hypotheses) in left.iter().zip(&masked).zip(self.hypotheses(&tokens)?) {
-                out[i] = self.choose(&jobs[i], style, text, marks, &hypotheses, warnings);
+            let hypotheses = |told: bool| -> Result<Vec<Vec<Hypothesis>>, Error> {
+                let tokens = left.iter().zip(&masked).map(|(&i, (text, _))| {
+                    let terms = jobs[i].spans.iter().filter(|s| s.term && matches!(style, Marks::None));
+                    let mut terms: Vec<_> =
+                        terms.map(|s| (jobs[i].source[s.range.clone()].to_string(), s.out.clone())).collect();
+                    terms.sort();
+                    terms.dedup();
+                    let context = if told { jobs[i].context.clone() } else { String::new() };
+                    self.encode_with(text, &Hints { terms, context })
+                });
+                self.hypotheses(&tokens.collect::<Result<Vec<_>, _>>()?)
+            };
+            let mut all = hypotheses(false)?;
+            if matches!(style, Marks::None) && left.iter().any(|&i| !jobs[i].context.is_empty()) {
+                // Models translate the context too now and then, or instead of the text: what they
+                // do with it only counts if it is the same sentence as without it.
+                for (plain, told) in all.iter_mut().zip(hypotheses(true)?) {
+                    if same_sentence(&self.decode(&plain[0].tokens), &self.decode(&told[0].tokens)) {
+                        *plain = told;
+                    }
+                }
+            }
+            for ((&i, (text, marks)), hypotheses) in left.iter().zip(&masked).zip(all) {
+                out[i] = self.choose(&jobs[i], text, marks, &hypotheses, warnings);
             }
         }
         // What is left lost a mark both times.
@@ -186,22 +197,18 @@ impl Translator {
     fn choose(
         &self,
         job: &Job,
-        style: Marks,
         masked: &str,
         marks: &[String],
         hypotheses: &[Hypothesis],
         warnings: &mut Vec<Warning>,
     ) -> Option<String> {
-        // Only the first try has the context: a job without fixed parts must pass one of the others,
-        // or `around` would find the same job again.
-        let told = matches!(style, Marks::None);
         let mut best: Option<(String, numbers::Check)> = None;
         for h in hypotheses {
             let text = self.decode(&h.tokens);
             // A paragraph is a line.
             let text = if text.contains('\n') { text.split_whitespace().collect::<Vec<_>>().join(" ") } else { text };
             let kept = match marks {
-                [] => job.spans.iter().all(|s| s.kept(job, &text)) && !(told && leaks(job, &text)),
+                [] => job.spans.iter().all(|s| s.kept(job, &text)),
                 _ => marks.iter().all(|m| appears_once(&text, m)),
             };
             if !kept {
@@ -268,10 +275,37 @@ impl Span {
     }
 }
 
-/// Whether a translation is so long that it must have the context in it too.
-fn leaks(job: &Job, translation: &str) -> bool {
-    let length = |s: &str| s.chars().count();
-    !job.context.is_empty() && length(translation) > 2 * length(&job.source) + 40
+/// Whether two translations are of the same text: about as long, and with words in common. The
+/// limits are from 400 lines of FLORES-200 (docs/RESULTADOS.md).
+fn same_sentence(a: &str, b: &str) -> bool {
+    // Where words have no spaces between them, each letter is one.
+    let alone =
+        |c: char| matches!(c, '\u{e00}'..='\u{eff}' | '\u{1000}'..='\u{109f}' | '\u{1780}'..='\u{17ff}' | '\u{2e80}'..);
+    let words = |s: &str| -> Vec<String> {
+        let mut out = vec![String::new()];
+        for c in s.chars() {
+            if alone(c) || !c.is_alphanumeric() {
+                out.push(String::new());
+            }
+            if c.is_alphanumeric() {
+                out.last_mut().expect("never empty").extend(c.to_lowercase());
+            }
+        }
+        out.retain(|w| !w.is_empty());
+        out
+    };
+    let (length_a, length_b) = (a.chars().count(), b.chars().count());
+    let alike = |x: usize, y: usize| 4 * x <= 5 * y + 40;
+    let (words_a, mut words_b) = (words(a), words(b));
+    let total = words_a.len() + words_b.len();
+    let mut common = 0;
+    for w in &words_a {
+        if let Some(i) = words_b.iter().position(|x| x == w) {
+            words_b.swap_remove(i);
+            common += 1;
+        }
+    }
+    alike(length_a, length_b) && alike(length_b, length_a) && 20 * common >= 3 * total
 }
 
 /// The fixed parts of a text, in order and disjoint. What is kept goes before the glossary.
@@ -400,6 +434,21 @@ mod tests {
     fn paragraphs() {
         let text = "Una frase\ncortada en\ntres.\n\nOtra\r\n  más.\n- lista\n- dos\n\n\nFin\n";
         assert_eq!(join_lines(text), "Una frase cortada en tres.\n\nOtra más.\n- lista\n- dos\n\n\nFin\n");
+    }
+
+    #[test]
+    fn same_sentences() {
+        let plain = "Then he called his family.";
+        assert!(same_sentence(plain, "After that, she called her family."));
+        assert!(same_sentence("The bank was wet.", "The bench was wet."));
+        assert!(same_sentence("他累了。", "她累了。"));
+        // The context instead of the text, and both.
+        assert!(!same_sentence(
+            "She was exhausted and went to sleep.",
+            "My sister María returned yesterday from a trip."
+        ));
+        assert!(!same_sentence(plain, "Dr. Ruiz operated for six hours. After that, she called her family."));
+        assert!(!same_sentence(plain, ""));
     }
 
     #[test]
