@@ -2,15 +2,22 @@
 name = "inferllm-rs"
 version = "0.1.0"
 edition = "2024"
-description = "Text generation with GGUF language models on forja"
+description = "Text generation with GGUF and Hugging Face language models on forja"
 
 [dependencies]
 forja = { package = "forja-rs", path = "../forja-rs" }
+serde_json = "1"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# For tests: rebuilds much faster than release. Never measure speed with it.
+[profile.quick]
+inherits = "release"
+lto = "off"
+codegen-units = 16
 
 [profile.dev]
 opt-level = 1

@@ -4,10 +4,11 @@
 //! rotary positions, grouped-query attention with a cache, optional biases on the projections
 //! (Qwen2) and RMSNorm on each query and key head (Qwen3).
 
+use crate::source::{Metadata, ROPE_FACTORS};
 use forja::io::gguf::{Gguf, Value};
 use forja::io::{Weight, Weights};
 use forja::nn::{KvCache, Rope};
-use forja::{DType, Device, Error, Result, Tensor};
+use forja::{DType, Error, Result, Tensor};
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -24,6 +25,11 @@ pub struct Config {
 
 impl Config {
     pub fn from_gguf(g: &Gguf) -> Result<Config> {
+        Config::from_metadata(&g.metadata)
+    }
+
+    /// From the metadata of a GGUF file, or what [`crate::Source`] makes like it.
+    pub fn from_metadata(g: &Metadata) -> Result<Config> {
         let arch = g
             .get("general.architecture")
             .and_then(Value::as_str)
@@ -53,6 +59,10 @@ impl Config {
             num("rope.freq_base").unwrap_or(10000.0) as f32,
         );
         rope.interleaved = interleaved;
+        if let Some(factors) = g.get(ROPE_FACTORS).and_then(Value::as_array) {
+            let factors = factors.iter().filter_map(Value::as_f64);
+            rope.factors = Some(factors.map(|v| v as f32).collect());
+        }
         match g.get(&key("rope.scaling.type")).and_then(Value::as_str) {
             None | Some("none") => {}
             Some("linear") => rope.scale = 1.0 / num("rope.scaling.factor").unwrap_or(1.0) as f32,
@@ -139,13 +149,18 @@ impl Session {
 }
 
 impl Model {
-    /// Reads the weights to the device and in the types that `w` says.
+    /// Reads a GGUF model to the device and in the types that `w` says. [`crate::Source`] opens the
+    /// other formats too.
     pub fn load(w: &Weights) -> Result<Model> {
         let g = w.gguf().ok_or_else(|| Error::Format("the model is not a GGUF file".into()))?;
-        let mut config = Config::from_gguf(g)?;
+        Model::with_config(w, Config::from_gguf(g)?)
+    }
+
+    /// Reads weights with the names of GGUF.
+    pub fn with_config(w: &Weights, mut config: Config) -> Result<Model> {
         if w.contains("rope_freqs.weight") {
             // LLaMA 3.1 and later: divisors of the rotary frequencies.
-            config.rope.factors = Some(g.tensor("rope_freqs.weight", &Device::cpu())?.to_vec());
+            config.rope.factors = Some(w.tensor("rope_freqs.weight")?.to_vec());
         }
         let t = |name: &str| w.tensor(name);
         let opt = |name: &str| w.find(name);

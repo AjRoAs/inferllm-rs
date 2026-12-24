@@ -42,6 +42,41 @@ forja está tan cerca de llama.cpp como llama.cpp de sí mismo con otra caché, 
 
 Antes de esta comparación, forja guardaba en `f32` la escala de cada bloque de 32 activaciones, y ggml en `f16`: los productos `Q8_0` diferían de ggml en 1,5e-3. Corregido en forja (`cpu_packed.rs`): ahora 3e-7.
 
+## Directorios de Hugging Face
+
+24 de diciembre de 2026. Los mismos 12 prompts, en `f32`. Las referencias son archivos publicados.
+
+**Safetensors frente a GGUF** (`scripts/compare_formats.py`, 128 tokens). Los GGUF son los `BF16` de unsloth, hechos con el conversor de llama.cpp a partir de los mismos pesos.
+
+| Modelo | CPU | CUDA |
+|---|---|---|
+| Qwen/Qwen3-0.6B | **12 de 12** | **12 de 12** |
+| unsloth/Llama-3.2-1B-Instruct | **12 de 12** | **12 de 12** |
+
+`inferllm-rs convert` hace de estos dos directorios los mismos tensores que el conversor de llama.cpp, byte a byte (310 y 147), con el mismo vocabulario y las mismas fusiones, y llama.cpp genera con ellos.
+
+Qwen2.5-0.5B no sirve para esta prueba: su GGUF `fp16` oficial no lleva los pesos de los safetensors (las normas de la capa 0 difieren un 46 %), y solo 1 de 12 textos coincide. Para `qwen2` vale la tabla siguiente.
+
+**Frente a transformers** 5.27 (`scripts/compare_transformers.py`, 64 tokens, los dos en CUDA). Diferencia: la de log-probabilidad de los 10 tokens más probables en cada posición.
+
+| Modelo | Pesos | Textos idénticos | Diferencia media | Máxima |
+|---|---|---|---|---|
+| JunHowie/Qwen3-0.6B-GPTQ-Int4 | GPTQ, 4 bits | 12 de 12 | 1,1e-5 | 1,1e-4 |
+| Qwen/Qwen3-0.6B-GPTQ-Int8 | GPTQ, 8 bits | 12 de 12 | 1,1e-5 | 1,4e-4 |
+| Qwen/Qwen2.5-0.5B-Instruct-GPTQ-Int4 | GPTQ, 4 bits | 12 de 12 | 1,0e-5 | 1,3e-4 |
+| AMead10/Llama-3.2-1B-Instruct-AWQ | AWQ | 12 de 12 | 3,1e-3 | 5,7e-2 |
+| Qwen/Qwen2.5-0.5B-Instruct-AWQ | AWQ | 12 de 12 | 5,2e-3 | 8,1e-2 |
+| unsloth/Qwen3-0.6B-bnb-4bit | bitsandbytes, NF4 | 12 de 12 | 1,1e-5 | 1,4e-4 |
+| unsloth/Llama-3.2-1B-Instruct-bnb-4bit | bitsandbytes, NF4 | 12 de 12 | 1,2e-5 | 1,0e-4 |
+| Qwen/Qwen3-0.6B | sin cuantizar | 12 de 12 | 1,2e-5 | 9,5e-5 |
+| unsloth/Llama-3.2-1B-Instruct | sin cuantizar | 12 de 12 | 1,2e-5 | 7,8e-5 |
+| Qwen/Qwen2.5-0.5B-Instruct | sin cuantizar | 12 de 12 | 1,1e-5 | 1,5e-4 |
+
+- **La referencia calcula en `f32`.** Con los `bf16` que piden los archivos de bitsandbytes, transformers da logits a saltos de 0,06 a 0,12 y solo coinciden 5 y 6 textos de 12.
+- **AWQ difiere más por gptqmodel**, que redondea los pesos al abrirlos. Con los mismos códigos abiertos sin redondear, en un texto de prueba la diferencia media baja de 1,7e-3 a 3,6e-6.
+- **Dispositivos.** Qwen3-0.6B sin cuantizar, su GPTQ, su NF4 y el AWQ de Llama 3.2 dan los mismos 24 tokens en CPU, CUDA, Vulkan y OpenCL (RTX 5060 Ti), HIP (Radeon 880M) y XDNA.
+- **Sin comparar con transformers:** mgoin/Qwen3-0.6B-NVFP4 y vllm/Qwen3-0.6B-MXFP8 dan texto correcto en CUDA, pero transformers cuantiza además las activaciones.
+
 ## Velocidad y memoria
 
 23 de diciembre de 2026, contra llama.cpp b13548, alternando los dos programas en cada ronda (`scripts/bench.py`, 5 rondas). Cada cifra es la mediana; la proporción es la mediana de las proporciones de cada ronda, con la peor y la mejor entre paréntesis. inferllm-rs usa caché `f32`; llama.cpp, sus opciones por defecto (caché `f16`, flash attention).
@@ -111,4 +146,11 @@ python scripts/bench.py LLAMA_DIR target/release/inferllm-rs $M/Qwen3-0.6B-Q8_0.
 INFERLLM_MODELS=$M cargo test --release -- --ignored     # 24 tokens de cada modelo f32
 ```
 
-El venv necesita `numpy`, `gguf` y `regex`. Copia el binario antes de lanzar una comparación larga: si se recompila mientras corre, la comparación sigue con el binario nuevo.
+Los directorios de Hugging Face que piden los tests están en la cabecera de `tests/models.rs`. Para comparar con otros programas:
+
+```sh
+python scripts/compare_formats.py target/release/inferllm-rs Qwen3-0.6B/ Qwen3-0.6B-BF16.gguf --device cpu
+python scripts/compare_transformers.py target/release/inferllm-rs Qwen3-0.6B-GPTQ-Int4/ --device cuda:0 --torch-device cuda:0
+```
+
+`compare_transformers.py` necesita `torch`, `transformers`, `accelerate`, `optimum`, `gptqmodel` y `bitsandbytes`. El otro venv, `numpy`, `gguf` y `regex`. Copia el binario antes de lanzar una comparación larga: si se recompila mientras corre, la comparación sigue con el binario nuevo.

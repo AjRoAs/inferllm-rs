@@ -1,14 +1,16 @@
-//! Text generation on forja: GGUF models of the LLaMA family, their tokenizer and sampling.
+//! Text generation on forja: GGUF and Hugging Face models of the LLaMA family, their tokenizer and sampling.
 //!
-//! forja provides the generic parts (GGUF reading, rotary tables, key/value cache, grouped-query
+//! forja provides the generic parts (reading weights, rotary tables, key/value cache, grouped-query
 //! attention); this crate adds what only language models need.
 
 pub mod model;
 pub mod sample;
+pub mod source;
 pub mod tokenizer;
 
 pub use model::{Config, Model, Session};
 pub use sample::Sampler;
+pub use source::Source;
 pub use tokenizer::Tokenizer;
 
 /// Generates up to `max` tokens after `prompt`, stopping at an end token, and calls `each` with

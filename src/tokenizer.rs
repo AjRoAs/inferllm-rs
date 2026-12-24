@@ -1,6 +1,7 @@
 //! Byte-level BPE tokenizer read from a GGUF file (`tokenizer.ggml.model = gpt2`), as llama.cpp
 //! runs it: special tokens first, then the pre-tokenizer split, then merges by rank.
 
+use crate::source::Metadata;
 use forja::io::gguf::{Gguf, Value};
 use std::collections::HashMap;
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
@@ -59,6 +60,11 @@ fn byte_chars() -> [char; 256] {
 
 impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> forja::Result<Tokenizer> {
+        Tokenizer::from_metadata(&g.metadata)
+    }
+
+    /// From the metadata of a GGUF file, or what [`crate::Source`] makes like it.
+    pub fn from_metadata(g: &Metadata) -> forja::Result<Tokenizer> {
         let model = g
             .get("tokenizer.ggml.model")
             .and_then(Value::as_str)
@@ -152,7 +158,7 @@ impl Tokenizer {
             || (self.types[id as usize] == CONTROL
                 && matches!(
                     self.token(id),
-                    "<|endoftext|>" | "<|im_end|>" | "<|eot_id|>" | "<|end_of_text|>"
+                    "<|endoftext|>" | "<|im_end|>" | "<|eot_id|>" | "<|eom_id|>" | "<|end_of_text|>"
                 ))
     }
 

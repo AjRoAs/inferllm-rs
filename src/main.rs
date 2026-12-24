@@ -1,21 +1,24 @@
-//! `inferllm-rs generate -m MODEL.gguf -p PROMPT [-n 64] [--temp 0] [--top-k 40]
+//! `inferllm-rs generate -m MODEL -p PROMPT [-n 64] [--temp 0] [--top-k 40]
 //! [--top-p 0.95] [--min-p 0.05] [--seed 1] [--cache f16|f32] [--ids] [--no-display-prompt]`
+//!
+//! MODEL is a GGUF file or the directory of a model of Hugging Face, with its `config.json`,
+//! `tokenizer.json` and safetensors, quantized (GPTQ, AWQ, bitsandbytes...) or not.
 //!
 //! The prompt is read with special tokens, as llama.cpp does: `<|im_start|>` is one token.
 //!
-//! `inferllm-rs tokenize -m MODEL.gguf -p TEXT`
+//! `inferllm-rs tokenize -m MODEL -p TEXT`
 //!
-//! `inferllm-rs bench -m MODEL.gguf [-p 512] [-n 128] [-r 3] [--cache f16|f32]`: tokens
+//! `inferllm-rs bench -m MODEL [-p 512] [-n 128] [-r 3] [--cache f16|f32]`: tokens
 //! per second reading a prompt of `-p` tokens and generating `-n`, as `llama-bench` measures them.
 //!
-//! `inferllm-rs convert -m MODEL.gguf -o OUT.gguf --quant q4_k`: writes the weights as they are loaded.
+//! `inferllm-rs convert -m MODEL -o OUT.gguf --quant q4_k`: writes the weights as they are loaded.
 //!
 //! All of them take forja's options, `--device`, `--dtype` and `--quant`: see [`forja::Setup`].
 
 mod bench;
 
 use forja::{DType, Setup};
-use inferllm_rs::{Model, Sampler, Tokenizer, generate};
+use inferllm_rs::{Model, Sampler, Source, Tokenizer, generate};
 use std::io::Write;
 use std::time::Instant;
 
@@ -107,7 +110,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .cloned()
     };
     let has = |name: &str| args.iter().any(|a| a == name);
-    let path = flag(&["-m", "--model"]).ok_or("missing -m MODEL.gguf")?;
+    let path = flag(&["-m", "--model"]).ok_or("missing -m MODEL, a GGUF file or a directory of Hugging Face")?;
     let num = |names: &[&str], default: f64| -> Result<f64, Box<dyn std::error::Error>> {
         Ok(flag(names)
             .map(|v| v.parse())
@@ -119,11 +122,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some("f16") => Some(DType::F16),
         Some(other) => return Err(format!("cache type {other}").into()),
     };
-    let weights = setup.open(&path)?;
+    let source = Source::open(&path, &setup)?;
     if command == "convert" {
         let out = flag(&["-o"]).ok_or("missing -o OUT.gguf")?;
-        weights.save(&out)?;
-        for (storage, (tensors, bytes)) in weights.summary() {
+        let summary = source.weights.summary();
+        source.save(&out)?;
+        for (storage, (tensors, bytes)) in summary {
             eprintln!("{storage}: {tensors} tensors, {:.1} MiB", bytes as f64 / (1 << 20) as f64);
         }
         return Ok(());
@@ -136,12 +140,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             cache,
         };
         println!("{}", setup.describe());
-        let model = Model::load(&weights)?;
+        let model = source.load()?;
         setup.run(|| bench::run(&model, &options));
         return Ok(());
     }
     let prompt = flag(&["-p", "--prompt"]).ok_or("missing -p PROMPT")?;
-    let tokenizer = Tokenizer::from_gguf(weights.gguf().ok_or("the model is not a GGUF file")?)?;
+    let tokenizer = source.tokenizer()?;
     let ids = tokenizer.encode(&prompt, true);
     match command {
         "tokenize" => {
@@ -156,7 +160,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "generate" | "margin" | "logprobs" => {}
         _ => {
             return Err(
-                "usage: inferllm-rs generate|tokenize|margin|logprobs|bench|convert -m MODEL.gguf -p PROMPT".into(),
+                "usage: inferllm-rs generate|tokenize|margin|logprobs|bench|convert -m MODEL -p PROMPT".into(),
             );
         }
     }
@@ -170,7 +174,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let t0 = Instant::now();
-    let model = Model::load(&weights)?;
+    let model = source.load()?;
     let loaded = t0.elapsed();
     let mut session = model.session(cache);
     if command == "margin" {
