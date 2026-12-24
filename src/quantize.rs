@@ -2,12 +2,12 @@
 //! depends on the model: which layers share an input and what comes before them.
 
 use crate::Model;
-use crate::model::{Layer, Linear, observe};
+use crate::model::{Attention, Layer, Linear, Mixer, observe};
 use crate::source::{hugging_face_name, without_head};
 use forja::calibrate::{Gptq, Gram, Groups, awq_clip, awq_scales};
 use forja::io::Weight;
 use forja::nn::{Checkpoint, JsonValue, Param, QuantLinear};
-use forja::{Result, Tensor, no_grad};
+use forja::{Error, Result, Tensor, no_grad};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +44,10 @@ pub fn quantize(
     method: Method,
     mut each: impl FnMut(usize),
 ) -> Result<BTreeMap<String, Tensor>> {
+    if model.config.delta.is_some() {
+        let why = "GPTQ and AWQ of a model with linear attention are not supported";
+        return Err(Error::Format(why.into()));
+    }
     no_grad(|| {
         let mut states: Vec<Tensor> = chunks.iter().map(|c| model.embed(c)).collect();
         let mut out = BTreeMap::new();
@@ -151,6 +155,14 @@ fn distance(inputs: &[Tensor], exact: &[Tensor], run: impl Fn(&Tensor) -> Tensor
         .item() as f64
 }
 
+/// The attention of a layer: [`quantize`] refuses models with layers of another kind.
+fn attention(layer: &mut Layer) -> &mut Attention {
+    match &mut layer.mixer {
+        Mixer::Attention(a) => a,
+        Mixer::Delta(_) => unreachable!("refused before"),
+    }
+}
+
 /// The steps of AWQ: factors from what the original layer does, the largest weights clipped, and
 /// everything rounded. Returns the outputs of the original layer.
 fn awq_layer(
@@ -174,7 +186,8 @@ fn awq_layer(
     });
     drop(states);
 
-    let original = layer.clone();
+    let mut original = layer.clone();
+    let whole = attention(&mut original).clone();
     let search = |names: &[&str], x: &[Tensor], run: &dyn Fn(&Layer, &Tensor) -> Tensor| {
         let mut trial = original.clone();
         let weights: Vec<Tensor> = names
@@ -194,14 +207,14 @@ fn awq_layer(
             },
         )
     };
-    let attention = search(&["attn_q", "attn_k", "attn_v"], &inputs[0], &|l, h| {
-        model.attend(l, h)
+    let query = search(&["attn_q", "attn_k", "attn_v"], &inputs[0], &|l, h| {
+        model.attend(attention(&mut l.clone()), l.window, h)
     })?;
     // Values repeated for several heads cannot take a factor per input of the output matrix.
-    let square = original.v.weight.shape() == original.out.weight.shape();
+    let square = whole.v.weight.shape() == whole.out.weight.shape();
     let output = match square {
         true => Some(search(&["attn_output"], &inputs[1], &|l, x| {
-            l.out.forward(x)
+            attention(&mut l.clone()).out.forward(x)
         })?),
         false => None,
     };
@@ -216,17 +229,18 @@ fn awq_layer(
         l.weight = (&l.weight.tensor() / &s.reshape(&[s.len(), 1])).into();
         l.bias = l.bias.as_ref().map(|b| b / s);
     };
-    layer.attn_norm = &layer.attn_norm / &attention;
+    layer.attn_norm = &layer.attn_norm / &query;
     layer.ffn_norm = &layer.ffn_norm / &feed;
-    for l in [&mut layer.q, &mut layer.k, &mut layer.v] {
-        into(l, &attention);
+    let mixer = attention(layer);
+    for l in [&mut mixer.q, &mut mixer.k, &mut mixer.v] {
+        into(l, &query);
+    }
+    if let Some(s) = &output {
+        out_of(&mut mixer.v, s);
+        into(&mut mixer.out, s);
     }
     for l in [&mut layer.gate, &mut layer.up] {
         into(l, &feed);
-    }
-    if let Some(s) = &output {
-        out_of(&mut layer.v, s);
-        into(&mut layer.out, s);
     }
     out_of(&mut layer.up, &down);
     into(&mut layer.down, &down);
@@ -239,7 +253,7 @@ fn awq_layer(
         out.insert(name, norm.to_device(&forja::Device::cpu()));
     }
 
-    let factors = [Some(&attention), output.as_ref(), Some(&feed), Some(&down)];
+    let factors = [Some(&query), output.as_ref(), Some(&feed), Some(&down)];
     let samples: Vec<Tensor> = inputs
         .iter()
         .zip(factors)

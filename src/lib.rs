@@ -4,6 +4,7 @@
 //! attention); this crate adds what only language models need.
 
 pub mod chat;
+mod delta;
 mod jinja;
 pub mod model;
 pub mod quantize;

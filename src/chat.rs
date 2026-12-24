@@ -87,7 +87,7 @@ impl<'a> Chat<'a> {
         // What the cache already has, except for the last token: its logits are needed.
         let same = self.seen.iter().zip(&ids).take_while(|(a, b)| a == b);
         let kept = same.count().min(ids.len() - 1);
-        self.session.truncate(kept);
+        let kept = self.session.truncate(kept);
         let out = generate(
             self.model,
             &mut self.session,

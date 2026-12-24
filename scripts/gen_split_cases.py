@@ -1,5 +1,5 @@
 """Prints the pre-tokenizer test cases of src/tokenizer.rs: each text split by llama.cpp's regexes
-for `qwen2` and `llama3`, run by the `regex` module (which has \\p{L} and look-ahead).
+for each `tokenizer.ggml.pre`, run by the `regex` module (which has \\p{L} and look-ahead).
 
 Usage: python scripts/gen_split_cases.py   (needs regex)
 """
@@ -41,3 +41,41 @@ for name, pattern in (("Qwen2", QWEN2), ("Llama3", LLAMA3), ("Tekken", TEKKEN)):
         words = regex.findall(pattern, t)
         assert "".join(words) == t
         print(f"(Split::{name}, {json.dumps(t, ensure_ascii=False)}, &{json.dumps(words, ensure_ascii=False)}),")
+
+QWEN35 = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+# Each one cuts what the ones before left.
+HUNYUAN = [
+    r"\p{N}{1,3}",
+    r"[一-龥぀-ゟ゠-ヿ]+",
+    r"[!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+]
+MORE = [
+    "e\u0301te\u0301 \u0301A \u0301\u0301b 5\u0301 !\u0301",
+    "日本語のテキスト、abc漢字123kana カナ  5  x",
+    "(hola) .config --flag ¡Eh! #1a \u200b\u200b x\u200b\u200b5\x01",
+    "a  12345 b   \n 6\n\n7 …«sí»",
+]
+
+
+def isolate(pattern, texts):
+    """What the pattern matches and what is between matches, apart."""
+    out = []
+    for t in texts:
+        at = 0
+        for m in regex.finditer(pattern, t):
+            out += [t[at : m.start()], m.group()]
+            at = m.end()
+        out.append(t[at:])
+    return [t for t in out if t]
+
+
+for t in TEXTS + MORE:
+    print(f"(Split::Qwen35, {json.dumps(t, ensure_ascii=False)}, &{json.dumps(isolate(QWEN35, [t]), ensure_ascii=False)}),")
+for t in TEXTS + MORE:
+    # A match of the first two stays as it is: the third one cannot cut it.
+    cut = [t]
+    for pattern in HUNYUAN[:2]:
+        cut = isolate(pattern, cut)
+    fixed = lambda w: any(regex.fullmatch(p, w) for p in HUNYUAN[:2])
+    words = [w for part in cut for w in ([part] if fixed(part) else isolate(HUNYUAN[2], [part]))]
+    print(f"(Split::Hunyuan, {json.dumps(t, ensure_ascii=False)}, &{json.dumps(words, ensure_ascii=False)}),")

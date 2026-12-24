@@ -1,14 +1,16 @@
 //! Decoder-only transformers read from GGUF: `llama` (LLaMA and Mistral), `mistral3`, `qwen2`,
-//! `qwen3`, `gemma`, `gemma2` and `gemma3`.
+//! `qwen3`, `qwen35`, `gemma`, `gemma2`, `gemma3` and `hunyuan-dense`.
 //!
 //! The graph is llama.cpp's: RMSNorm before attention and before a gated feed-forward layer, rotary
 //! positions and grouped-query attention with a cache. What changes from one family to another is
 //! in [`Config`] or in which tensors the file has: biases on the projections (Qwen2), RMSNorm on
-//! each query and key head (Qwen3, Gemma 3), RMSNorm after each block (Gemma 2 and 3).
+//! each query and key head (Qwen3, Gemma 3), RMSNorm after each block (Gemma 2 and 3). Three of
+//! every four layers of Qwen3.5 have linear attention instead: see [`crate::delta`].
 //!
 //! Each layer computes where its weights are, so they may be on several devices: see
 //! [`crate::Source::place`].
 
+use crate::delta::{DeltaNet, DeltaShape, DeltaState};
 use crate::source::{Metadata, ROPE_FACTORS};
 use forja::io::gguf::{Gguf, Value};
 use forja::io::{Weight, Weights};
@@ -61,6 +63,10 @@ pub struct Config {
     pub gelu: bool,
     /// Queries grow by `1 + beta * ln(1 + floor(position / length))` (Mistral 3).
     pub query_growth: Option<(f32, usize)>,
+    /// Queries and keys are normalized after they are rotated, and not before (Hy-MT2).
+    pub rotate_first: bool,
+    /// The linear attention of Qwen3.5, and which layers have it.
+    pub delta: Option<(DeltaShape, Vec<bool>)>,
     pub context: usize,
     /// The file's YaRN settings and the weight that corrects their magnitude, if any.
     yarn: Yarn,
@@ -85,7 +91,7 @@ impl Config {
         // Interleaved is ggml's normal mode: the converter reorders the query and key rows for it.
         let (interleaved, gemma) = match arch.as_str() {
             "llama" | "mistral3" => (true, false),
-            "qwen2" | "qwen3" => (false, false),
+            "qwen2" | "qwen3" | "qwen35" | "hunyuan-dense" => (false, false),
             "gemma" | "gemma2" | "gemma3" => (false, true),
             other => {
                 return Err(Error::Format(format!(
@@ -115,7 +121,8 @@ impl Config {
         let (embd, heads, layers) = (
             int("embedding_length")?,
             int("attention.head_count")?,
-            int("block_count")?,
+            // Those that guess several tokens at once come last and are not used.
+            int("block_count")?.saturating_sub(num("nextn_predict_layers").map_or(0, |n| n as usize)),
         );
         let head_dim = num("attention.key_length").map_or(embd / heads, |v| v as usize);
         let context = int("context_length").unwrap_or(4096);
@@ -160,6 +167,30 @@ impl Config {
         // The 27B models divide by the size of a head as if they filled the embedding.
         let wide = matches!((arch.as_str(), layers), ("gemma2", 46) | ("gemma3", 62));
         let growth = num("attention.temperature_scale").filter(|&b| b != 0.0);
+        let delta = match arch.as_str() {
+            "qwen35" => {
+                let shape = DeltaShape {
+                    heads: int("ssm.time_step_rank")?,
+                    key: int("ssm.state_size")?,
+                    value: int("ssm.inner_size")? / int("ssm.time_step_rank")?.max(1),
+                    kernel: int("ssm.conv_kernel")?,
+                };
+                if shape.heads != int("ssm.group_count")? || shape.heads * shape.kernel == 0 {
+                    return Err(Error::Format(
+                        "linear attention with several values for each key is not supported".into(),
+                    ));
+                }
+                let every = num("full_attention_interval").map_or(4, |n| n as usize).max(1);
+                let linear = match g.get(&key("attention.recurrent_layers")) {
+                    Some(Value::Array(each)) if each.len() >= layers => {
+                        each.iter().take(layers).map(|on| on.as_bool() == Some(true)).collect()
+                    }
+                    _ => (1..=layers).map(|i| i % every != 0).collect(),
+                };
+                Some((shape, linear))
+            }
+            _ => None,
+        };
         let mut config = Config {
             local_rope: (arch == "gemma3" && window.is_some_and(|w| w > 0)).then(|| Rope {
                 base: num("rope.freq_base_swa").unwrap_or(10000.0) as f32,
@@ -176,6 +207,8 @@ impl Config {
             embd_scale: gemma.then(|| (embd as f32).sqrt()),
             gelu: gemma,
             query_growth: growth.map(|b| (b as f32, yarn.trained)),
+            rotate_first: arch == "hunyuan-dense",
+            delta,
             layers,
             embd,
             heads,
@@ -282,6 +315,16 @@ pub(crate) struct Linear {
 }
 
 impl Linear {
+    /// The matrix `name` of layer `i`, and its bias if there is one.
+    pub fn load(w: &Weights, i: usize, name: &str) -> Result<Linear> {
+        let weight = format!("blk.{i}.{name}.weight");
+        Ok(Linear {
+            weight: w.weight(&weight)?,
+            name: weight,
+            bias: w.find(&format!("blk.{i}.{name}.bias"))?,
+        })
+    }
+
     pub fn forward(&self, x: &Tensor) -> Tensor {
         seen(&self.name, x);
         let y = self.weight.product(x);
@@ -293,14 +336,28 @@ impl Linear {
 }
 
 #[derive(Clone)]
-pub(crate) struct Layer {
-    pub attn_norm: Tensor,
+pub(crate) struct Attention {
+    /// With `gated`, each head has its query and then what its output is multiplied by.
     pub q: Linear,
     pub k: Linear,
     pub v: Linear,
     pub q_norm: Option<Tensor>,
     pub k_norm: Option<Tensor>,
     pub out: Linear,
+    pub gated: bool,
+}
+
+/// What lets a token see the ones before.
+#[derive(Clone)]
+pub(crate) enum Mixer {
+    Attention(Attention),
+    Delta(DeltaNet),
+}
+
+#[derive(Clone)]
+pub(crate) struct Layer {
+    pub attn_norm: Tensor,
+    pub mixer: Mixer,
     pub attn_post_norm: Option<Tensor>,
     pub ffn_norm: Tensor,
     pub gate: Linear,
@@ -321,47 +378,63 @@ pub(crate) struct Places {
 }
 
 impl Layer {
-    /// `window` is that of [`Config::windows`].
-    pub fn load(w: &Weights, i: usize, window: Option<usize>) -> Result<Layer> {
+    /// Reads layer `i`, which is of the kind of layer `like` of `c`.
+    pub fn load(w: &Weights, i: usize, c: &Config, like: usize) -> Result<Layer> {
         let p = |s: &str| format!("blk.{i}.{s}");
         // Files in half precision keep these in it too, and only F32 is normalized in one pass.
         let find = |s: &str| w.find(&p(s)).map(|t| t.map(|t| t.to_dtype(DType::F32)));
         let norm = |s: &str| w.tensor(&p(s)).map(|t| t.to_dtype(DType::F32));
-        let linear = |s: &str| -> Result<Linear> {
-            let name = p(&format!("{s}.weight"));
-            Ok(Linear {
-                weight: w.weight(&name)?,
-                name,
-                bias: w.find(&p(&format!("{s}.bias")))?,
-            })
+        let linear = |s: &str| Linear::load(w, i, s);
+        let mixer = match &c.delta {
+            Some((shape, linear)) if linear[like] => Mixer::Delta(DeltaNet::load(w, i, shape)?),
+            _ => Mixer::Attention(Attention {
+                q: linear("attn_q")?,
+                k: linear("attn_k")?,
+                v: linear("attn_v")?,
+                q_norm: find("attn_q_norm.weight")?,
+                k_norm: find("attn_k_norm.weight")?,
+                out: linear("attn_output")?,
+                gated: c.delta.is_some(),
+            }),
+        };
+        // Files of Qwen3.5 call the norm before the feed-forward layer by the place it has.
+        let (after, before) = match c.delta {
+            Some(_) => (None, norm("post_attention_norm.weight")?),
+            None => (find("post_attention_norm.weight")?, norm("ffn_norm.weight")?),
         };
         Ok(Layer {
             attn_norm: norm("attn_norm.weight")?,
-            q: linear("attn_q")?,
-            k: linear("attn_k")?,
-            v: linear("attn_v")?,
-            q_norm: find("attn_q_norm.weight")?,
-            k_norm: find("attn_k_norm.weight")?,
-            out: linear("attn_output")?,
-            attn_post_norm: find("post_attention_norm.weight")?,
-            ffn_norm: norm("ffn_norm.weight")?,
+            mixer,
+            attn_post_norm: after,
+            ffn_norm: before,
             gate: linear("ffn_gate")?,
             up: linear("ffn_up")?,
             down: linear("ffn_down")?,
             ffn_post_norm: find("post_ffw_norm.weight")?,
-            window,
+            window: c.windows[like],
         })
     }
     /// Where its weights are.
     pub fn device(&self) -> &Device {
         self.attn_norm.device()
     }
-    pub fn linears(&self) -> [&Linear; 7] {
-        [&self.q, &self.k, &self.v, &self.out, &self.gate, &self.up, &self.down]
+    pub fn linears(&self) -> Vec<&Linear> {
+        let mut all = match &self.mixer {
+            Mixer::Attention(a) => vec![&a.q, &a.k, &a.v, &a.out],
+            Mixer::Delta(d) => vec![&d.qkv, &d.gate, &d.alpha, &d.beta, &d.out],
+        };
+        all.extend([&self.gate, &self.up, &self.down]);
+        all
     }
-    pub fn linears_mut(&mut self) -> [&mut Linear; 7] {
-        let (q, k, v, out) = (&mut self.q, &mut self.k, &mut self.v, &mut self.out);
-        [q, k, v, out, &mut self.gate, &mut self.up, &mut self.down]
+    pub fn linears_mut(&mut self) -> Vec<&mut Linear> {
+        let mut all = match &mut self.mixer {
+            Mixer::Attention(a) => vec![&mut a.q, &mut a.k, &mut a.v, &mut a.out],
+            Mixer::Delta(d) => {
+                vec![&mut d.qkv, &mut d.gate, &mut d.alpha, &mut d.beta, &mut d.out]
+            }
+        };
+        all.extend([&mut self.gate, &mut self.up, &mut self.down]);
+        all
     }
     /// By its name in GGUF, such as `attn_q`.
     pub fn linear(&mut self, name: &str) -> &mut Linear {
@@ -378,13 +451,18 @@ pub struct Model {
     pub(crate) layers: Vec<Layer>,
 }
 
-/// The state of one sequence: a cache per layer and the position reached.
+/// The state of one sequence: a cache per layer and the position reached. A clone shares the memory
+/// until one of the two reads more tokens.
+#[derive(Clone)]
 pub struct Session {
+    /// Of the layers with attention: the others leave theirs empty.
     caches: Vec<KvCache>,
     /// The tables of the first positions, by the position, the length and the layer that asked for
     /// them: a sequence that starts again and again, as when a small network completes each step of
     /// a larger one, would send the same ones to the device every time.
     places: HashMap<[usize; 3], Arc<Places>>,
+    /// Of the layers with linear attention.
+    deltas: Vec<DeltaState>,
 }
 
 /// Positions whose tables a [`Session`] keeps.
@@ -392,7 +470,7 @@ const KEPT: usize = 32;
 
 impl Session {
     pub fn len(&self) -> usize {
-        self.caches.first().map_or(0, KvCache::len)
+        self.caches.iter().map(KvCache::len).max().unwrap_or(0)
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -401,9 +479,18 @@ impl Session {
     pub fn reserve(&mut self, len: usize) {
         self.caches.iter_mut().for_each(|c| c.reserve(len));
     }
-    /// Forgets everything after the first `len` positions.
-    pub fn truncate(&mut self, len: usize) {
+    /// Forgets everything after the first `len` positions and returns how many are left: none if
+    /// the model has linear attention, which cannot go back.
+    pub fn truncate(&mut self, len: usize) -> usize {
+        let len = match self.deltas.is_empty() || len >= self.len() {
+            true => len.min(self.len()),
+            false => 0,
+        };
+        if len == 0 {
+            self.deltas.fill(DeltaState::default());
+        }
         self.caches.iter_mut().for_each(|c| c.truncate(len));
+        len
     }
 }
 
@@ -434,12 +521,26 @@ impl Config {
     }
 
     /// The state after `layer`, with what came before in `cache`.
-    pub(crate) fn step(&self, layer: &Layer, x: &Tensor, places: &Places, cache: &mut KvCache) -> Tensor {
+    pub(crate) fn step(
+        &self,
+        layer: &Layer,
+        x: &Tensor,
+        places: &Places,
+        cache: &mut KvCache,
+        delta: Option<&mut DeltaState>,
+    ) -> Tensor {
         let after = |x: Tensor, norm: &Option<Tensor>| match norm {
             Some(w) => self.norm(&x, w),
             None => x,
         };
-        let a = self.attention(layer, &self.norm(x, &layer.attn_norm), places, cache);
+        let h = self.norm(x, &layer.attn_norm);
+        let a = match (&layer.mixer, &self.delta, delta) {
+            (Mixer::Attention(a), ..) => self.attention(a, layer.window, &h, places, cache),
+            (Mixer::Delta(d), Some((shape, _)), Some(state)) => {
+                d.forward(&h, shape, self.eps, state)
+            }
+            _ => unreachable!("linear attention has a shape and a state"),
+        };
         let x = x + &after(a, &layer.attn_post_norm);
         let f = self.feed(layer, &self.norm(&x, &layer.ffn_norm));
         &x + &after(f, &layer.ffn_post_norm)
@@ -447,41 +548,52 @@ impl Config {
 
     fn attention(
         &self,
-        layer: &Layer,
+        layer: &Attention,
+        window: Option<usize>,
         h: &Tensor,
         places: &Places,
         cache: &mut KvCache,
     ) -> Tensor {
         let c = self;
         let (t, hd) = (h.shape()[0], c.head_dim);
-        let proj = |l: &Linear, heads: usize| {
-            l.forward(h).reshape(&[1, t, heads, hd]).permute(&[0, 2, 1, 3])
-        };
-        let (mut q, mut k, v) = (
-            proj(&layer.q, c.heads),
+        let split = |x: Tensor, heads: usize| x.reshape(&[1, t, heads, hd]).permute(&[0, 2, 1, 3]);
+        let proj = |l: &Linear, heads: usize| split(l.forward(h), heads);
+        let mut q = layer.q.forward(h);
+        let gate = layer.gated.then(|| {
+            let both = q.reshape(&[t, c.heads, 2 * hd]);
+            q = both.narrow(2, 0, hd);
+            both.narrow(2, hd, hd).reshape(&[t, c.heads * hd]).sigmoid()
+        });
+        let (q, k, v) = (
+            split(q, c.heads),
             proj(&layer.k, c.kv_heads),
             proj(&layer.v, c.kv_heads),
         );
-        if let Some(w) = &layer.q_norm {
-            q = self.norm(&q, w);
-        }
-        if let Some(w) = &layer.k_norm {
-            k = self.norm(&k, w);
-        }
-        let local = places.local.as_ref().filter(|_| layer.window.is_some());
+        let local = places.local.as_ref().filter(|_| window.is_some());
         let (cos, sin) = local.unwrap_or(&places.global);
-        let (mut q, k) = (c.rope.rotate(&q, cos, sin), c.rope.rotate(&k, cos, sin));
+        let ready = |x: Tensor, norm: &Option<Tensor>| {
+            let rotate = |x: &Tensor| c.rope.rotate(x, cos, sin);
+            match norm {
+                Some(w) if c.rotate_first => self.norm(&rotate(&x), w),
+                Some(w) => rotate(&self.norm(&x, w)),
+                None => rotate(&x),
+            }
+        };
+        let (mut q, k) = (ready(q, &layer.q_norm), ready(k, &layer.k_norm));
         if let Some(growth) = &places.growth {
             q = &q * growth;
         }
         let options = AttentionOptions {
             scale: c.score_scale,
             softcap: c.score_cap,
-            window: layer.window,
+            window,
             ..AttentionOptions::causal()
         };
         let a = cache.attention_with(&q, &k, &v, &options);
-        let a = a.permute(&[0, 2, 1, 3]).reshape(&[t, c.heads * hd]);
+        let mut a = a.permute(&[0, 2, 1, 3]).reshape(&[t, c.heads * hd]);
+        if let Some(gate) = &gate {
+            a = &a * gate;
+        }
         layer.out.forward(&a)
     }
 
@@ -510,8 +622,7 @@ impl Model {
             // LLaMA 3.1 and later: divisors of the rotary frequencies.
             config.rope.factors = Some(w.tensor("rope_freqs.weight")?.to_vec());
         }
-        let layers = config.windows.iter().enumerate();
-        let layers = layers.map(|(i, &window)| Layer::load(w, i, window)).collect::<Result<_>>()?;
+        let layers = (0..config.layers).map(|i| Layer::load(w, i, &config, i)).collect::<Result<_>>()?;
         let (embd, norm) = (w.tensor(TABLE)?, w.tensor("output_norm.weight")?.to_dtype(DType::F32));
         // Tied embeddings when there is no separate output matrix.
         let (name, weight) = match w.contains(HEAD) {
@@ -540,6 +651,7 @@ impl Model {
         Session {
             caches: vec![c; self.layers.len()],
             places: HashMap::new(),
+            deltas: self.config.delta.iter().flat_map(|(_, on)| on.iter().map(|_| DeltaState::default())).collect(),
         }
     }
 
@@ -603,19 +715,21 @@ impl Model {
     pub(crate) fn through(&self, layer: &Layer, x: &Tensor) -> Tensor {
         let x = x.to_device(layer.device());
         let places = self.config.places(0..x.shape()[0], x.device());
-        self.config.step(layer, &x, &places, &mut KvCache::new())
+        let delta = &mut DeltaState::default();
+        self.config.step(layer, &x, &places, &mut KvCache::new(), Some(delta))
     }
 
     /// Attention over a text of its own.
-    pub(crate) fn attend(&self, layer: &Layer, h: &Tensor) -> Tensor {
+    pub(crate) fn attend(&self, layer: &Attention, window: Option<usize>, h: &Tensor) -> Tensor {
         let places = self.config.places(0..h.shape()[0], h.device());
-        self.config.attention(layer, h, &places, &mut KvCache::new())
+        self.config.attention(layer, window, h, &places, &mut KvCache::new())
     }
 
     /// The last of the states `x` after every layer.
     fn layers(&self, mut x: Tensor, s: &mut Session) -> Tensor {
         let (t, pos) = (x.shape()[0], s.len());
         let mut places = None;
+        let mut deltas = s.deltas.iter_mut();
         for (i, (layer, cache)) in self.layers.iter().zip(&mut s.caches).enumerate() {
             let device = layer.device();
             if places.is_none() || x.device() != device {
@@ -626,7 +740,7 @@ impl Model {
                     false => make(),
                 });
             }
-            x = self.config.step(layer, &x, places.as_ref().expect("just made"), cache);
+            x = self.config.step(layer, &x, places.as_ref().expect("just made"), cache, deltas.next());
         }
         x.narrow(0, t - 1, 1)
     }

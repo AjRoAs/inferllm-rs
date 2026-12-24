@@ -42,6 +42,19 @@ enum Split {
     Llama3,
     /// `tekken` (Mistral since Nemo): words also end where lower case turns into upper case.
     Tekken,
+    /// `qwen35`: like `qwen2`, with combining marks as part of words.
+    Qwen35,
+    /// `hunyuan-dense`: numbers in groups of up to three digits and runs of Chinese and Japanese
+    /// apart from the rest.
+    Hunyuan,
+}
+
+impl Split {
+    /// Whether llama.cpp starts texts with a BOS token if the file does not say, and takes a word
+    /// that is in the vocabulary as it is, without merging.
+    fn like_llama3(self) -> bool {
+        matches!(self, Split::Llama3 | Split::Tekken)
+    }
 }
 
 enum Kind {
@@ -149,6 +162,8 @@ impl Tokenizer {
                     "qwen2" | "deepseek-r1-qwen" => Split::Qwen2,
                     "llama3" | "llama-bpe" | "llama-v3" | "smaug-bpe" => Split::Llama3,
                     "tekken" | "pixtral" => Split::Tekken,
+                    "qwen35" => Split::Qwen35,
+                    "hunyuan-dense" => Split::Hunyuan,
                     other => return Err(err(format!("pre-tokenizer {other:?} is not supported"))),
                 };
                 let mut ranks = HashMap::new();
@@ -166,8 +181,7 @@ impl Tokenizer {
                     char_byte: pairs.map(|(b, &c)| (c, b as u8)).collect(),
                     byte_char,
                 };
-                // llama.cpp's default when the file does not say: these start with a BOS token.
-                (kind, None, None, split != Split::Qwen2)
+                (kind, None, None, split.like_llama3())
             }
             "llama" => {
                 let scores = g.get("tokenizer.ggml.scores").and_then(Value::as_array);
@@ -335,11 +349,18 @@ impl Tokenizer {
 /// `'s|'t|'re|'ve|'m|'ll|'d|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,n}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 /// with contractions in any case, `n` 1 for `qwen2` and 3 for `llama3`.
 fn words(text: &str, split: Split) -> Vec<&str> {
+    if split == Split::Hunyuan {
+        return hunyuan_words(text);
+    }
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let n = chars.len();
     let at = |i: usize| chars.get(i).map(|c| c.1);
     let letter = |c: Option<char>| {
-        c.is_some_and(|c| c.general_category_group() == GeneralCategoryGroup::Letter)
+        c.is_some_and(|c| match c.general_category_group() {
+            GeneralCategoryGroup::Letter => true,
+            GeneralCategoryGroup::Mark => split == Split::Qwen35,
+            _ => false,
+        })
     };
     let number = |c: Option<char>| {
         c.is_some_and(|c| c.general_category_group() == GeneralCategoryGroup::Number)
@@ -413,6 +434,91 @@ fn words(text: &str, split: Split) -> Vec<&str> {
     words
 }
 
+/// The three regexes of `hunyuan-dense`, each one over what the ones before left: `\p{N}{1,3}`,
+/// `[一-龥぀-ゟ゠-ヿ]+` and
+/// `P[A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+/// with `P` the punctuation of ASCII.
+fn hunyuan_words(text: &str) -> Vec<&str> {
+    use GeneralCategoryGroup as G;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Of {
+        Number,
+        Cjk,
+        Rest,
+    }
+    let of = |c: char| match c {
+        '一'..='龥' | '\u{3040}'..='\u{30ff}' => Of::Cjk,
+        c if c.general_category_group() == G::Number => Of::Number,
+        _ => Of::Rest,
+    };
+    let mut out = Vec::new();
+    let mut left = text;
+    while let Some(first) = left.chars().next() {
+        let kind = of(first);
+        let most = if kind == Of::Number { 3 } else { usize::MAX };
+        let same = left.char_indices().take(most).take_while(|&(_, c)| of(c) == kind);
+        let end = same.last().map_or(0, |(i, c)| i + c.len_utf8());
+        let (run, rest) = left.split_at(end);
+        left = rest;
+        if kind != Of::Rest {
+            out.push(run);
+            continue;
+        }
+        let chars: Vec<(usize, char)> = run.char_indices().collect();
+        let group = |i: usize| chars.get(i).map(|c| c.1.general_category_group());
+        let is = |i: usize, f: &dyn Fn(char) -> bool| chars.get(i).is_some_and(|c| f(c.1));
+        let many = |mut i: usize, f: &dyn Fn(usize) -> bool| {
+            while f(i) {
+                i += 1;
+            }
+            i
+        };
+        let letter = |i: usize| matches!(group(i), Some(G::Letter | G::Mark));
+        let sign = |i: usize| matches!(group(i), Some(G::Punctuation | G::Symbol));
+        let space = |i: usize| is(i, &char::is_whitespace);
+        let newline = |i: usize| is(i, &|c| matches!(c, '\r' | '\n'));
+        let word = |i: usize| -> Option<usize> {
+            if is(i, &|c| c.is_ascii_punctuation()) && is(i + 1, &|c| c.is_ascii_alphabetic()) {
+                return Some(many(i + 1, &|k| is(k, &|c| c.is_ascii_alphabetic())));
+            }
+            let prefix = !newline(i) && !sign(i) && group(i) != Some(G::Letter);
+            if letter(i) || (prefix && letter(i + 1)) {
+                return Some(many(i + 1, &letter));
+            }
+            let signs = i + is(i, &|c| c == ' ') as usize;
+            if sign(signs) {
+                return Some(many(many(signs, &sign), &newline));
+            }
+            // As in `words`.
+            let end = many(i, &space);
+            match (i..end).rev().find(|&k| newline(k)) {
+                Some(last) => Some(last + 1),
+                None if end < chars.len() && end - i > 1 => Some(end - 1),
+                None => (end > i).then_some(end),
+            }
+        };
+        let at = |i: usize| chars.get(i).map_or(run.len(), |c| c.0);
+        // What no choice takes, such as a control character, stays together until one does.
+        let (mut start, mut i) = (0, 0);
+        while i < chars.len() {
+            match word(i) {
+                Some(end) => {
+                    if start < i {
+                        out.push(&run[at(start)..at(i)]);
+                    }
+                    out.push(&run[at(i)..at(end)]);
+                    (start, i) = (end, end);
+                }
+                None => i += 1,
+            }
+        }
+        if start < i {
+            out.push(&run[at(start)..]);
+        }
+    }
+    out
+}
+
 /// Where the word that starts at `i` ends, by the first two choices of tekken's regex:
 /// `[^\r\n\p{L}\p{N}]?U*L+|[^\r\n\p{L}\p{N}]?U+L*`, with `U` `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]` and
 /// `L` `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`.
@@ -475,8 +581,7 @@ impl Tokenizer {
             unreachable!("only byte-level BPE merges words")
         };
         let mapped: String = word.bytes().map(|b| byte_char[b as usize]).collect();
-        // These take a word that is in the vocabulary as it is, without merging.
-        if *split != Split::Qwen2
+        if split.like_llama3()
             && let Some(&id) = self.ids.get(&mapped)
         {
             out.push(id);
@@ -783,6 +888,38 @@ mod tests {
                 "https", "://", "a", ".b", "/c", "//", "d", "\n", "/e", " //\r\n/",
             ],
         ),
+        (Split::Qwen35, "Hello world's end, I'M here; they'LL see", &["Hello", " world", "'s", " end", ",", " I", "'M", " here", ";", " they", "'LL", " see"]),
+        (Split::Qwen35, "1234567 numbers 3.14159 and 2026-12-22", &["1", "2", "3", "4", "5", "6", "7", " numbers", " ", "3", ".", "1", "4", "1", "5", "9", " and", " ", "2", "0", "2", "6", "-", "1", "2", "-", "2", "2"]),
+        (Split::Qwen35, "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n", " ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        (Split::Qwen35, "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\tand", "\r\n", "windows", "\r\n\r\n", "lines", " \n"]),
+        (Split::Qwen35, "¿Qué tal? ¡Ñandú! café naïve", &["¿Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"]),
+        (Split::Qwen35, "日本語のテキスト、句読点。", &["日本語のテキスト", "、句読点", "。"]),
+        (Split::Qwen35, "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"]),
+        (Split::Qwen35, "a\n\n\nb \t\n c", &["a", "\n\n\n", "b", " \t\n", " c"]),
+        (Split::Qwen35, "x'y 'tis 'Re 'vE", &["x", "'y", " '", "tis", " '", "Re", " '", "vE"]),
+        (Split::Qwen35, "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
+        (Split::Qwen35, "   ", &["   "]),
+        (Split::Qwen35, "trailing space ", &["trailing", " space", " "]),
+        (Split::Qwen35, "été ́A ́́b 5́ !́", &["été", " ́A", " ́́b", " ", "5", "́", " !", "́"]),
+        (Split::Qwen35, "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、abc漢字", "1", "2", "3", "kana", " カナ", " ", " ", "5", " ", " x"]),
+        (Split::Qwen35, "(hola) .config --flag ¡Eh! #1a ​​ x​​5\u{0001}", &["(hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " ​​", " x", "​​", "5", "\u{0001}"]),
+        (Split::Qwen35, "a  12345 b   \n 6\n\n7 …«sí»", &["a", " ", " ", "1", "2", "3", "4", "5", " b", "   \n", " ", "6", "\n\n", "7", " …«", "sí", "»"]),
+        (Split::Hunyuan, "Hello world's end, I'M here; they'LL see", &["Hello", " world", "'s", " end", ",", " I", "'M", " here", ";", " they", "'LL", " see"]),
+        (Split::Hunyuan, "1234567 numbers 3.14159 and 2026-12-22", &["123", "456", "7", " numbers", " ", "3", ".", "141", "59", " and", " ", "202", "6", "-", "12", "-", "22"]),
+        (Split::Hunyuan, "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n", " ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        (Split::Hunyuan, "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\tand", "\r\n", "windows", "\r\n\r\n", "lines", " \n"]),
+        (Split::Hunyuan, "¿Qué tal? ¡Ñandú! café naïve", &["¿", "Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"]),
+        (Split::Hunyuan, "日本語のテキスト、句読点。", &["日本語のテキスト", "、", "句読点", "。"]),
+        (Split::Hunyuan, "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"]),
+        (Split::Hunyuan, "a\n\n\nb \t\n c", &["a", "\n\n\n", "b", " \t\n", " c"]),
+        (Split::Hunyuan, "x'y 'tis 'Re 'vE", &["x", "'y", " '", "tis", " '", "Re", " '", "vE"]),
+        (Split::Hunyuan, "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
+        (Split::Hunyuan, "   ", &["   "]),
+        (Split::Hunyuan, "trailing space ", &["trailing", " space", " "]),
+        (Split::Hunyuan, "été ́A ́́b 5́ !́", &["été", " ́A", " ́́b", " ", "5", "́", " !", "́"]),
+        (Split::Hunyuan, "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、", "abc", "漢字", "123", "kana", " ", "カナ", "  ", "5", " ", " x"]),
+        (Split::Hunyuan, "(hola) .config --flag ¡Eh! #1a ​​ x​​5\u{0001}", &["(hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " ", "​​", " x", "​​", "5", "\u{0001}"]),
+        (Split::Hunyuan, "a  12345 b   \n 6\n\n7 …«sí»", &["a", "  ", "123", "45", " b", "   \n", " ", "6", "\n\n", "7", " …«", "sí", "»"]),
     ];
 
     #[test]

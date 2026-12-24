@@ -4,6 +4,7 @@
 //! Inside, both look like GGUF: the weights take its names and the JSON files become its metadata,
 //! so the rest of the crate knows only one format.
 
+use crate::delta::DeltaState;
 use crate::model::{HEAD, Layer, TABLE};
 use crate::{Config, Model, Template, Tokenizer};
 use forja::io::gguf::{self, Value};
@@ -32,7 +33,7 @@ pub struct Source {
 }
 
 /// Names in a layer: Hugging Face's, after `model.layers.N.`, and GGUF's, after `blk.N.`.
-const IN_LAYER: [(&str, &str); 11] = [
+const IN_LAYER: [(&str, &str); 21] = [
     ("self_attn.q_proj", "attn_q"),
     ("self_attn.k_proj", "attn_k"),
     ("self_attn.v_proj", "attn_v"),
@@ -44,7 +45,21 @@ const IN_LAYER: [(&str, &str); 11] = [
     ("mlp.down_proj", "ffn_down"),
     ("input_layernorm", "attn_norm"),
     ("post_attention_layernorm", "ffn_norm"),
+    // Hy-MT2.
+    ("self_attn.query_layernorm", "attn_q_norm"),
+    ("self_attn.key_layernorm", "attn_k_norm"),
+    // Qwen3.5, which has no `ffn_norm`: see `names`.
+    ("post_attention_layernorm", "post_attention_norm"),
+    ("linear_attn.in_proj_qkv", "attn_qkv"),
+    ("linear_attn.in_proj_z", "attn_gate"),
+    ("linear_attn.in_proj_a", "ssm_alpha"),
+    ("linear_attn.in_proj_b", "ssm_beta"),
+    ("linear_attn.out_proj", "ssm_out"),
+    ("linear_attn.conv1d", "ssm_conv1d"),
+    ("linear_attn.norm", "ssm_norm"),
 ];
+/// The same for tensors that are not the weight or the bias of a module.
+const ALONE: [(&str, &str); 2] = [("linear_attn.A_log", "ssm_a"), ("linear_attn.dt_bias", "ssm_dt.bias")];
 const OUTSIDE: [(&str, &str); 3] = [
     ("model.embed_tokens", "token_embd"),
     ("model.norm", "output_norm"),
@@ -62,6 +77,12 @@ const GPTQMODEL: [(&str, &str); 4] = [
 /// The name that Hugging Face gives to a tensor: `blk.0.attn_q.weight` is
 /// `model.layers.0.self_attn.q_proj.weight`. `None` if it is not one of these models.
 pub fn hugging_face_name(gguf: &str) -> Option<String> {
+    for (theirs, ours) in ALONE {
+        let layer = gguf.strip_suffix(ours).and_then(|g| g.strip_prefix("blk."));
+        if let Some(layer) = layer.and_then(|l| l.strip_suffix('.')) {
+            return layer.parse::<usize>().ok().map(|i| format!("model.layers.{i}.{theirs}"));
+        }
+    }
     let (module, end) = gguf.rsplit_once('.')?;
     let Some(rest) = module.strip_prefix("blk.") else {
         let (theirs, _) = OUTSIDE.iter().find(|(_, ours)| *ours == module)?;
@@ -73,20 +94,39 @@ pub fn hugging_face_name(gguf: &str) -> Option<String> {
     Some(format!("model.layers.{layer}.{theirs}.{end}"))
 }
 
-/// From the names of Hugging Face to those of GGUF. If `tied`, the output matrix is left out.
-fn names(tied: bool) -> Result<Remap> {
-    gguf_names(Remap::new(), tied)
+/// From the names of Hugging Face to those of GGUF, and what GGUF stores in another way. If `tied`,
+/// the output matrix is left out.
+fn names(tied: bool, arch: &str) -> Result<Remap> {
+    names_after(Remap::new(), tied, arch)
 }
 
 /// Adds to `remap` the changes from the names of Hugging Face, `model.layers.0.mlp.up_proj.weight`,
 /// to those that [`Model::with_config`] reads. For a language model inside a larger network: rename
 /// its part to these names first.
-pub fn gguf_names(mut remap: Remap, tied: bool) -> Result<Remap> {
+pub fn gguf_names(remap: Remap, tied: bool) -> Result<Remap> {
+    names_after(remap, tied, "")
+}
+
+fn names_after(mut remap: Remap, tied: bool, arch: &str) -> Result<Remap> {
     let escape = |s: &str| s.replace('.', "\\.");
     for (from, to) in GPTQMODEL {
         remap = remap.rename(from, to)?;
     }
+    let qwen35 = arch == "qwen35";
+    if qwen35 {
+        remap = remap
+            // Only the text: without what reads images or guesses several tokens at once.
+            .exclude("^model\\.visual\\.|^mtp\\.")?
+            .rename("^model\\.language_model\\.", "model.")?;
+        for (theirs, ours) in ALONE {
+            let from = format!("^model\\.layers\\.(\\d+)\\.{}$", escape(theirs));
+            remap = remap.rename(&from, &format!("blk.$1.{ours}"))?;
+        }
+    }
     for (theirs, ours) in IN_LAYER {
+        if ours == if qwen35 { "ffn_norm" } else { "post_attention_norm" } {
+            continue;
+        }
         let from = format!("^model\\.layers\\.(\\d+)\\.{}\\.", escape(theirs));
         remap = remap.rename(&from, &format!("blk.$1.{ours}."))?;
     }
@@ -95,6 +135,17 @@ pub fn gguf_names(mut remap: Remap, tied: bool) -> Result<Remap> {
     }
     if tied {
         remap = remap.exclude("^output\\.weight$")?;
+    }
+    if qwen35 {
+        // In F32, or the sums would lose what the file has.
+        let whole = |t: Tensor| t.to_dtype(DType::F32);
+        remap = remap
+            .map("(^output|_q|_k|attn|attention)_norm\\.weight$", move |t| &whole(t) + 1.0)?
+            .map("\\.ssm_a$", move |t| whole(t).exp().neg())?
+            .map("\\.ssm_conv1d\\.weight$", |t| {
+                let shape = [t.shape()[0], t.len() / t.shape()[0].max(1)];
+                t.reshape(&shape)
+            })?;
     }
     remap
         // Older files keep the frequencies, which the configuration gives.
@@ -115,7 +166,7 @@ fn check(weights: &Weights, config: &Json) -> Result<()> {
         ),
     };
     for name in weights.names() {
-        let known = (name.ends_with(".weight") || name.ends_with(".bias"))
+        let known = (name.ends_with(".weight") || name.ends_with(".bias") || name.ends_with(".ssm_a"))
             && hugging_face_name(name).is_some();
         if !known {
             return Err(bad(format!("tensor {name} is not supported{method}")));
@@ -183,10 +234,11 @@ impl Source {
         } else {
             path.parent().unwrap_or(Path::new(""))
         };
-        let config = read_json(&dir.join("config.json"))?;
+        let config = text_config(read_json(&dir.join("config.json"))?);
         let mut metadata = model_metadata(&config)?;
+        let arch = metadata["general.architecture"].as_str().unwrap_or_default().to_string();
         let tied = config["tie_word_embeddings"] == true && repeats_the_table(path)?;
-        let weights = weights.remap(names(tied)?)?;
+        let weights = weights.remap(names(tied, &arch)?)?;
         check(&weights, &config)?;
         let optional = |name: &str| {
             let path = dir.join(name);
@@ -235,12 +287,15 @@ impl Source {
         }
         let state = [1, config.embd];
         let (weights, placement) = setup.place(self.weights, &blocks, &state, |w| {
-            let (layer, config) = (Layer::load(w, 0, config.windows[0])?, config.clone());
+            // The last layer of a group of Qwen3.5 has attention, whose cache grows: the others are
+            // counted as if they were like the first.
+            let (layer, config) = (Layer::load(w, 0, &config, 0)?, config.clone());
             let mut cache = cache.map_or_else(KvCache::new, KvCache::with_dtype);
+            let mut delta = DeltaState::default();
             Ok(Box::new(move |x| {
                 let at = cache.len();
                 let places = config.places(at..at + 1, x.device());
-                config.step(&layer, x, &places, &mut cache)
+                config.step(&layer, x, &places, &mut cache, Some(&mut delta))
             }))
         })?;
         for m in placement.measured() {
@@ -277,7 +332,7 @@ impl Source {
             return Err(bad("a model of Hugging Face converts only to .gguf"));
         }
         let config = Config::from_metadata(&self.metadata)?;
-        let mut remap = names(self.tied)?;
+        let mut remap = names(self.tied, &config.arch)?;
         if config.rope.interleaved {
             let (heads, kv_heads) = (config.heads, config.kv_heads);
             remap = remap
@@ -416,10 +471,23 @@ fn tokenizer_json(dir: &Path, about: &Json) -> Result<Json> {
     }))
 }
 
+/// The settings of the text of a model that also reads images.
+fn text_config(mut config: Json) -> Json {
+    if config["model_type"] != "qwen3_5" || !config["text_config"].is_object() {
+        return config;
+    }
+    let mut text = config["text_config"].take();
+    text["tie_word_embeddings"] = config["tie_word_embeddings"].take();
+    text["quantization_config"] = config["quantization_config"].take();
+    text
+}
+
 /// `config.json` in the keys of GGUF.
 fn model_metadata(config: &Json) -> Result<Metadata> {
     let arch = match config["model_type"].as_str().unwrap_or_default() {
         arch @ ("llama" | "qwen2" | "qwen3") => arch,
+        "qwen3_5_text" => "qwen35",
+        "hunyuan_v1_dense" => "hunyuan-dense",
         other => {
             return Err(bad(format!(
                 "config.json: model type {other:?} is not supported"
@@ -433,7 +501,12 @@ fn model_metadata(config: &Json) -> Result<Metadata> {
     }
     let windows = config["layer_types"].as_array();
     if config["use_sliding_window"] == true
-        || windows.is_some_and(|w| w.iter().any(|kind| kind != "full_attention"))
+        || windows.is_some_and(|w| {
+            let known = |kind: &Json| {
+                kind == "full_attention" || (arch == "qwen35" && kind == "linear_attention")
+            };
+            !w.iter().all(known)
+        })
     {
         return refuse("attention with a window");
     }
@@ -444,6 +517,18 @@ fn model_metadata(config: &Json) -> Result<Metadata> {
         return refuse("a model without attention heads");
     }
     let head = int("head_dim").unwrap_or(if arch == "qwen3" { 128 } else { embd / heads });
+    // transformers 5 puts the base and the scaling together.
+    let rope = [&config["rope_parameters"], &config["rope_scaling"]];
+    let rope = rope
+        .into_iter()
+        .find(|r| r.is_object())
+        .unwrap_or(&Json::Null);
+    let of = |key: &str| config[key].as_f64().or(rope[key].as_f64());
+    let part = of("partial_rotary_factor").unwrap_or(1.0);
+    if part != 1.0 && arch != "qwen35" {
+        return refuse("partial_rotary_factor");
+    }
+    let rotated = (head as f64 * part) as u32;
     let mut out = Metadata::new();
     out.insert("general.architecture".into(), Value::String(arch.into()));
     let mut put = |key: &str, v: Value| out.insert(format!("{arch}.{key}"), v);
@@ -458,7 +543,7 @@ fn model_metadata(config: &Json) -> Result<Metadata> {
         ),
         ("attention.key_length", head),
         ("attention.value_length", head),
-        ("rope.dimension_count", head),
+        ("rope.dimension_count", rotated),
         (
             "context_length",
             int("max_position_embeddings").unwrap_or(4096),
@@ -468,19 +553,42 @@ fn model_metadata(config: &Json) -> Result<Metadata> {
     }
     let eps = config["rms_norm_eps"].as_f64().unwrap_or(1e-6);
     put("attention.layer_norm_rms_epsilon", Value::F32(eps as f32));
-    // transformers 5 puts the base and the scaling together.
-    let rope = [&config["rope_parameters"], &config["rope_scaling"]];
-    let rope = rope
-        .into_iter()
-        .find(|r| r.is_object())
-        .unwrap_or(&Json::Null);
-    let of = |key: &str| config[key].as_f64().or(rope[key].as_f64());
-    let theta = of("rope_theta").unwrap_or(10000.0);
-    put("rope.freq_base", Value::F32(theta as f32));
-    if of("partial_rotary_factor").is_some_and(|f| f != 1.0) {
-        return refuse("partial_rotary_factor");
+    if arch == "qwen35" {
+        if config["attn_output_gate"] == false {
+            return refuse("attention without a gate");
+        }
+        let heads = need("linear_num_value_heads")?;
+        for (key, v) in [
+            ("ssm.conv_kernel", need("linear_conv_kernel_dim")?),
+            ("ssm.state_size", need("linear_key_head_dim")?),
+            ("ssm.group_count", need("linear_num_key_heads")?),
+            ("ssm.time_step_rank", heads),
+            ("ssm.inner_size", need("linear_value_head_dim")?.saturating_mul(heads)),
+            ("full_attention_interval", int("full_attention_interval").unwrap_or(4)),
+        ] {
+            put(key, Value::U32(v));
+        }
+        if let Some(kinds) = windows {
+            let linear = kinds.iter().map(|kind| Value::Bool(kind == "linear_attention"));
+            put("attention.recurrent_layers", Value::Array(linear.collect()));
+        }
+        let sections = rope["mrope_section"].as_array().map(|s| s.iter().filter_map(Json::as_i64).collect());
+        let sections: Vec<i64> = sections.unwrap_or(vec![11, 11, 10]);
+        let sections = sections.into_iter().chain([0]).map(|n| Value::I32(n as i32));
+        put("rope.dimension_sections", Value::Array(sections.collect()));
     }
-    match rope["rope_type"].as_str().or(rope["type"].as_str()) {
+    let mut theta = of("rope_theta").unwrap_or(10000.0);
+    let mut kind = rope["rope_type"].as_str().or(rope["type"].as_str());
+    if let (Some("dynamic"), "hunyuan-dense", Some(alpha)) = (kind, arch, rope["alpha"].as_f64()) {
+        // Not dynamic: a base for the longest context, whatever the length of the text is.
+        if rope["factor"].as_f64().is_some_and(|f| f != 1.0) || head <= 2 {
+            return refuse("rope scaling with alpha and a factor");
+        }
+        theta *= alpha.powf(head as f64 / (head as f64 - 2.0));
+        kind = None;
+    }
+    put("rope.freq_base", Value::F32(theta as f32));
+    match kind {
         None | Some("default") => {}
         Some("linear") => {
             let factor = rope["factor"].as_f64();
@@ -526,8 +634,9 @@ fn llama3_factors(rope: &Json, theta: f32, head: usize) -> Result<Vec<f32>> {
     Ok((0..head / 2).map(one).collect())
 }
 
-/// The regular expressions that cut text into words, and llama.cpp's names for them.
-const SPLITS: [(&str, &str); 2] = [
+/// The regular expressions that cut text into words, and llama.cpp's names for them. Where there are
+/// several, one in each line, each one cuts what the ones before left.
+const SPLITS: [(&str, &str); 4] = [
     (
         r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
         "qwen2",
@@ -535,6 +644,17 @@ const SPLITS: [(&str, &str); 2] = [
     (
         r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
         "llama-bpe",
+    ),
+    (
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        "qwen35",
+    ),
+    (
+        "\\p{N}{1,3}\n\
+         [一-龥぀-ゟ゠-ヿ]+\n\
+         [!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|\
+         [^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+",
+        "hunyuan-dense",
     ),
 ];
 
@@ -559,8 +679,8 @@ fn tokenizer_metadata(file: &Json, about: &Json, config: &Json) -> Result<Metada
     if model["type"] != "BPE" || !pre.iter().any(|p| p["type"] == "ByteLevel") {
         return Err(bad("only byte-level BPE is supported"));
     }
-    let regex = pre.iter().find_map(|p| p["pattern"]["Regex"].as_str());
-    let regex = regex.unwrap_or_default();
+    let regex = pre.iter().filter_map(|p| p["pattern"]["Regex"].as_str());
+    let regex = regex.collect::<Vec<_>>().join("\n");
     let (_, pre) = SPLITS
         .iter()
         .find(|(r, _)| *r == regex)
@@ -569,13 +689,22 @@ fn tokenizer_metadata(file: &Json, about: &Json, config: &Json) -> Result<Metada
     let vocabulary = model["vocab"]
         .as_object()
         .ok_or_else(|| bad("no vocabulary"))?;
-    let added = file["added_tokens"].as_array().map_or(&[][..], |a| a);
+    let mut added = file["added_tokens"].as_array().cloned().unwrap_or_default();
+    // Those of Qwen3.5 are not all in `tokenizer.json`.
+    for (id, token) in about["added_tokens_decoder"].as_object().into_iter().flatten() {
+        let id = id.parse::<u64>().map_err(|_| bad("an added token without a number"))?;
+        if !added.iter().any(|t| t["id"] == id) {
+            let mut token = token.clone();
+            token["id"] = id.into();
+            added.push(token);
+        }
+    }
     let mut all: Vec<(u64, &str, i32)> = Vec::with_capacity(vocabulary.len() + added.len());
     let number = |id: &Json| id.as_u64().ok_or_else(|| bad("a token without a number"));
     for (token, id) in vocabulary {
         all.push((number(id)?, token, NORMAL));
     }
-    for t in added {
+    for t in &added {
         let text = t["content"]
             .as_str()
             .ok_or_else(|| bad("an added token without text"))?;
@@ -765,7 +894,7 @@ mod tests {
         forja::io::save(&file, &theirs.map(one).into()).unwrap();
         let w = Weights::open(&file)
             .unwrap()
-            .remap(names(false).unwrap())
+            .remap(names(false, "llama").unwrap())
             .unwrap();
         let ours = [
             "blk.1.attn_k",
