@@ -322,6 +322,9 @@ impl Layer {
     /// `window` is that of [`Config::windows`].
     pub fn load(w: &Weights, i: usize, window: Option<usize>) -> Result<Layer> {
         let p = |s: &str| format!("blk.{i}.{s}");
+        // Files in half precision keep these in it too, and only F32 is normalized in one pass.
+        let find = |s: &str| w.find(&p(s)).map(|t| t.map(|t| t.to_dtype(DType::F32)));
+        let norm = |s: &str| w.tensor(&p(s)).map(|t| t.to_dtype(DType::F32));
         let linear = |s: &str| -> Result<Linear> {
             let name = p(&format!("{s}.weight"));
             Ok(Linear {
@@ -331,19 +334,19 @@ impl Layer {
             })
         };
         Ok(Layer {
-            attn_norm: w.tensor(&p("attn_norm.weight"))?,
+            attn_norm: norm("attn_norm.weight")?,
             q: linear("attn_q")?,
             k: linear("attn_k")?,
             v: linear("attn_v")?,
-            q_norm: w.find(&p("attn_q_norm.weight"))?,
-            k_norm: w.find(&p("attn_k_norm.weight"))?,
+            q_norm: find("attn_q_norm.weight")?,
+            k_norm: find("attn_k_norm.weight")?,
             out: linear("attn_output")?,
-            attn_post_norm: w.find(&p("post_attention_norm.weight"))?,
-            ffn_norm: w.tensor(&p("ffn_norm.weight"))?,
+            attn_post_norm: find("post_attention_norm.weight")?,
+            ffn_norm: norm("ffn_norm.weight")?,
             gate: linear("ffn_gate")?,
             up: linear("ffn_up")?,
             down: linear("ffn_down")?,
-            ffn_post_norm: w.find(&p("post_ffw_norm.weight"))?,
+            ffn_post_norm: find("post_ffw_norm.weight")?,
             window,
         })
     }
@@ -500,7 +503,7 @@ impl Model {
         }
         let layers = config.windows.iter().enumerate();
         let layers = layers.map(|(i, &window)| Layer::load(w, i, window)).collect::<Result<_>>()?;
-        let (embd, norm) = (w.tensor(TABLE)?, w.tensor("output_norm.weight")?);
+        let (embd, norm) = (w.tensor(TABLE)?, w.tensor("output_norm.weight")?.to_dtype(DType::F32));
         // Tied embeddings when there is no separate output matrix.
         let (name, weight) = match w.contains(HEAD) {
             true => (HEAD, w.weight(HEAD)?),
