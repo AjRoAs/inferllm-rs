@@ -129,7 +129,9 @@ fn names_after(mut remap: Remap, tied: bool, arch: &str) -> Result<Remap> {
         }
     }
     for (theirs, ours) in IN_LAYER {
-        if ours == if qwen35 { "ffn_norm" } else { "post_attention_norm" } {
+        // One name with two meanings.
+        let other = if qwen35 { "ffn_norm" } else { "post_attention_norm" };
+        if theirs == "post_attention_layernorm" && ours == other {
             continue;
         }
         let from = format!("^model\\.layers\\.(\\d+)\\.{}\\.", escape(theirs));
@@ -934,6 +936,30 @@ mod tests {
         ] {
             assert_eq!(hugging_face_name(none), None, "{none}");
         }
+    }
+
+    /// A norm that is not found is only a model without it, so nothing else would notice.
+    #[test]
+    fn the_norms_of_glm_have_their_places() {
+        let one = |n: &str| (format!("model.layers.0.{n}.weight"), Tensor::zeros(&[1], &Device::cpu()));
+        let theirs = [
+            "input_layernorm",
+            "post_self_attn_layernorm",
+            "post_attention_layernorm",
+            "post_mlp_layernorm",
+            "mlp.gate_up_proj",
+        ];
+        let file =
+            std::env::temp_dir().join(format!("inferllm-glm-{}.safetensors", std::process::id()));
+        forja::io::save(&file, &theirs.map(one).into()).unwrap();
+        let names = gguf_names(Remap::new(), false).unwrap();
+        let w = Weights::open(&file).unwrap().remap(names).unwrap();
+        let mut ours =
+            ["attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm", "ffn_gate_up"]
+                .map(|n| format!("blk.0.{n}.weight"));
+        ours.sort();
+        assert!(w.names().eq(ours));
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]
