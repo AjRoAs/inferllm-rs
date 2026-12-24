@@ -200,6 +200,60 @@ Antes de esta fase, inferllm-rs iba a 0,33 veces la velocidad de llama.cpp en CP
 
 **Lo que queda.** Leer el prompt en CUDA va de 3 a 5 veces más lento que llama.cpp, y en el modelo de 4B generar apenas pasa de la mitad ([PENDIENTE.md](../../forja-rs/docs/PENDIENTE.md)). HIP, Vulkan y OpenCL no se han comparado con llama.cpp.
 
+## Varias peticiones a la vez
+
+24 de diciembre de 2026, RTX 5060 Ti, Radeon 880M y CPU.
+
+### El mismo texto que solo
+
+`scripts/compare_server.py`: 16 prompts de distinta longitud enviados a la vez a `serve` con 6 sitios, la mitad en streaming y cuatro con el mismo principio, contra `generate` con cada uno por separado. Greedy, pesos y caché `f32`.
+
+| Modelo | CPU | CUDA (RTX) | Vulkan (RTX) | HIP (Radeon) | Vulkan (Radeon) |
+|---|---|---|---|---|---|
+| Qwen3-0.6B | 16 de 16 | 16 de 16 | 16 de 16 | 16 de 16 | 16 de 16 |
+| Gemma 3 270M | 16 de 16 | 16 de 16 | 16 de 16 | 16 de 16 | 16 de 16 |
+| Qwen2.5-0.5B | | 16 de 16 | 16 de 16 | | |
+
+En cada tanda, entre 863 y 1811 tokens salieron de la caché de otro texto.
+
+**Con pesos cuantizados, en la CPU el texto puede cambiar.** Gemma 3 270M `Q8_0` da 8 de 16 iguales y Qwen3-0.6B `Q4_K_M`, 9 de 16; en HIP, 16 de 16 los dos. No es por ir acompañado: los logits de un texto en un lote son los mismos, bit a bit, que solo. Es por partir su lectura, cosa que el servidor hace para repartir el paso o seguir desde la caché. Leer los mismos tokens de golpe o en trozos, sin más textos, mueve los logits entre 0,3 y 0,8 con pesos cuantizados en la CPU, que redondea las activaciones a 8 bits, y 0,00002 con `f32`.
+
+### Velocidad contra `llama-server`
+
+`scripts/bench_server.py`, 5 rondas alternadas, prompts nuevos de 100 tokens, streaming y caché `f16` en los dos. 128 tokens por petición; en CPU, 64 y 4 hilos en cada programa. **Otros programas ocupaban entre 14 y 20 de los 20 hilos todo el tiempo.** Los dos servidores esperaban a la CPU, así que estas cifras dicen lo que se ve en una máquina ocupada, no lo que da la GPU.
+
+| Modelo | Dispositivo | Peticiones | Tokens/s, todas: inferllm-rs / `llama-server` | Proporción | Primer token, ms |
+|---|---|---:|---|---|---|
+| Qwen3-0.6B `Q8_0` | CUDA | 1 | 89 / 80 | 0,89 (0,27-2,45) | 36 / 108 |
+| | | 4 | 204 / 225 | 0,91 (0,72-4,69) | 98 / 424 |
+| | | 16 | 254 / 261 | 0,89 (0,64-1,86) | 341 / 1434 |
+| Qwen2.5-0.5B `Q8_0` | CUDA | 1 | 118 / 147 | 0,76 (0,64-0,87) | 43 / 62 |
+| | | 4 | 237 / 207 | 1,03 (0,72-1,89) | 88 / 276 |
+| | | 16 | 335 / 311 | 1,11 (0,70-1,53) | 235 / 505 |
+| Qwen3-0.6B `Q8_0` | Vulkan (RTX) | 1 | 36 / 112 | **0,34** (0,32-0,46) | 150 / 221 |
+| | | 4 | 59 / 188 | **0,30** (0,27-0,57) | 354 / 218 |
+| | | 16 | 63 / 127 | **0,60** (0,43-1,01) | 1351 / 2825 |
+| Qwen3-0.6B `Q8_0` | CPU | 1 | 15 / 11 | 1,46 (0,60-4,04) | 1395 / 1616 |
+| | | 4 | 43 / 29 | **1,62** (1,34-1,86) | 1648 / 3405 |
+| | | 16 | 26 / 13 | 1,95 (0,86-2,89) | 9656 / 31470 |
+
+### Sin servidor
+
+`scripts/bench_batch.py`: `inferllm-rs bench --parallel` contra `llama-batched-bench`, 7 rondas alternadas, 128 tokens por texto. Depende menos de la CPU y es la mejor medida de los núcleos de CUDA:
+
+| Modelo | Textos | inferllm-rs | llama.cpp | Proporción |
+|---|---:|---:|---:|---|
+| Qwen2.5-0.5B `Q8_0` | 1 | 133 | 191 | **0,68** (0,59-0,84) |
+| | 4 | 247 | 530 | **0,47** (0,34-0,51) |
+| | 16 | 675 | 2142 | **0,30** (0,14-0,33) |
+| Qwen3-0.6B `Q8_0` | 1 | 127 | 146 | 0,82 (0,56-1,24) |
+| | 4 | 206 | 411 | **0,48** (0,41-0,64) |
+| | 16 | 245 | 707 | **0,34** (0,24-0,39) |
+
+- **En CUDA llama.cpp aprovecha mejor el lote:** con 16 textos genera unas 3 veces más. El casi empate de los servidores lo pone la CPU ocupada; en una máquina libre hay que esperar una proporción como la de esta tabla.
+- **En CPU gana inferllm-rs** con 4 peticiones en todas las rondas. Con 1 y con 16 las rondas se contradicen.
+- **Falta** repetirlo con la máquina libre y con modelos más grandes.
+
 ## Modelo repartido entre dispositivos
 
 24 de diciembre de 2026, RTX 5060 Ti (16 GB), Radeon 880M, XDNA 2 y CPU.
@@ -300,6 +354,9 @@ python scripts/compare_llama.py LLAMA_DIR target/release/inferllm-rs $M/Qwen3-0.
 PYTHON=venv/bin/python scripts/agreement_all.sh LLAMA_DIR target/release/inferllm-rs $M OUT 32
 scripts/speed.sh LLAMA_DIR target/release/inferllm-rs $M/Qwen3-0.6B-Q8_0.gguf 5 128 "cpu cuda:0" "none CUDA0"
 python scripts/bench.py LLAMA_DIR target/release/inferllm-rs $M/Qwen3-0.6B-Q8_0.gguf --devices cuda:0 cpu --rounds 5 --threads 4
+python scripts/compare_server.py target/release/inferllm-rs $M/Qwen3-0.6B-F32.gguf --device cuda:0
+python scripts/bench_server.py LLAMA_DIR target/release/inferllm-rs $M/Qwen3-0.6B-Q8_0.gguf --device cuda:0 --cache f16 --prompt 100
+python scripts/bench_batch.py LLAMA_DIR target/release/inferllm-rs $M/Qwen3-0.6B-Q8_0.gguf --device cuda:0
 INFERLLM_MODELS=$M cargo test --release -- --ignored     # 24 tokens de cada modelo f32
 # Cuantización. W: WikiText-2 raw (huggingface.co/datasets/ggml-org/ci); HF: Qwen/Qwen2.5-0.5B-Instruct
 head -c 2000000 $W/wiki.train.raw > cal.txt

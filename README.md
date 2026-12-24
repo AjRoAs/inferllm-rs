@@ -16,6 +16,7 @@ cargo run --release -- perplexity -m SALIDA_HF -f prueba.txt --device cuda:0
 cargo run --release -- tokenize -m model.gguf -p "<|im_start|>user\nhola<|im_end|>"
 cargo run --release -- chat -m gemma-3-1b-it-Q8_0.gguf --system "Responde en una frase."   # una línea, un mensaje
 cargo run --release -- chat -m Qwen3-0.6B-Q8_0.gguf -p "Hola" --vars '{"enable_thinking": false}'
+cargo run --release -- serve -m Qwen3-0.6B-Q8_0.gguf --device cuda:0 --parallel 16 -c 4096   # http://127.0.0.1:8080/v1
 cargo run --release -- template -m model.gguf --messages mensajes.json      # solo el texto de la plantilla
 cargo run --release -- generate -m model.gguf -f largo.txt --rope-scaling yarn --rope-scale 4 --rope-orig-ctx 4096
 ```
@@ -31,6 +32,8 @@ cargo run --release -- generate -m model.gguf -f largo.txt --rope-scaling yarn -
 - **Tokenizador:** BPE a nivel de byte (`tokenizer.ggml.model = gpt2`, o `tokenizer.json`) con los pre-tokenizadores `qwen2`, `qwen35`, `llama3`, `hunyuan-dense` y, en GGUF, `tekken`. SentencePiece (`tokenizer.ggml.model = llama`: LLaMA 2, Mistral, Gemma), solo desde GGUF. Tokens especiales y de usuario como llama.cpp.
 - **Plantillas de chat** (`src/jinja.rs`, `src/template.rs`): la de `tokenizer.chat_template`, con el resultado de `apply_chat_template` de transformers. Admite herramientas, razonamiento y contenido por partes.
 - **Conversación** (`chat`): cada mensaje lee solo lo nuevo; el resto sigue en la caché.
+- **Varios textos a la vez** (`src/batch.rs`): secuencias de distinta longitud que entran y salen entre un paso y el siguiente, cada una con su caché. Un prompt largo se lee por partes y no para a los demás. Un prompt que empieza como algo ya leído sigue desde ahí. Si falta memoria en el dispositivo, los textos se turnan. Cada uno sale igual que solo ([resultados](docs/RESULTADOS.md#varias-peticiones-a-la-vez)).
+- **Servidor** (`serve`, `src/server.rs`): `/v1/chat/completions` y `/v1/completions`, enteros o en streaming, `/v1/models` y `/health`. Admite `n`, varios prompts, `stop`, `seed`, `temperature`, `top_p`, `top_k`, `min_p`, `stream_options` y `chat_template_kwargs`. `--parallel N` textos a la vez (4), de `-c` tokens cada uno (8192); el resto espera. Solo escucha en `127.0.0.1` salvo con `--host`, y rechaza las peticiones de páginas web de otros sitios. `--api-key`, o `INFERLLM_API_KEY`, pide una clave.
 - **Contextos largos:** RoPE lineal, YaRN y NTK dinámico. YaRN y lineal salen del archivo; `--rope-scaling none|linear|yarn|ntk --rope-scale N [--rope-orig-ctx N]` los cambia. Con `ntk`, el estiramiento se fija al empezar, para las posiciones de `-c` (por defecto, el prompt más `-n`).
 - **Muestreo:** greedy (`--temp 0`, por defecto) o temperatura con top-k, top-p y min-p, en el orden de llama.cpp.
 - **Caché:** `--cache f32` (por defecto) o `--cache f16`, que ocupa la mitad. Cada token se escribe en su sitio, sin copiar los anteriores. Solo las claves y los valores se redondean a `f16`; ggml, sin flash attention, redondea también `q` y las probabilidades.
@@ -82,4 +85,7 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 - Si `model.safetensors.index.json` nombra un tensor que el archivo no tiene (pasa en shuyuej/Llama-3.2-1B-Instruct-GPTQ), abre el archivo directamente: `-m DIR/model.safetensors`.
 - Calibrar guarda en la memoria del dispositivo los estados de todo el texto, y con AWQ también las entradas de cada matriz de la capa.
 - `gptq` y `awq` dejan sin cuantizar la tabla de embeddings y la matriz de salida, y solo parten de un directorio de Hugging Face.
-- Un solo flujo; sin lotes de varias secuencias.
+- **Varios textos a la vez en CUDA** van a un tercio de la velocidad de llama.cpp con 16, y con pesos cuantizados en la CPU un texto puede salir distinto que solo ([medidas](docs/RESULTADOS.md#varias-peticiones-a-la-vez)).
+- **El servidor** rechaza con un error lo que cambiaría la respuesta y no hace: herramientas, `response_format`, `logprobs`, `logit_bias`, penalizaciones, `echo`, `suffix`, imágenes y sonido. Los campos que no conoce los ignora sin avisar. No cifra (sin HTTPS) y solo compara una clave.
+- Un cliente que cierra su mitad de escritura de la conexión cuenta como uno que se va, y su texto se cancela.
+- La caché se reutiliza desde el principio del prompt; un trozo común en medio se vuelve a leer. No se guarda en disco.
