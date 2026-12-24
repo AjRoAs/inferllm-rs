@@ -1,6 +1,6 @@
 # translate-rs
 
-Traduce texto **sin conexión**, en Rust puro sobre [forja](../forja). Usa los modelos **OPUS-MT** (Marian): uno por par de idiomas, unos 300 MB cada uno, rápidos en CPU.
+Traduce texto **sin conexión**, en Rust puro sobre [forja-rs](../forja-rs). Usa los modelos **OPUS-MT** (Marian): uno por par de idiomas, unos 300 MB cada uno, rápidos en CPU.
 
 - **Misma traducción que transformers**, token a token ([resultados](docs/RESULTADOS.md)).
 - **Conserva el documento:** líneas, párrafos, listas, sangrías y bloques de código.
@@ -15,7 +15,7 @@ scripts/download-models.sh            # es→en y en→es, a ~/.local/share/tran
 target/release/translate-rs --from es --to en "Hola, mundo."
 ```
 
-`forja` tiene que estar al lado, en `../forja`.
+`forja-rs` tiene que estar al lado, en `../forja-rs`.
 
 ## Usar
 

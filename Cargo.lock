@@ -254,7 +254,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
-name = "forja"
+name = "forja-rs"
 version = "0.1.0"
 dependencies = [
  "ash",
@@ -262,6 +262,7 @@ dependencies = [
  "gemm",
  "half",
  "libloading 0.9.1",
+ "libm",
  "pollster",
  "rayon",
  "regex-lite",
@@ -1295,7 +1296,7 @@ dependencies = [
 name = "translate-rs"
 version = "0.1.0"
 dependencies = [
- "forja",
+ "forja-rs",
  "rayon",
  "regex-lite",
  "serde_json",
