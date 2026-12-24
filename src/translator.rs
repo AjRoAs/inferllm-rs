@@ -212,7 +212,8 @@ impl Words {
                 let id = |t: spm::Token| ids.get(&t.text).copied().filter(|id| !special.contains(id));
                 spm.encode(text).into_iter().map(|t| id(t).unwrap_or(*unknown)).collect()
             }
-            Words::T5 { spm, target } => spm.encode_ids(&format!("{target} {text}")),
+            // The reference drops the space at the end, which would be a token.
+            Words::T5 { spm, target } => spm.encode_ids(&format!("{target} {}", text.trim_end())),
         }
     }
 
