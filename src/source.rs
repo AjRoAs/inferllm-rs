@@ -671,24 +671,33 @@ fn steps<'a>(part: &'a Json, list: &str) -> Vec<&'a Json> {
     }
 }
 
-/// `tokenizer.json` in the keys of GGUF, with `tokenizer_config.json` in `about`. Only byte-level
-/// BPE.
+/// `tokenizer.json` in the keys of GGUF, with `tokenizer_config.json` in `about`. Only BPE, of
+/// bytes or of characters.
 fn tokenizer_metadata(file: &Json, about: &Json, config: &Json) -> Result<Metadata> {
     const NORMAL: i32 = 1;
     const CONTROL: i32 = 3;
     const USER_DEFINED: i32 = 4;
     const UNUSED: i32 = 5;
+    const BYTE: i32 = 6;
     let bad = |why: &str| bad(format!("tokenizer.json: {why}"));
     let model = &file["model"];
     let pre = steps(&file["pre_tokenizer"], "pretokenizers");
-    if model["type"] != "BPE" || !pre.iter().any(|p| p["type"] == "ByteLevel") {
-        return Err(bad("only byte-level BPE is supported"));
+    let normal = steps(&file["normalizer"], "normalizers");
+    // The BPE of SentencePiece: characters, with `▁` for a space, and tokens of one byte.
+    let characters = file["pre_tokenizer"].is_null()
+        && model["byte_fallback"] == true
+        && matches!(&normal[..], [n] if n["type"] == "Replace"
+            && n["pattern"]["String"] == " " && n["content"] == "\u{2581}");
+    if model["type"] != "BPE"
+        || !(characters || pre.iter().any(|p| p["type"] == "ByteLevel"))
+    {
+        return Err(bad("only BPE of bytes, or of characters without a prefix, is supported"));
     }
     let regex = pre.iter().filter_map(|p| p["pattern"]["Regex"].as_str());
     let regex = regex.collect::<Vec<_>>().join("\n");
     let (_, pre) = SPLITS
         .iter()
-        .find(|(r, _)| *r == regex)
+        .find(|(r, _)| *r == regex || characters)
         .ok_or_else(|| bad(&format!("words cut by {regex:?} are not supported")))?;
 
     let vocabulary = model["vocab"]
@@ -707,7 +716,8 @@ fn tokenizer_metadata(file: &Json, about: &Json, config: &Json) -> Result<Metada
     let mut all: Vec<(u64, &str, i32)> = Vec::with_capacity(vocabulary.len() + added.len());
     let number = |id: &Json| id.as_u64().ok_or_else(|| bad("a token without a number"));
     for (token, id) in vocabulary {
-        all.push((number(id)?, token, NORMAL));
+        let byte = characters && token.len() == 6 && token.starts_with("<0x");
+        all.push((number(id)?, token, if byte { BYTE } else { NORMAL }));
     }
     for t in &added {
         let text = t["content"]
@@ -744,6 +754,15 @@ fn tokenizer_metadata(file: &Json, about: &Json, config: &Json) -> Result<Metada
         _ => Err(bad(&format!("merge {m}"))),
     };
     let merges = merges.iter().map(merge).collect::<Result<Vec<_>>>()?;
+    // What two pieces make says how soon they join, and those that no pair makes never do.
+    let mut scores = vec![Value::F32(f32::MIN); if characters { size as usize } else { 0 }];
+    if characters {
+        for (rank, m) in merges.iter().enumerate().rev() {
+            let id = ids.get(m.as_str().unwrap_or_default().replacen(' ', "", 1).as_str());
+            let id = *id.ok_or_else(|| bad("a merge that makes no token"))?;
+            scores[id as usize] = Value::F32(-(rank as f32));
+        }
+    }
 
     // A template that starts with a special token is what adds BOS.
     let first = steps(&file["post_processor"], "processors")
@@ -771,6 +790,13 @@ fn tokenizer_metadata(file: &Json, about: &Json, config: &Json) -> Result<Metada
         (key("add_bos_token"), Value::Bool(first.is_some())),
     ]
     .into();
+    if characters {
+        out.insert(key("model"), Value::String("llama".into()));
+        out.insert(key("scores"), Value::Array(scores));
+        out.insert(key("add_space_prefix"), Value::Bool(false));
+        out.remove(&key("pre"));
+        out.remove(&key("merges"));
+    }
     for (name, id) in [("bos_token_id", bos), ("eos_token_id", eos)] {
         if let Some(id) = id.filter(|&id| id < size) {
             out.insert(key(name), Value::U32(id as u32));
@@ -819,6 +845,32 @@ mod tests {
             "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "Ġ": 2, "ab": 3, "Ġab": 4, "1": 5},
                 "merges": [["a", "b"], "Ġ ab"]},
         })
+    }
+
+    #[test]
+    fn characters_with_bytes_for_the_rest() {
+        let file = json!({
+            "added_tokens": [{"id": 0, "content": "<unk>", "special": true},
+                {"id": 9, "content": "<|x|>", "special": true}],
+            "normalizer": {"type": "Sequence", "normalizers": [
+                {"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"}]},
+            "pre_tokenizer": null,
+            "model": {"type": "BPE", "byte_fallback": true, "vocab": {"<unk>": 0, "a": 1, "b": 2,
+                "\u{2581}": 3, "ab": 4, "\u{2581}a": 5, "<0x0A>": 6, "<0xC3>": 7, "<0xB1>": 8},
+                "merges": ["\u{2581} a", "a b"]},
+        });
+        let read = |f: &Json| Tokenizer::from_metadata(&tokenizer_metadata(f, &Json::Null, &Json::Null)?);
+        let t = read(&file).unwrap();
+        // The space joins before the b does.
+        let ids = t.encode_raw("ab ab<|x|>\nñ", true);
+        assert_eq!(ids, [4, 5, 2, 9, 6, 7, 8]);
+        assert_eq!(t.decode(&ids, false), "ab ab\nñ");
+        let mut other = file.clone();
+        other["normalizer"]["normalizers"][0]["type"] = json!("Prepend");
+        assert!(read(&other).is_err());
+        let mut other = file;
+        other["model"]["merges"] = json!(["b b"]);
+        assert!(read(&other).is_err());
     }
 
     /// A model with one layer in a directory of its own.
