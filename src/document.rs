@@ -174,7 +174,7 @@ impl Translator {
             });
             let tokens = tokens.collect::<Result<Vec<_>, _>>()?;
             for ((&i, (text, marks)), hypotheses) in left.iter().zip(&masked).zip(self.hypotheses(&tokens)?) {
-                out[i] = self.choose(&jobs[i], text, marks, &hypotheses, warnings);
+                out[i] = self.choose(&jobs[i], style, text, marks, &hypotheses, warnings);
             }
         }
         // What is left lost a mark both times.
@@ -186,18 +186,22 @@ impl Translator {
     fn choose(
         &self,
         job: &Job,
+        style: Marks,
         masked: &str,
         marks: &[String],
         hypotheses: &[Hypothesis],
         warnings: &mut Vec<Warning>,
     ) -> Option<String> {
+        // Only the first try has the context: a job without fixed parts must pass one of the others,
+        // or `around` would find the same job again.
+        let told = matches!(style, Marks::None);
         let mut best: Option<(String, numbers::Check)> = None;
         for h in hypotheses {
             let text = self.decode(&h.tokens);
             // A paragraph is a line.
             let text = if text.contains('\n') { text.split_whitespace().collect::<Vec<_>>().join(" ") } else { text };
             let kept = match marks {
-                [] => job.spans.iter().all(|s| s.kept(job, &text)) && !leaks(job, &text),
+                [] => job.spans.iter().all(|s| s.kept(job, &text)) && !(told && leaks(job, &text)),
                 _ => marks.iter().all(|m| appears_once(&text, m)),
             };
             if !kept {

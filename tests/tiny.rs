@@ -4,7 +4,8 @@
 
 use forja::{DType, Device, Setup};
 use std::path::PathBuf;
-use translate_rs::{Options, Protector, Translator};
+use translate_rs::llm::Hints;
+use translate_rs::{Engine, Error, Glossary, Options, Protector, Translator};
 
 fn devices() -> Vec<Device> {
     let ids: Vec<String> = match std::env::var("TRANSLATE_RS_TEST_DEVICES") {
@@ -112,7 +113,7 @@ fn odd_texts() {
     let ids = t.encode("a </s> <pad> <unk>").unwrap();
     let (end, text) = ids.split_last().unwrap();
     assert!(!text.contains(end));
-    assert!(matches!(t.sentences(&[&"ñ ".repeat(900)]), Err(translate_rs::Error::TooLong { .. })));
+    assert!(matches!(t.sentences(&[&"ñ ".repeat(900)]), Err(Error::TooLong { .. })));
     assert_eq!(t.sentences(&[]).unwrap(), Vec::<String>::new());
 }
 
@@ -144,4 +145,73 @@ fn damaged_models() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(failures >= 12);
+}
+
+fn glossary() -> Glossary {
+    Glossary::new([("red", "grid"), ("Marca Azul", "Blue Brand")].map(|(a, b)| (a.to_string(), b.to_string())))
+}
+
+/// A tiny language model of inferllm-rs, with a chat template and room for long prompts.
+fn language_model(name: &str) -> Translator {
+    let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../inferllm-rs/tests/data").join(name);
+    let dir = std::env::temp_dir().join(format!("translate-rs-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["model.safetensors", "tokenizer.json", "tokenizer_config.json"] {
+        std::fs::copy(from.join(f), dir.join(f)).unwrap();
+    }
+    let config = std::fs::read_to_string(from.join("config.json")).unwrap();
+    let longer = config.replace("\"max_position_embeddings\": 512", "\"max_position_embeddings\": 8192");
+    assert_ne!(config, longer);
+    std::fs::write(dir.join("config.json"), longer).unwrap();
+    let template = "{% for m in messages %}{{ m.content }}{% endfor %}{% if add_generation_prompt %}:{% endif %}";
+    std::fs::write(dir.join("chat_template.jinja"), template).unwrap();
+    let mut t = Translator::open(&dir, "es", "en", &Setup::default()).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    t.search.max_length = 48;
+    t
+}
+
+/// Whatever the model writes, the terms of the glossary and what is kept come out.
+#[test]
+fn glossary_holds_with_any_model() {
+    let text = "# Red\n\nLa red de Marca Azul está en https://example.com/red hoy.\n- Otra red, {red}.\n";
+    for name in ["tiny-a", "tiny-b", "small-hunyuan", "small-qwen35"] {
+        let language = name.starts_with("small");
+        let t = if language { language_model(name) } else { open(name, &Setup::default()) };
+        for context in [0, 2] {
+            let options = Options { glossary: glossary(), context, ..Options::default() };
+            let out = t.translate(text, &options);
+            if context > 0 && !language {
+                assert!(matches!(out, Err(Error::Unsupported(_))));
+                continue;
+            }
+            let out = out.unwrap().text;
+            assert_eq!(out.lines().count(), 4, "{name}: {out:?}");
+            assert!(out.starts_with("# Grid\n\n") && out.contains("\n- "), "{name}: {out:?}");
+            for part in ["grid", "Blue Brand", "https://example.com/red", "{red}"] {
+                assert!(out.contains(part), "{name}: {part} in {out:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn requests_say_terms_and_context() {
+    for name in ["small-hunyuan", "small-qwen35"] {
+        let t = language_model(name);
+        let Engine::Llm(llm) = &t.engine else { panic!("{name} is a language model") };
+        let hints = Hints { terms: vec![("red".into(), "grid".into())], context: "Lo de antes.".into() };
+        let (plain, full) = (llm.request("Hola", &Hints::default()), llm.request("Hola", &hints));
+        assert!(plain.ends_with("\n\nHola") && !plain.contains("red"));
+        assert!(["red", "grid", "Lo de antes.", "Hola"].iter().all(|p| full.contains(p)), "{full}");
+        // The template puts a colon after the question.
+        assert_eq!(t.decode(&t.encode("Hola").unwrap()), format!("{plain}:"));
+    }
+}
+
+#[test]
+fn unknown_languages_are_errors() {
+    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/tiny-t5");
+    let opened = Translator::open(&data, "es", "ca", &Setup::default());
+    assert!(matches!(opened, Err(Error::Language { .. })));
 }
