@@ -132,6 +132,53 @@ Antes de esta fase, inferllm-rs iba a 0,33 veces la velocidad de llama.cpp en CP
 
 **Lo que queda.** Leer el prompt en CUDA va de 3 a 5 veces más lento que llama.cpp, y en el modelo de 4B generar apenas pasa de la mitad ([PENDIENTE.md](../../forja-rs/docs/PENDIENTE.md)). HIP, Vulkan y OpenCL no se han comparado con llama.cpp.
 
+## Cuantización: perplejidad
+
+WikiText-2 (test) entero, 584 fragmentos de 512 tokens, contando la segunda mitad de cada uno como `llama-perplexity`. La calibración usa los primeros 128 fragmentos de 512 tokens del conjunto de entrenamiento. Menos es mejor. El programa que mide es inferllm-rs en CUDA.
+
+**La medida coincide.** Qwen2.5-0.5B-Instruct en `f32`, 40 fragmentos: 13,7565 en inferllm-rs, 13,7566 en llama.cpp y 13,7565 en transformers.
+
+### Matriz de importancia
+
+Qwen3-0.6B, con todas las matrices en el mismo formato y los embeddings en `Q8_0`. En `f32`: 21,95 ± 0,19.
+
+| Formato | Sin matriz | llama.cpp con la suya | inferllm-rs con la suya |
+|---|---|---|---|
+| `Q2_K` | 36708,26 | 65,50 | 64,73 |
+| `Q3_K` | 37,00 | 29,70 | 29,71 |
+| `Q4_K` | 24,98 | 23,04 | 23,06 |
+| `Q5_K` | 22,64 | 22,25 | 22,25 |
+| `Q6_K` | 22,13 | 22,26 | 22,27 |
+| `Q4_0` | 25,27 | 24,22 | 24,22 |
+| `Q4_1` | 25,89 | 22,55 | 22,55 |
+| `Q5_0` | 22,88 | 22,07 | 22,07 |
+| `Q5_1` | 22,61 | 22,31 | 22,31 |
+| `IQ4_NL` | 24,51 | 23,93 | 23,93 |
+| `IQ4_XS` | 24,21 | 24,04 | 24,05 |
+| `IQ3_S` | 195,03 | 28,94 | 28,91 |
+
+- **Mismos bytes:** con la misma matriz, los 310 tensores de cada archivo son idénticos a los de `llama-quantize`, en todos los formatos de la tabla. Sin matriz, con el modelo entero, solo se comprobó `Q2_K`; los demás, con los tensores de prueba de forja.
+- **Misma matriz:** las dos difieren como mucho en 5 partes por 10.000 del valor mayor de cada capa.
+- **`Q2_K` sin matriz destroza este modelo**, también en llama.cpp: su archivo es idéntico y con 10 fragmentos da 42.368.
+- **En `Q6_K` la matriz no ayuda aquí:** 22,26 o 22,27 con ella, según el programa, y 22,13 sin ella. La diferencia es menor que el error de cada medida, ± 0,19.
+
+### GPTQ y AWQ
+
+Qwen2.5-0.5B-Instruct, 4 bits, grupos de 128; GPTQ simétrico con amortiguación 0,05 y AWQ con ceros. En `f32`: 15,18 ± 0,11.
+
+| Modelo | Leído por inferllm-rs | Leído por transformers 5.27 |
+|---|---|---|
+| GPTQ de inferllm-rs | 16,63 | 16,63 |
+| GPTQ de GPTQModel 7.15 | 16,58 | 16,59 (con el cargador de GPTQModel, en `bf16`) |
+| AWQ de inferllm-rs | 17,65 | 17,65 |
+| AWQ de AutoAWQ 0.2.9 | 17,60 | 17,59 |
+
+- **A la par:** inferllm-rs queda un 0,3 % por detrás en los dos, con un error de ± 0,13 en cada medida.
+- **transformers carga los dos.** Con la versión 5.27 avisa de que falta `qzeros_format`, una marca interna de GPTQModel: sale igual con el modelo de AutoAWQ y no cambia el resultado. El de AWQ se carga también con transformers 4.51.3 y las capas de AutoAWQ: 17,65.
+- **Importa `gptqmodel` antes de cargar un AWQ con transformers 5.27.** Si no, falla con cualquier modelo AWQ, también con el de AutoAWQ: `Tensor.item() cannot be called on meta tensors`.
+- **GPTQModel 7.15 guarda con nombres propios** (`self_attn.q`, `mlp.down`, `model.token_embedding`). inferllm-rs los lee; escribe siempre los de Hugging Face.
+- **Sin medir:** otros modelos y tamaños, 2 y 8 bits con un modelo real, `--order energy` y la velocidad de calibrar.
+
 ## Cómo repetirlo
 
 ```sh
@@ -144,6 +191,13 @@ PYTHON=venv/bin/python scripts/agreement_all.sh LLAMA_DIR target/release/inferll
 scripts/speed.sh LLAMA_DIR target/release/inferllm-rs $M/Qwen3-0.6B-Q8_0.gguf 5 128 "cpu cuda:0" "none CUDA0"
 python scripts/bench.py LLAMA_DIR target/release/inferllm-rs $M/Qwen3-0.6B-Q8_0.gguf --devices cuda:0 cpu --rounds 5 --threads 4
 INFERLLM_MODELS=$M cargo test --release -- --ignored     # 24 tokens de cada modelo f32
+# Cuantización. W: WikiText-2 raw (huggingface.co/datasets/ggml-org/ci); HF: Qwen/Qwen2.5-0.5B-Instruct
+head -c 2000000 $W/wiki.train.raw > cal.txt
+PYTHON=venv/bin/python scripts/quant_gguf.sh LLAMA_DIR target/release/inferllm-rs $M/Qwen3-0.6B-F32.gguf cal.txt $W/wiki.test.raw OUT
+target/release/inferllm-rs gptq -m $HF -f cal.txt -o OUT/gptq --device cuda:0        # o awq
+python scripts/quant_reference.py gptq $HF cal.txt OUT/gptqmodel                     # con gptqmodel
+python scripts/quant_reference.py awq $HF cal.txt OUT/autoawq                        # con autoawq y transformers 4.51.3
+python scripts/hf_perplexity.py OUT/gptq $W/wiki.test.raw 1000 transformers float16  # con gptqmodel y optimum
 ```
 
 Los directorios de Hugging Face que piden los tests están en la cabecera de `tests/models.rs`. Para comparar con otros programas:

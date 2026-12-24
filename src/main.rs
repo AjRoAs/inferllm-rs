@@ -13,12 +13,26 @@
 //!
 //! `inferllm-rs convert -m MODEL -o OUT.gguf --quant q4_k`: writes the weights as they are loaded.
 //!
-//! All of them take forja's options, `--device`, `--dtype` and `--quant`: see [`forja::Setup`].
+//! `inferllm-rs perplexity -m MODEL -f TEXT.txt [--ctx 512] [--chunks N]`: as `llama-perplexity`.
+//!
+//! `inferllm-rs imatrix -m MODEL -f TEXT.txt -o OUT.gguf [--ctx 512] [--chunks N]
+//! [--process-output]`: the importance matrix of the model, as `llama-imatrix`; `.dat` is its older
+//! format. `--imatrix OUT.gguf` quantizes with it, in any command.
+//!
+//! `inferllm-rs gptq|awq -m DIR -f TEXT.txt -o OUT_DIR [--bits 4] [--group 128] [--asym|--sym]
+//! [--samples 128] [--ctx 512] [--order groups|energy|natural] [--damp 0.05]`: calibrates a model of
+//! Hugging Face and writes another that transformers loads.
+//!
+//! `-m` takes a GGUF file or a directory of Hugging Face. All of them take forja's options, `--device`,
+//! `--dtype`, `--quant` and `--imatrix`: see [`forja::Setup`].
 
 mod bench;
 
+use forja::calibrate::{Gptq, Groups, Order};
+use forja::io::Recipe;
 use forja::{DType, Setup};
-use inferllm_rs::{Model, Sampler, Source, Tokenizer, generate};
+use inferllm_rs::quantize::{Method, quantize};
+use inferllm_rs::{Model, Sampler, Source, Tokenizer, generate, text};
 use std::io::Write;
 use std::time::Instant;
 
@@ -101,7 +115,7 @@ fn logprobs(
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let setup = Setup::from_args(&mut args)?;
+    let mut setup = Setup::from_args(&mut args)?;
     let command = args.first().map(String::as_str).unwrap_or("");
     let flag = |names: &[&str]| {
         args.iter()
@@ -122,6 +136,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some("f16") => Some(DType::F16),
         Some(other) => return Err(format!("cache type {other}").into()),
     };
+    if matches!(command, "gptq" | "awq") && setup.recipe.is_empty() {
+        // Half precision weights are read again in every product, and there are many.
+        setup.recipe = Recipe::new().float(DType::F32)?;
+    }
     let source = Source::open(&path, &setup)?;
     if command == "convert" {
         let out = flag(&["-o"]).ok_or("missing -o OUT.gguf")?;
@@ -144,6 +162,64 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         setup.run(|| bench::run(&model, &options));
         return Ok(());
     }
+    if matches!(command, "perplexity" | "imatrix" | "gptq" | "awq") {
+        let file = flag(&["-f", "--file"]).ok_or("missing -f TEXT.txt")?;
+        let text = std::fs::read_to_string(&file)?;
+        let size = num(&["--ctx"], 512.0)? as usize;
+        let calibrates = matches!(command, "gptq" | "awq");
+        let default = if calibrates { 128.0 } else { f64::INFINITY };
+        let most = num(&["--chunks", "--samples"], default)? as usize;
+        let chunks = text::chunks(&source.tokenizer()?, &text, size, most)?;
+        let (start, count) = (Instant::now(), chunks.len());
+        eprintln!("{}, {count} chunks of {size} tokens", setup.describe());
+        let mut model = source.load()?;
+        let progress = |i: usize, of: usize| {
+            eprint!("\r{}/{of}, {:.0} s", i + 1, start.elapsed().as_secs_f64());
+        };
+        if command == "perplexity" {
+            let p = setup.run(|| {
+                text::perplexity(&model, &chunks, |i, so_far| {
+                    progress(i, count);
+                    eprint!(", {so_far:.4}  ");
+                })
+            });
+            eprintln!();
+            println!("perplexity: {:.4} +/- {:.4} ({} tokens)", p.value, p.error, p.tokens);
+            return Ok(());
+        }
+        let out = flag(&["-o"]).ok_or("missing -o")?;
+        if command == "imatrix" {
+            let output = has("--process-output");
+            let mut matrix =
+                setup.run(|| text::importance(&model, &chunks, output, |i| progress(i, count)))?;
+            matrix.datasets.push(file);
+            matrix.save(&out)?;
+            eprintln!("\n{} weights written to {out}", matrix.entries.len());
+            return Ok(());
+        }
+        let groups = Groups {
+            bits: num(&["--bits"], 4.0)? as usize,
+            size: num(&["--group"], 128.0)?.max(0.0) as usize,
+            symmetric: if command == "gptq" { !has("--asym") } else { has("--sym") },
+        };
+        let method = if command == "gptq" {
+            let order = match flag(&["--order"]).as_deref() {
+                None | Some("groups") => Order::Groups,
+                Some("energy") => Order::Energy,
+                Some("natural") => Order::Natural,
+                Some(other) => return Err(format!("--order {other}").into()),
+            };
+            let damp = num(&["--damp"], 0.05)?;
+            Method::Gptq(Gptq { groups, order, damp })
+        } else {
+            Method::Awq(groups)
+        };
+        let layers = model.config.layers;
+        let changed = setup.run(|| quantize(&mut model, &chunks, method, |i| progress(i, layers)))?;
+        source.save_as(std::path::Path::new(&out), changed, method.config())?;
+        eprintln!("\nwritten to {out}");
+        return Ok(());
+    }
     let prompt = flag(&["-p", "--prompt"]).ok_or("missing -p PROMPT")?;
     let tokenizer = source.tokenizer()?;
     let ids = tokenizer.encode(&prompt, true);
@@ -160,7 +236,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "generate" | "margin" | "logprobs" => {}
         _ => {
             return Err(
-                "usage: inferllm-rs generate|tokenize|margin|logprobs|bench|convert -m MODEL -p PROMPT".into(),
+                "usage: inferllm-rs generate|tokenize|margin|logprobs|bench|convert|perplexity|imatrix|gptq|awq -m MODEL ...".into(),
             );
         }
     }

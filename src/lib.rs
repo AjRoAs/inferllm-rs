@@ -4,8 +4,10 @@
 //! attention); this crate adds what only language models need.
 
 pub mod model;
+pub mod quantize;
 pub mod sample;
 pub mod source;
+pub mod text;
 pub mod tokenizer;
 
 pub use model::{Config, Model, Session};

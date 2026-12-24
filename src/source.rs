@@ -8,7 +8,7 @@ use crate::{Config, Model, Tokenizer};
 use forja::io::gguf::{self, Value};
 use forja::io::{Remap, Storage, Weight, Weights};
 use forja::{DType, Device, Error, Result, Setup, Tensor};
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -48,6 +48,14 @@ const OUTSIDE: [(&str, &str); 3] = [
     ("lm_head", "output"),
 ];
 
+/// The names that GPTQModel 7.15 writes instead of those of Hugging Face, to the latter.
+const GPTQMODEL: [(&str, &str); 4] = [
+    (r"\.self_attn\.([qkv])\.", ".self_attn.${1}_proj."),
+    (r"\.self_attn\.out\.", ".self_attn.o_proj."),
+    (r"\.mlp\.(gate|up|down)\.", ".mlp.${1}_proj."),
+    (r"^model\.token_embedding\.", "model.embed_tokens."),
+];
+
 /// The name that Hugging Face gives to a tensor: `blk.0.attn_q.weight` is
 /// `model.layers.0.self_attn.q_proj.weight`. `None` if it is not one of these models.
 pub fn hugging_face_name(gguf: &str) -> Option<String> {
@@ -66,6 +74,9 @@ pub fn hugging_face_name(gguf: &str) -> Option<String> {
 fn names(tied: bool) -> Result<Remap> {
     let escape = |s: &str| s.replace('.', "\\.");
     let mut remap = Remap::new();
+    for (from, to) in GPTQMODEL {
+        remap = remap.rename(from, to)?;
+    }
     for (theirs, ours) in IN_LAYER {
         let from = format!("^model\\.layers\\.(\\d+)\\.{}\\.", escape(theirs));
         remap = remap.rename(&from, &format!("blk.$1.{ours}."))?;
@@ -250,6 +261,60 @@ impl Source {
         }
         metadata.insert("general.quantization_version".into(), Value::U32(2));
         gguf::save(path, &metadata, &tensors)
+    }
+
+    /// Writes a directory of Hugging Face like this one with some tensors changed, and
+    /// `quantization` as what `config.json` says of them. `changed` has the names of
+    /// Hugging Face. The tensors of its layers replace all those that the layer had.
+    pub fn save_as(
+        &self,
+        out: &Path,
+        changed: BTreeMap<String, Tensor>,
+        quantization: Json,
+    ) -> Result<()> {
+        let dir = self
+            .dir
+            .as_ref()
+            .ok_or_else(|| bad("only a directory of Hugging Face can be written as another one"))?;
+        std::fs::create_dir_all(out)?;
+        if out.canonicalize()? == dir.canonicalize()? {
+            return Err(bad("the output is the directory of the model"));
+        }
+        let original = Weights::open(dir)?;
+        let layers: std::collections::BTreeSet<&str> = changed
+            .keys()
+            .filter_map(|n| n.strip_suffix(".scales"))
+            .collect();
+        let mut tensors = BTreeMap::new();
+        for name in original.names() {
+            let layer = name.rsplit_once('.').map_or("", |(l, _)| l);
+            if !changed.contains_key(name) && !(layers.contains(layer) && name.ends_with(".weight"))
+            {
+                tensors.insert(name.to_string(), original.tensor(name)?);
+            }
+        }
+        tensors.extend(changed);
+        // transformers asks for the format.
+        let format = [("format".to_string(), "pt".to_string())].into();
+        forja::io::save_with_metadata(out.join("model.safetensors"), &tensors, &format)?;
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let kept = [".json", ".txt", ".model", ".jinja"]
+                .iter()
+                .any(|e| name.ends_with(e));
+            if kept
+                && !name.ends_with(".index.json")
+                && name != "config.json"
+                && entry.path().is_file()
+            {
+                std::fs::copy(entry.path(), out.join(&name))?;
+            }
+        }
+        let mut config = read_json(&dir.join("config.json"))?;
+        config["quantization_config"] = quantization;
+        let text = serde_json::to_string_pretty(&config).map_err(bad)?;
+        Ok(std::fs::write(out.join("config.json"), text + "\n")?)
     }
 }
 
@@ -488,10 +553,18 @@ fn tokenizer_metadata(file: &Json, about: &Json, config: &Json) -> Result<Metada
     Ok(out)
 }
 
+/// The configuration of GPTQ or AWQ weights with `lm_head` left out, which this crate never
+/// quantizes that way.
+pub(crate) fn without_head(mut quantization: Json) -> Json {
+    if quantization["quant_method"] == "awq" {
+        quantization["modules_to_not_convert"] = json!(["lm_head"]);
+    }
+    quantization
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn small_config(kind: &str) -> Json {
         json!({"model_type": kind, "hidden_size": 16, "num_attention_heads": 2,
@@ -577,6 +650,34 @@ mod tests {
         ] {
             assert_eq!(hugging_face_name(none), None, "{none}");
         }
+    }
+
+    #[test]
+    fn names_of_gptqmodel_are_known() {
+        let one = |n: &str| (format!("{n}.weight"), Tensor::zeros(&[1], &Device::cpu()));
+        let theirs = [
+            "model.layers.1.self_attn.k",
+            "model.layers.1.self_attn.out",
+            "model.layers.1.mlp.down",
+            "model.layers.1.mlp.gate",
+            "model.token_embedding",
+        ];
+        let file =
+            std::env::temp_dir().join(format!("inferllm-names-{}.safetensors", std::process::id()));
+        forja::io::save(&file, &theirs.map(one).into()).unwrap();
+        let w = Weights::open(&file)
+            .unwrap()
+            .remap(names(false).unwrap())
+            .unwrap();
+        let ours = [
+            "blk.1.attn_k",
+            "blk.1.attn_output",
+            "blk.1.ffn_down",
+            "blk.1.ffn_gate",
+            "token_embd",
+        ];
+        assert!(w.names().eq(ours.map(|n| format!("{n}.weight"))));
+        std::fs::remove_file(file).unwrap();
     }
 
     /// The GGUF copy has other rows in Q and K and rotates them in another way: the same model.

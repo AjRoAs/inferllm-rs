@@ -9,6 +9,7 @@ use forja::io::gguf::{Gguf, Value};
 use forja::io::{Weight, Weights};
 use forja::nn::{KvCache, Rope};
 use forja::{DType, Error, Result, Tensor};
+use std::cell::RefCell;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -89,13 +90,48 @@ impl Config {
 /// Tokens that go through the layers together.
 pub const BATCH: usize = 512;
 
-struct Linear {
-    weight: Weight,
-    bias: Option<Tensor>,
+/// What [`observe`] calls.
+type Observer<'a> = Box<dyn FnMut(&str, &Tensor) + 'a>;
+
+thread_local! {
+    static OBSERVER: RefCell<Option<Observer<'static>>> = const { RefCell::new(None) };
+}
+
+/// Calls `see` with the name of the weight and the input of every product with a weight that `run`
+/// makes on this thread, before the product.
+pub fn observe<T>(see: impl FnMut(&str, &Tensor), run: impl FnOnce() -> T) -> T {
+    /// Takes the observer away even if `run` panics.
+    struct Guard(Option<Observer<'static>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OBSERVER.set(self.0.take());
+        }
+    }
+    let see: Observer = Box::new(see);
+    // SAFETY: only the lifetime changes, and the guard drops the box before this function returns.
+    let see = unsafe { std::mem::transmute::<Observer<'_>, Observer<'static>>(see) };
+    let _guard = Guard(OBSERVER.replace(Some(see)));
+    run()
+}
+
+fn seen(name: &str, x: &Tensor) {
+    OBSERVER.with_borrow_mut(|o| {
+        if let Some(see) = o {
+            see(name, x);
+        }
+    });
+}
+
+#[derive(Clone)]
+pub(crate) struct Linear {
+    pub name: String,
+    pub weight: Weight,
+    pub bias: Option<Tensor>,
 }
 
 impl Linear {
-    fn forward(&self, x: &Tensor) -> Tensor {
+    pub fn forward(&self, x: &Tensor) -> Tensor {
+        seen(&self.name, x);
         let y = self.weight.product(x);
         match &self.bias {
             Some(b) => &y + b,
@@ -104,26 +140,42 @@ impl Linear {
     }
 }
 
-struct Layer {
-    attn_norm: Tensor,
-    q: Linear,
-    k: Linear,
-    v: Linear,
-    q_norm: Option<Tensor>,
-    k_norm: Option<Tensor>,
-    out: Linear,
-    ffn_norm: Tensor,
-    gate: Linear,
-    up: Linear,
-    down: Linear,
+#[derive(Clone)]
+pub(crate) struct Layer {
+    pub attn_norm: Tensor,
+    pub q: Linear,
+    pub k: Linear,
+    pub v: Linear,
+    pub q_norm: Option<Tensor>,
+    pub k_norm: Option<Tensor>,
+    pub out: Linear,
+    pub ffn_norm: Tensor,
+    pub gate: Linear,
+    pub up: Linear,
+    pub down: Linear,
+}
+
+impl Layer {
+    pub fn linears(&self) -> [&Linear; 7] {
+        [&self.q, &self.k, &self.v, &self.out, &self.gate, &self.up, &self.down]
+    }
+    pub fn linears_mut(&mut self) -> [&mut Linear; 7] {
+        let (q, k, v, out) = (&mut self.q, &mut self.k, &mut self.v, &mut self.out);
+        [q, k, v, out, &mut self.gate, &mut self.up, &mut self.down]
+    }
+    /// By its name in GGUF, such as `attn_q`.
+    pub fn linear(&mut self, name: &str) -> &mut Linear {
+        let is = |l: &&mut Linear| l.name.rsplit('.').nth(1) == Some(name);
+        self.linears_mut().into_iter().find(is).expect("a layer has it")
+    }
 }
 
 pub struct Model {
     pub config: Config,
     embd: Tensor,
     norm: Tensor,
-    output: Weight,
-    layers: Vec<Layer>,
+    output: Linear,
+    pub(crate) layers: Vec<Layer>,
 }
 
 /// The state of one sequence: a cache per layer and the position reached.
@@ -168,8 +220,10 @@ impl Model {
         for i in 0..config.layers {
             let p = |s: &str| format!("blk.{i}.{s}");
             let proj = |s: &str| -> Result<Linear> {
+                let name = p(&format!("{s}.weight"));
                 Ok(Linear {
-                    weight: w.weight(&p(&format!("{s}.weight")))?,
+                    weight: w.weight(&name)?,
+                    name,
                     bias: opt(&p(&format!("{s}.bias")))?,
                 })
             };
@@ -189,10 +243,11 @@ impl Model {
         }
         let embd = t("token_embd.weight")?;
         // Tied embeddings when there is no separate output matrix.
-        let output = match w.contains("output.weight") {
-            true => w.weight("output.weight")?,
-            false => embd.clone().into(),
+        let (name, weight) = match w.contains("output.weight") {
+            true => ("output.weight", w.weight("output.weight")?),
+            false => ("token_embd.weight", embd.clone().into()),
         };
+        let output = Linear { name: name.into(), weight, bias: None };
         Ok(Model {
             embd,
             norm: t("output_norm.weight")?,
@@ -227,42 +282,83 @@ impl Model {
         let parts = tokens.chunks(BATCH);
         let last = parts.map(|part| self.layers(part, s)).last().expect("no tokens to run");
         self.output
-            .product(&self.norm(&last, &self.norm))
+            .forward(&self.norm(&last, &self.norm))
             .reshape(&[self.vocabulary()])
+    }
+
+    /// Runs `tokens` on their own and returns the logits after `count` of them from `first` on,
+    /// `[count, vocabulary]`.
+    pub fn logits(&self, tokens: &[u32], first: usize, count: usize) -> Tensor {
+        let layers = self.layers.iter();
+        let x = layers.fold(self.embed(tokens), |x, layer| self.through(layer, &x));
+        let x = x.narrow(0, first, count);
+        self.output.forward(&self.norm(&x, &self.norm))
+    }
+
+    /// The state before the first layer, in F32 whatever the table is stored in.
+    pub(crate) fn embed(&self, tokens: &[u32]) -> Tensor {
+        self.embd.select(tokens).to_dtype(DType::F32)
+    }
+
+    /// The state after `layer` of a text of its own.
+    pub(crate) fn through(&self, layer: &Layer, x: &Tensor) -> Tensor {
+        let x = x + &self.attend(layer, &self.norm(x, &layer.attn_norm));
+        &x + &self.feed(layer, &self.norm(&x, &layer.ffn_norm))
+    }
+
+    /// Attention over a text of its own.
+    pub(crate) fn attend(&self, layer: &Layer, h: &Tensor) -> Tensor {
+        let positions: Vec<usize> = (0..h.shape()[0]).collect();
+        let tables = self.config.rope.tables(&positions, h.device());
+        self.attention(layer, h, &tables, &mut KvCache::new())
     }
 
     /// The hidden state of the last of `tokens` after every layer.
     fn layers(&self, tokens: &[u32], s: &mut Session) -> Tensor {
         let c = &self.config;
-        let (t, pos, hd) = (tokens.len(), s.len(), c.head_dim);
-        // The state is in F32, whatever the table is stored in.
-        let mut x = self.embd.select(tokens).to_dtype(DType::F32);
+        let (t, pos) = (tokens.len(), s.len());
+        let mut x = self.embed(tokens);
         let positions: Vec<usize> = (pos..pos + t).collect();
-        let (cos, sin) = c.rope.tables(&positions, x.device());
+        let tables = c.rope.tables(&positions, x.device());
         for (layer, cache) in self.layers.iter().zip(&mut s.caches) {
             let h = self.norm(&x, &layer.attn_norm);
-            let proj = |l: &Linear, heads: usize| {
-                l.forward(&h).reshape(&[1, t, heads, hd]).permute(&[0, 2, 1, 3])
-            };
-            let (mut q, mut k, v) = (
-                proj(&layer.q, c.heads),
-                proj(&layer.k, c.kv_heads),
-                proj(&layer.v, c.kv_heads),
-            );
-            if let Some(w) = &layer.q_norm {
-                q = self.norm(&q, w);
-            }
-            if let Some(w) = &layer.k_norm {
-                k = self.norm(&k, w);
-            }
-            let (q, k) = (c.rope.rotate(&q, &cos, &sin), c.rope.rotate(&k, &cos, &sin));
-            let a = cache.attention(&q, &k, &v, true, None);
-            let a = a.permute(&[0, 2, 1, 3]).reshape(&[t, c.heads * hd]);
-            x = &x + &layer.out.forward(&a);
-            let h = self.norm(&x, &layer.ffn_norm);
-            let f = layer.gate.forward(&h).swiglu(&layer.up.forward(&h));
-            x = &x + &layer.down.forward(&f);
+            x = &x + &self.attention(layer, &h, &tables, cache);
+            x = &x + &self.feed(layer, &self.norm(&x, &layer.ffn_norm));
         }
         x.narrow(0, t - 1, 1)
+    }
+
+    fn attention(
+        &self,
+        layer: &Layer,
+        h: &Tensor,
+        (cos, sin): &(Tensor, Tensor),
+        cache: &mut KvCache,
+    ) -> Tensor {
+        let c = &self.config;
+        let (t, hd) = (h.shape()[0], c.head_dim);
+        let proj = |l: &Linear, heads: usize| {
+            l.forward(h).reshape(&[1, t, heads, hd]).permute(&[0, 2, 1, 3])
+        };
+        let (mut q, mut k, v) = (
+            proj(&layer.q, c.heads),
+            proj(&layer.k, c.kv_heads),
+            proj(&layer.v, c.kv_heads),
+        );
+        if let Some(w) = &layer.q_norm {
+            q = self.norm(&q, w);
+        }
+        if let Some(w) = &layer.k_norm {
+            k = self.norm(&k, w);
+        }
+        let (q, k) = (c.rope.rotate(&q, cos, sin), c.rope.rotate(&k, cos, sin));
+        let a = cache.attention(&q, &k, &v, true, None);
+        let a = a.permute(&[0, 2, 1, 3]).reshape(&[t, c.heads * hd]);
+        layer.out.forward(&a)
+    }
+
+    pub(crate) fn feed(&self, layer: &Layer, h: &Tensor) -> Tensor {
+        let f = layer.gate.forward(h).swiglu(&layer.up.forward(h));
+        layer.down.forward(&f)
     }
 }
