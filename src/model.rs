@@ -15,6 +15,8 @@ use forja::io::{Weight, Weights};
 use forja::nn::{AttentionOptions, KvCache, Rope, Yarn};
 use forja::{DType, Device, Error, Result, Tensor};
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// How a model reads more positions than it was trained with.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -379,7 +381,14 @@ pub struct Model {
 /// The state of one sequence: a cache per layer and the position reached.
 pub struct Session {
     caches: Vec<KvCache>,
+    /// The tables of the first positions, by the position, the length and the layer that asked for
+    /// them: a sequence that starts again and again, as when a small network completes each step of
+    /// a larger one, would send the same ones to the device every time.
+    places: HashMap<[usize; 3], Arc<Places>>,
 }
+
+/// Positions whose tables a [`Session`] keeps.
+const KEPT: usize = 32;
 
 impl Session {
     pub fn len(&self) -> usize {
@@ -530,6 +539,7 @@ impl Model {
         let c = cache.map_or_else(KvCache::new, KvCache::with_dtype);
         Session {
             caches: vec![c; self.layers.len()],
+            places: HashMap::new(),
         }
     }
 
@@ -606,11 +616,15 @@ impl Model {
     fn layers(&self, mut x: Tensor, s: &mut Session) -> Tensor {
         let (t, pos) = (x.shape()[0], s.len());
         let mut places = None;
-        for (layer, cache) in self.layers.iter().zip(&mut s.caches) {
+        for (i, (layer, cache)) in self.layers.iter().zip(&mut s.caches).enumerate() {
             let device = layer.device();
             if places.is_none() || x.device() != device {
                 x = x.to_device(device);
-                places = Some(self.config.places(pos..pos + t, device));
+                let make = || Arc::new(self.config.places(pos..pos + t, device));
+                places = Some(match pos + t <= KEPT {
+                    true => s.places.entry([pos, t, i]).or_insert_with(make).clone(),
+                    false => make(),
+                });
             }
             x = self.config.step(layer, &x, places.as_ref().expect("just made"), cache);
         }
