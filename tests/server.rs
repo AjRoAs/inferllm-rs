@@ -339,24 +339,24 @@ fn a_connection_stays_open() {
 #[test]
 fn who_leaves_frees_its_place() {
     let (address, want) = start("leaves", 1, None);
-    let endless = |stream: bool| {
-        // As many as fit in the context, again and again.
-        let body = json!({"prompt": "hello", "n": 100, "max_tokens": 500, "ignore_eos": true, "stream": stream});
+    let texts = |n: usize, stream: bool| {
+        // As long as fits in the context.
+        let body = json!({"prompt": "hello", "n": n, "max_tokens": 500, "ignore_eos": true, "stream": stream});
         request("POST", "/v1/completions", "", &body.to_string())
     };
     let start = Instant::now();
-    let all = send(address, &endless(false));
-    let whole = start.elapsed();
-    assert_eq!(all.json()["usage"]["completion_tokens"], 50_000);
+    assert_eq!(send(address, &texts(1, false)).json()["usage"]["completion_tokens"], 500);
+    let one = start.elapsed();
     for stream in [true, false] {
         let mut client = TcpStream::connect(address).unwrap();
-        client.write_all(endless(stream).as_bytes()).unwrap();
+        // One after another, because there is one place.
+        client.write_all(texts(100, stream).as_bytes()).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         drop(client);
         let start = Instant::now();
         let next = post(address, "/v1/completions", json!({"prompt": "42", "max_tokens": 5, "temperature": 0}));
         assert_eq!(next.json()["choices"][0]["text"], want("42", 5));
         let waited = start.elapsed();
-        assert!(waited < whole / 4 + Duration::from_millis(600), "{waited:?} of {whole:?}");
+        assert!(waited < one * 20 + Duration::from_millis(600), "{waited:?}, and a text takes {one:?}");
     }
 }
