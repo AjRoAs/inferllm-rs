@@ -46,10 +46,10 @@ with torch.no_grad():
             p.copy_(1 + 0.3 * torch.randn_like(p))
         else:
             p.normal_(0.0, 1.0 if "relative" in name or "embed" in name or "shared" in name else 0.25)
-    # Que unas frases terminen pronto y otras lleguen al límite.
+    # Que unas frases terminen pronto y otras lleguen al límite, que pasa dos veces de `ROOM`.
     net.lm_head.weight[eos] *= 2.5
 net.generation_config = GenerationConfig(
-    num_beams=2, max_length=30, forced_eos_token_id=eos, eos_token_id=eos, pad_token_id=pad,
+    num_beams=2, max_length=70, forced_eos_token_id=eos, eos_token_id=eos, pad_token_id=pad,
     decoder_start_token_id=unk, renormalize_logits=True,
 )
 assert net.lm_head.weight is not net.shared.weight

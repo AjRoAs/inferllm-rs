@@ -20,6 +20,14 @@ fn main() {
     if let Some(n) = option("--batch") {
         t.batch = n.parse().unwrap();
     }
+    // In tensors, and in buffers that forja keeps for the next ones.
+    let memory = |when: &str| {
+        if let Some(m) = setup.device.memory_usage() {
+            let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+            println!("{when}: {:.2} GiB in use, {:.2} at most, {:.2} idle", gib(m.used), gib(m.peak), gib(m.idle));
+        }
+    };
+    memory("loaded");
     let limit = option("--limit").map_or(usize::MAX, |n| n.parse().unwrap());
     let rows: Vec<serde_json::Value> = std::fs::read_to_string(&args[3])
         .unwrap()
@@ -40,6 +48,7 @@ fn main() {
         t.hypotheses(&sources).unwrap()
     };
     let spent = start.elapsed().as_secs_f64();
+    memory("translated");
 
     let (mut same_input, mut same_tokens, mut same_text, mut worst) = (0, 0, 0, 0f64);
     let mut out = String::new();

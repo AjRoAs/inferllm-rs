@@ -2,7 +2,7 @@
 //! scores that depends on the distance, gated feed-forward layers and no other biases.
 
 use crate::Error;
-use crate::seq2seq::{BLOCK, Seq2Seq, Settings, State, pad};
+use crate::seq2seq::{BLOCK, ROOM, Seq2Seq, Settings, State, pad};
 use crate::weights::{Matrix, Reader, json};
 use forja::io::{Recipe, Remap, Weight, Weights};
 use forja::nn::{AttentionOptions, attention_with};
@@ -94,17 +94,26 @@ impl Config {
         side + (exact + (far * (count - exact) as f32) as usize).min(count - 1)
     }
 
-    /// The biases `[1, heads, queries, keys]` of the queries from `first` on, from a table
-    /// `[buckets, heads]`.
-    fn bias(&self, table: &[f32], first: usize, queries: usize, keys: usize, both_sides: bool) -> Vec<f32> {
-        let mut out = Vec::with_capacity(self.heads * queries * keys);
+    /// The biases `[1, heads, keys, keys]` of the encoder, from a table `[buckets, heads]`.
+    fn encoder_bias(&self, table: &[f32], keys: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.heads * keys * keys);
         for head in 0..self.heads {
-            for q in first..first + queries {
-                let of = |k: usize| table[self.bucket(k as i64 - q as i64, both_sides) * self.heads + head];
+            for q in 0..keys {
+                let of = |k: usize| table[self.bucket(k as i64 - q as i64, true) * self.heads + head];
                 out.extend((0..keys).map(of));
             }
         }
         out
+    }
+
+    /// Those of the token at `time` of the decoder, `[1, heads, 1, room]`, which hide the empty
+    /// places before the first one.
+    fn decoder_bias(&self, table: &[f32], time: usize, room: usize) -> Vec<f32> {
+        let of = |head: usize, k: usize| match k + time + 1 < room {
+            true => f32::NEG_INFINITY,
+            false => table[self.bucket(k as i64 + 1 - room as i64, false) * self.heads + head],
+        };
+        (0..self.heads).flat_map(|head| (0..room).map(move |k| of(head, k))).collect()
     }
 }
 
@@ -261,7 +270,7 @@ impl Seq2Seq for T5 {
         let c = &self.config;
         let device = self.embedding.device();
         let (ids, time, mask) = pad(sentences, c.settings.pad, device);
-        let bias = c.bias(&self.encoder_bias, 0, time, time, true);
+        let bias = c.encoder_bias(&self.encoder_bias, time);
         let bias = Tensor::from_vec(bias, &[1, c.heads, time, time], device);
         let hidden = mask.as_ref().map_or_else(|| bias.clone(), |m| &bias + m);
         let mut x = self.embed(&ids, sentences.len());
@@ -278,13 +287,13 @@ impl Seq2Seq for T5 {
         let c = &self.config;
         let (rows, size) = (tokens.len(), c.size);
         let sentences = state.cross[0].0.shape()[0];
-        let seen = state.time + 1;
-        let bias = c.bias(&self.decoder_bias, state.time, 1, seen, false);
-        let bias = Tensor::from_vec(bias, &[1, c.heads, 1, seen], self.embedding.device());
+        let room = (state.time + 1).next_multiple_of(ROOM);
+        let bias = c.decoder_bias(&self.decoder_bias, state.time, room);
+        let bias = Tensor::from_vec(bias, &[1, c.heads, 1, room], self.embedding.device());
         let mut x = self.embed(tokens, rows);
         for (i, layer) in self.decoder.iter().enumerate() {
             let h = x.rms_norm(&layer.own.norm, c.eps);
-            let (k, v) = state.extend(i, self.keys(&layer.own, &h));
+            let (k, v) = state.extend_with_room(i, self.keys(&layer.own, &h));
             x = &x + &self.attend(&layer.own, &h, (&k, &v), Some(&bias));
             // The beams of a sentence look at the same source: they are the queries of one product.
             x = x.reshape(&[sentences, rows / sentences, size]);

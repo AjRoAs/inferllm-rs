@@ -5,6 +5,9 @@ use forja::Tensor;
 /// The search looks at the vocabulary in blocks of this many tokens.
 pub const BLOCK: usize = 64;
 
+/// See [`State::extend_with_room`].
+pub const ROOM: usize = 32;
+
 /// Special tokens and limits of a model, and how it asks to be searched.
 #[derive(Debug, Clone, Copy)]
 pub struct Settings {
@@ -58,17 +61,54 @@ impl State {
         all
     }
 
+    /// [`State::extend`] with room for a multiple of [`ROOM`] tokens: the last ones are those
+    /// generated and the first ones are empty, for the caller to hide. Devices keep the memory they
+    /// used for the next tensor of the same size, so one more token in every step would leave a
+    /// large model with many times what it needs.
+    pub fn extend_with_room(&mut self, i: usize, (k, v): (Tensor, Tensor)) -> (Tensor, Tensor) {
+        let push = |old: Option<&Tensor>, new: &Tensor| {
+            let &[rows, heads, _, size] = new.shape() else { unreachable!("[rows, heads, 1, size]") };
+            let empty = || Tensor::zeros(&[rows, heads, ROOM - 1, size], new.device());
+            match old {
+                None => Tensor::cat(&[&empty(), new], 2),
+                Some(old) if self.time.is_multiple_of(ROOM) => Tensor::cat(&[&empty(), old, new], 2),
+                Some(old) => Tensor::cat(&[&old.narrow(2, 1, old.shape()[2] - 1), new], 2),
+            }
+        };
+        let old = self.own[i].take();
+        let all = (push(old.as_ref().map(|o| &o.0), &k), push(old.as_ref().map(|o| &o.1), &v));
+        self.own[i] = Some(all.clone());
+        all
+    }
+
     /// Keeps `sentences`, and for their beams the history of the old beams `rows`.
     pub fn reorder(&mut self, sentences: Option<&[u32]>, rows: &[u32]) {
-        let pick = |(k, v): &(Tensor, Tensor), idx: &[u32]| (k.index_select(0, idx), v.index_select(0, idx));
+        // Layer by layer, or for a moment there would be two copies of everything.
+        let device = self.cross[0].0.device().clone();
+        let pick = |(k, v): &mut (Tensor, Tensor), idx: &[u32]| {
+            *k = k.index_select(0, idx);
+            *v = v.index_select(0, idx);
+            tidy(&device);
+        };
         if let Some(sentences) = sentences {
-            self.cross = self.cross.iter().map(|kv| pick(kv, sentences)).collect();
+            self.cross.iter_mut().for_each(|kv| pick(kv, sentences));
             self.mask = self.mask.as_ref().map(|m| m.index_select(0, sentences));
         }
         let beams = self.own[0].as_ref().map_or(0, |(k, _)| k.shape()[0]);
         if !rows.iter().copied().eq(0..beams as u32) {
-            self.own = self.own.iter().map(|kv| kv.as_ref().map(|kv| pick(kv, rows))).collect();
+            self.own.iter_mut().flatten().for_each(|kv| pick(kv, rows));
         }
+    }
+}
+
+/// Gives back the memory that a device keeps for the next tensors when it is much. To call when
+/// their sizes change: it only serves for the same ones, and with a model of several GB it would
+/// pile up to twice as much as that.
+pub(crate) fn tidy(device: &forja::Device) {
+    const MUCH: u64 = 1 << 30;
+    if device.memory_usage().is_some_and(|m| m.idle > MUCH) {
+        // If it fails, so will the next operation, which says why.
+        let _ = device.release_memory();
     }
 }
 

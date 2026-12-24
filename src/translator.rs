@@ -3,7 +3,7 @@
 use crate::llm::{Hints, Llm};
 use crate::marian::Marian;
 use crate::search::{Hypothesis, Search};
-use crate::seq2seq::Seq2Seq;
+use crate::seq2seq::{Seq2Seq, tidy};
 use crate::t5::T5;
 use crate::weights::json;
 use crate::{Error, Language};
@@ -39,6 +39,7 @@ pub struct Translator {
     /// model takes them one by one.
     pub batch: usize,
     on_cpu: bool,
+    device: forja::Device,
     /// The type products compute in.
     compute: DType,
 }
@@ -79,9 +80,14 @@ impl Translator {
             Engine::Llm(_) => Search { beams: 1, max_length: 1024, length_penalty: 1.0 },
         };
         let on_cpu = setup.device.name().starts_with("CPU");
-        let batch = if on_cpu { 8 } else { 32 };
+        let batch = match &engine {
+            _ if on_cpu => 8,
+            // What it keeps of 32 long sentences takes 3 GiB more, and gains a tenth.
+            Engine::Pair { words, .. } if matches!(**words, Words::T5 { .. }) => 16,
+            _ => 32,
+        };
         let (from, to) = (Language::from_code(from), Language::from_code(to));
-        Ok(Translator { engine, from, to, search, batch, on_cpu, compute: setup.compute })
+        Ok(Translator { engine, from, to, search, batch, on_cpu, device: setup.device.clone(), compute: setup.compute })
     }
 
     /// The tokens that the model reads to translate a text.
@@ -125,6 +131,7 @@ impl Translator {
             Engine::Llm(llm) => {
                 let answer = |s: &Vec<u32>| {
                     let tokens = forja::autocast(self.compute, || llm.answer(s, self.search.max_length))?;
+                    tidy(&self.device);
                     Ok(vec![Hypothesis { tokens, score: 0.0 }])
                 };
                 return sentences.iter().map(answer).collect();
@@ -140,7 +147,9 @@ impl Translator {
         let mut out = vec![Vec::new(); sentences.len()];
         let run = |group: &[usize]| {
             let batch: Vec<&[u32]> = group.iter().map(|&i| sentences[i].as_slice()).collect();
-            forja::autocast(self.compute, || self.search.run(model, &batch))
+            let out = forja::autocast(self.compute, || self.search.run(model, &batch));
+            tidy(&self.device);
+            out
         };
         let groups: Vec<&[usize]> = order.chunks(self.batch.max(1)).collect();
         let workers = if self.on_cpu { groups.len().min(rayon::current_num_threads()) } else { 1 };
