@@ -33,7 +33,7 @@ pub struct Source {
 }
 
 /// Names in a layer: Hugging Face's, after `model.layers.N.`, and GGUF's, after `blk.N.`.
-const IN_LAYER: [(&str, &str); 21] = [
+const IN_LAYER: [(&str, &str); 24] = [
     ("self_attn.q_proj", "attn_q"),
     ("self_attn.k_proj", "attn_k"),
     ("self_attn.v_proj", "attn_v"),
@@ -57,6 +57,11 @@ const IN_LAYER: [(&str, &str); 21] = [
     ("linear_attn.out_proj", "ssm_out"),
     ("linear_attn.conv1d", "ssm_conv1d"),
     ("linear_attn.norm", "ssm_norm"),
+    // GLM: a norm after attention and another after the feed-forward layer, whose first two matrices
+    // are one.
+    ("post_self_attn_layernorm", "post_attention_norm"),
+    ("post_mlp_layernorm", "post_ffw_norm"),
+    ("mlp.gate_up_proj", "ffn_gate_up"),
 ];
 /// The same for tensors that are not the weight or the bias of a module.
 const ALONE: [(&str, &str); 2] = [("linear_attn.A_log", "ssm_a"), ("linear_attn.dt_bias", "ssm_dt.bias")];
@@ -978,6 +983,45 @@ mod tests {
         assert_eq!((state.shape(), session.len()), (&[1, 16][..], 5));
         for (a, b) in want.iter().zip(model.output(&state).to_vec()) {
             assert!((a - b).abs() < 1e-5, "{a} {b}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The tables of an image are those of each axis, by sections, and in a text they change nothing.
+    #[test]
+    fn positions_with_three_axes() {
+        let dir = small_model("axes", &small_config("qwen2"), &[]);
+        let mut model = Source::open(&dir, &Setup::default()).unwrap().load().unwrap();
+        let half = model.config.head_dim / 2;
+        let axes = [half - half / 4 - half / 2, half / 4, half / 2];
+        model.config.axes = Some(axes);
+        let x = model.embed(&[3, 5, 0, 1]);
+        let run = |at: &[[usize; 3]]| model.advance_at(&x, at, &mut model.session(None)).to_vec();
+        let text = model.advance(&x, &mut model.session(None)).to_vec();
+        assert_eq!(run(&[[0; 3], [1; 3], [2; 3], [3; 3]]), text);
+        assert_ne!(run(&[[0; 3], [1, 1, 2], [1, 2, 1], [3; 3]]), text);
+        // What a session keeps for a text is not used at other positions.
+        let mut session = model.session(None);
+        model.advance_at(&x, &[[0; 3], [1; 3], [2; 3], [3; 3]], &mut session);
+        session.truncate(0);
+        let at = [[0; 3], [1, 1, 2], [1, 2, 1], [3; 3]];
+        assert_eq!(model.advance_at(&x, &at, &mut session).to_vec(), run(&at));
+        session.truncate(0);
+        let at = [[7; 3], [8; 3], [9; 3], [10; 3]];
+        assert_eq!(model.advance_at(&x, &at, &mut session).to_vec(), run(&at));
+        // Against the definition: a table for each axis, and the sections one after another.
+        let at = [[4, 5, 6], [7, 8, 9]];
+        let (cos, sin) = model.config.tables_at(&at, &Device::cpu());
+        for (row, p) in at.iter().enumerate() {
+            let mut column = 0;
+            for (axis, count) in axes.into_iter().enumerate() {
+                let (c, s) = model.config.rope.tables(&[p[axis]], &Device::cpu());
+                for i in column..column + count {
+                    assert_eq!(cos.to_vec()[row * half + i], c.to_vec()[i]);
+                    assert_eq!(sin.to_vec()[row * half + i], s.to_vec()[i]);
+                }
+                column += count;
+            }
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

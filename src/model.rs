@@ -68,6 +68,9 @@ pub struct Config {
     /// The linear attention of Qwen3.5, and which layers have it.
     pub delta: Option<(DeltaShape, Vec<bool>)>,
     pub context: usize,
+    /// For models that see images: how many pairs of each head turn with each axis of a position
+    /// (time, row and column). They add up to half of the head.
+    pub axes: Option<[usize; 3]>,
     /// The file's YaRN settings and the weight that corrects their magnitude, if any.
     yarn: Yarn,
     yarn_weight: f32,
@@ -217,6 +220,7 @@ impl Config {
             eps: num("attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32,
             rope,
             context,
+            axes: None,
             yarn,
             yarn_weight: num("rope.scaling.yarn_log_multiplier").unwrap_or(0.0) as f32,
             arch: arch.clone(),
@@ -402,13 +406,28 @@ impl Layer {
             Some(_) => (None, norm("post_attention_norm.weight")?),
             None => (find("post_attention_norm.weight")?, norm("ffn_norm.weight")?),
         };
+        let both = p("ffn_gate_up.weight");
+        let [gate, up] = if w.contains(&both) {
+            let weight = w.weight(&both)?;
+            let half = weight.shape()[0] / 2;
+            let part = |s: &str, at| -> Result<Linear> {
+                Ok(Linear {
+                    name: p(&format!("{s}.weight")),
+                    weight: weight.rows(at, half)?,
+                    bias: None,
+                })
+            };
+            [part("ffn_gate", 0)?, part("ffn_up", half)?]
+        } else {
+            [linear("ffn_gate")?, linear("ffn_up")?]
+        };
         Ok(Layer {
             attn_norm: norm("attn_norm.weight")?,
             mixer,
             attn_post_norm: after,
             ffn_norm: before,
-            gate: linear("ffn_gate")?,
-            up: linear("ffn_up")?,
+            gate,
+            up,
             down: linear("ffn_down")?,
             ffn_post_norm: find("post_ffw_norm.weight")?,
             window: c.windows[like],
@@ -556,8 +575,34 @@ impl Config {
     }
 
     pub(crate) fn places(&self, positions: &[usize], device: &Device) -> Places {
+        self.places_at(&positions.iter().map(|&p| [p; 3]).collect::<Vec<_>>(), device)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tables_at(&self, positions: &[[usize; 3]], device: &Device) -> (Tensor, Tensor) {
+        self.places_at(positions, device).global
+    }
+
+    /// Of positions with an axis each for time, row and column. Text has the same in the three.
+    fn places_at(&self, positions: &[[usize; 3]], device: &Device) -> Places {
         let c = self;
-        let tables = |rope: &Rope| rope.tables(positions, device);
+        let axis = |a: usize| positions.iter().map(|p| p[a]).collect::<Vec<_>>();
+        let text = positions.iter().all(|p| p[0] == p[1] && p[0] == p[2]);
+        let tables = |rope: &Rope| {
+            if text {
+                return rope.tables(&axis(0), device);
+            }
+            let axes = c.axes.expect("a model without axes takes the positions of a text");
+            assert_eq!(2 * axes.iter().sum::<usize>(), rope.dims, "axes {axes:?} of a head");
+            let each = [0, 1, 2].map(|a| rope.tables(&axis(a), device));
+            let starts = [0, axes[0], axes[0] + axes[1]];
+            let join = |part: &dyn Fn(usize) -> Tensor| {
+                let [t, y, x] = [0, 1, 2].map(|a| part(a).narrow(1, starts[a], axes[a]));
+                Tensor::cat(&[&t, &y, &x], 1)
+            };
+            (join(&|a| each[a].0.clone()), join(&|a| each[a].1.clone()))
+        };
+        let positions = axis(0);
         let growth = c.query_growth.and_then(|(beta, length)| {
             // Nothing to do in the first `length` positions, where most texts stay.
             let grow = |p: &usize| 1.0 + beta * ((p / length) as f32 + 1.0).ln();
@@ -729,7 +774,7 @@ impl Model {
     /// of attention take memory in proportion to the tokens of a part times all the ones before.
     pub fn forward(&self, tokens: &[u32], s: &mut Session) -> Tensor {
         let parts = tokens.chunks(BATCH);
-        let last = parts.map(|part| self.last(self.embed(part), s)).last();
+        let last = parts.map(|part| self.last(self.embed(part), None, s)).last();
         let last = last.expect("no tokens to run");
         self.head(&last).reshape(&[self.vocabulary()])
     }
@@ -747,7 +792,7 @@ impl Model {
         assert_eq!(tokens.len(), end, "a token for each sequence");
         parts.iter().for_each(|p| tokens.extend_from_slice(p.tokens));
         let mut own: Vec<_> = parts.iter_mut().map(|p| (p.tokens.len(), &mut *p.session)).collect();
-        let x = self.layers(self.embed(&tokens), next.map(|n| (n.pool, n.ids)), &mut own);
+        let x = self.layers(self.embed(&tokens), next.map(|n| (n.pool, n.ids)), &mut own, None);
         for part in parts.iter() {
             end += part.tokens.len();
             if part.logits {
@@ -766,13 +811,22 @@ impl Model {
         self.head(&x.narrow(0, first, count))
     }
 
+    /// [`Model::advance`] of states at any positions, one `[time, row, column]` for each. The model
+    /// needs [`Config::axes`] if those of a position differ.
+    pub fn advance_at(&self, x: &Tensor, positions: &[[usize; 3]], s: &mut Session) -> Tensor {
+        assert_eq!(x.shape()[0], positions.len(), "a position for each state");
+        let parts = positions.chunks(BATCH).enumerate();
+        let last = parts.map(|(i, at)| self.last(x.narrow(0, i * BATCH, at.len()), Some(at), s)).last();
+        self.normalized(&last.expect("no states to run"))
+    }
+
     /// [`Model::forward`] of states `[positions, embd]` in place of tokens, for networks that add
     /// something else to the embeddings, such as those of speech. Returns the last state after the
     /// final normalization, `[1, embd]`: [`Model::output`] gives its logits.
     pub fn advance(&self, x: &Tensor, s: &mut Session) -> Tensor {
         let len = x.shape()[0];
         let part = |at: usize| x.narrow(0, at, BATCH.min(len - at));
-        let last = (0..len).step_by(BATCH).map(|at| self.last(part(at), s)).last();
+        let last = (0..len).step_by(BATCH).map(|at| self.last(part(at), None, s)).last();
         self.normalized(&last.expect("no states to run"))
     }
 
@@ -820,19 +874,21 @@ impl Model {
         self.config.attention(layer, window, h, &places, &mut Shares::one(rows, &mut cache, None))
     }
 
-    /// The last of the states `x` of a sequence after every layer.
-    fn last(&self, x: Tensor, s: &mut Session) -> Tensor {
+    /// The last of the states `x` of a sequence after every layer, at the next positions or at others.
+    fn last(&self, x: Tensor, at: Option<&[[usize; 3]]>, s: &mut Session) -> Tensor {
         let t = x.shape()[0];
-        self.layers(x, None, &mut [(t, s)]).narrow(0, t - 1, 1)
+        self.layers(x, None, &mut [(t, s)], at).narrow(0, t - 1, 1)
     }
 
     /// The states `x` after every layer. The first ones are the next position of each of these
     /// sequences of a pool, and then come as many as it says of each sequence of `own`.
+    /// `at` gives other positions.
     fn layers(
         &self,
         mut x: Tensor,
         next: Option<(&mut KvPool, &[usize])>,
         own: &mut [(usize, &mut Session)],
+        at: Option<&[[usize; 3]]>,
     ) -> Tensor {
         let mut positions = Vec::new();
         let mut pool = next.map(|(pool, ids)| {
@@ -844,15 +900,23 @@ impl Model {
             assert!(*rows > 0, "a sequence without tokens");
             positions.extend(s.len()..s.len() + rows);
         }
+        let positions = match at {
+            Some(at) => at.to_vec(),
+            None => positions.into_iter().map(|p| [p; 3]).collect(),
+        };
+        // The tables of a text are kept by where it starts, which after an image is not the number of
+        // tokens before.
+        let first = positions[0][0];
+        let text = positions.iter().zip(first..).all(|(p, i)| *p == [i; 3]);
         let mut places = None;
         for (i, layer) in self.layers.iter().enumerate() {
             let device = layer.device();
             if places.is_none() || x.device() != device {
                 x = x.to_device(device);
-                let make = || Arc::new(self.config.places(&positions, device));
+                let make = || Arc::new(self.config.places_at(&positions, device));
                 places = Some(match (&pool, &mut *own) {
-                    (None, [(t, s)]) if positions[0] + *t <= KEPT => {
-                        s.places.entry([positions[0], *t, i]).or_insert_with(make).clone()
+                    (None, [(t, s)]) if text && first + *t <= KEPT => {
+                        s.places.entry([first, *t, i]).or_insert_with(make).clone()
                     }
                     _ => make(),
                 });
