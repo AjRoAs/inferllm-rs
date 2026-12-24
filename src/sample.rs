@@ -52,10 +52,14 @@ impl Sampler {
             .enumerate()
             .map(|(i, &l)| (i as u32, l))
             .collect();
-        c.sort_by(|a, b| b.1.total_cmp(&a.1));
-        if self.top_k > 0 {
+        // Equal logits go in the order of their ids.
+        let order = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        if (1..c.len()).contains(&self.top_k) {
+            // Sorting the whole vocabulary would take longer than the rest of a step.
+            c.select_nth_unstable_by(self.top_k, order);
             c.truncate(self.top_k);
         }
+        c.sort_unstable_by(order);
         let probs = |c: &[(u32, f32)], t: f32| {
             let m = c[0].1;
             let e: Vec<f32> = c.iter().map(|x| ((x.1 - m) / t).exp()).collect();

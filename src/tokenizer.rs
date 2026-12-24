@@ -6,7 +6,8 @@ mod spm;
 
 use crate::source::Metadata;
 use forja::io::gguf::{Gguf, Value};
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
 /// Token types of GGUF's `tokenizer.ggml.token_type`.
@@ -241,6 +242,10 @@ impl Tokenizer {
 
     pub fn vocab_size(&self) -> usize {
         self.tokens.len()
+    }
+    /// No token stands for more bytes of text than this.
+    pub fn longest(&self) -> usize {
+        self.tokens.iter().map(String::len).max().unwrap_or(0).max(1)
     }
     pub fn token(&self, id: u32) -> &str {
         &self.tokens[id as usize]
@@ -587,21 +592,46 @@ impl Tokenizer {
             out.push(id);
             return;
         }
-        let mut parts: Vec<String> = mapped.chars().map(String::from).collect();
-        loop {
-            let best = (0..parts.len().saturating_sub(1))
-                .filter_map(|i| {
-                    ranks
-                        .get(&(parts[i].clone(), parts[i + 1].clone()))
-                        .map(|&r| (r, i))
-                })
-                .min();
-            let Some((_, i)) = best else { break };
-            let right = parts.remove(i + 1);
-            parts[i].push_str(&right);
+        // Where the piece that starts at each byte ends, or 0 once another has taken it, and where the
+        // one that ends at each byte starts. A heap gives the next merge: looking for it among all the
+        // pieces would make the time of a long word grow with the square of its length.
+        let mut ends = vec![0; mapped.len()];
+        let mut starts = vec![usize::MAX; mapped.len() + 1];
+        for (i, c) in mapped.char_indices() {
+            ends[i] = i + c.len_utf8();
+            starts[ends[i]] = i;
         }
-        for p in parts {
-            match self.ids.get(&p) {
+        let mut heap = BinaryHeap::new();
+        let offer = |heap: &mut BinaryHeap<_>, ends: &[usize], left: usize| {
+            let middle = ends[left];
+            if middle < ends.len() {
+                let pair = (mapped[left..middle].to_string(), mapped[middle..ends[middle]].to_string());
+                if let Some(&rank) = ranks.get(&pair) {
+                    heap.push(Reverse((rank, left, middle, ends[middle])));
+                }
+            }
+        };
+        for (i, _) in mapped.char_indices() {
+            offer(&mut heap, &ends, i);
+        }
+        while let Some(Reverse((_, left, middle, end))) = heap.pop() {
+            // One of the two may have changed since.
+            if ends[left] != middle || ends[middle] != end {
+                continue;
+            }
+            ends[left] = end;
+            ends[middle] = 0;
+            starts[end] = left;
+            offer(&mut heap, &ends, left);
+            if left > 0 {
+                offer(&mut heap, &ends, starts[left]);
+            }
+        }
+        let mut next = 0;
+        while next < mapped.len() {
+            let p = &mapped[next..ends[next]];
+            next = ends[next];
+            match self.ids.get(p) {
                 Some(&id) => out.push(id),
                 // A piece outside the vocabulary falls back to one token per byte.
                 None => out.extend(
@@ -614,7 +644,10 @@ impl Tokenizer {
 
     /// The bytes a token stands for. Control tokens give nothing unless `special`.
     pub fn bytes(&self, id: u32, special: bool) -> Vec<u8> {
-        let text = self.token(id);
+        // Some models have more rows of logits than tokens.
+        let Some(text) = self.tokens.get(id as usize) else {
+            return Vec::new();
+        };
         match self.types[id as usize] {
             CONTROL | UNKNOWN => {
                 if special {
@@ -927,6 +960,67 @@ mod tests {
         for &(split, text, want) in CASES {
             assert_eq!(words(text, split), want, "{split:?} {text:?}");
         }
+    }
+
+    /// Pieces of short words merge in an order drawn at random.
+    fn merges() -> Tokenizer {
+        let mut words: Vec<String> = "abñ".bytes().map(|b| byte_chars()[b as usize].to_string()).collect();
+        let (mut state, mut merges) = (5u32, Vec::new());
+        while merges.len() < 200 {
+            let mut one = || {
+                state = state.wrapping_mul(1103515245).wrapping_add(12345);
+                words[(state >> 16) as usize % words.len()].clone()
+            };
+            let (a, b) = (one(), one());
+            if a.len() + b.len() < 12 && !words.contains(&(a.clone() + &b)) {
+                merges.push(Value::String(format!("{a} {b}")));
+                words.push(a + &b);
+            }
+        }
+        let entries = [
+            ("model", Value::String("gpt2".into())),
+            ("pre", Value::String("qwen2".into())),
+            ("tokens", Value::Array(words.into_iter().map(Value::String).collect())),
+            ("merges", Value::Array(merges)),
+        ];
+        let metadata = entries.map(|(k, v)| (format!("tokenizer.ggml.{k}"), v));
+        Tokenizer::from_metadata(&metadata.into()).unwrap()
+    }
+
+    /// The definition: the first pair of the lowest rank, until there are none.
+    fn by_hand(t: &Tokenizer, word: &str) -> Vec<u32> {
+        let Kind::Bpe { ranks, byte_char, .. } = &t.kind else {
+            unreachable!()
+        };
+        let mut parts: Vec<String> = word.bytes().map(|b| byte_char[b as usize].to_string()).collect();
+        loop {
+            let rank = |i: usize| Some((*ranks.get(&(parts[i].clone(), parts[i + 1].clone()))?, i));
+            let best = (0..parts.len().saturating_sub(1)).filter_map(rank).min();
+            let Some((_, i)) = best else { break };
+            let right = parts.remove(i + 1);
+            parts[i] += &right;
+        }
+        parts.iter().map(|p| t.ids[p]).collect()
+    }
+
+    #[test]
+    fn merges_are_those_of_the_definition() {
+        let t = merges();
+        let mut state = 9u32;
+        for length in (0..60).cycle().take(3000) {
+            let letter = |_| {
+                state = state.wrapping_mul(1103515245).wrapping_add(12345);
+                ['a', 'b', 'ñ', 'a'][(state >> 16) as usize % 4]
+            };
+            let word: String = (0..length).map(letter).collect();
+            let mut got = Vec::new();
+            t.bpe(&word, &mut got);
+            assert_eq!(got, by_hand(&t, &word), "{word}");
+        }
+        // A word of a megabyte, which would take hours pair by pair.
+        let mut got = Vec::new();
+        t.bpe(&"ab".repeat(1 << 19), &mut got);
+        assert_eq!(t.decode(&got, false).len(), 1 << 20);
     }
 
     #[test]

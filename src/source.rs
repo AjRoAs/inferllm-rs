@@ -5,7 +5,7 @@
 //! so the rest of the crate knows only one format.
 
 use crate::delta::DeltaState;
-use crate::model::{HEAD, Layer, TABLE};
+use crate::model::{HEAD, Layer, Shares, TABLE};
 use crate::{Config, Model, Template, Tokenizer};
 use forja::io::gguf::{self, Value};
 use forja::io::{Remap, Storage, Weight, Weights};
@@ -294,8 +294,8 @@ impl Source {
             let mut delta = DeltaState::default();
             Ok(Box::new(move |x| {
                 let at = cache.len();
-                let places = config.places(at..at + 1, x.device());
-                config.step(&layer, x, &places, &mut cache, Some(&mut delta))
+                let places = config.places(&[at], x.device());
+                config.step(&layer, x, &places, &mut Shares::one(1, &mut cache, Some(&mut delta)))
             }))
         })?;
         for m in placement.measured() {

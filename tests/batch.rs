@@ -1,0 +1,227 @@
+//! Texts generated together against the same ones alone, on a small random model. Real ones are in
+//! `models.rs`. `FORJA_TEST_DEVICE` says where; it is the CPU by default.
+
+mod small;
+#[path = "small/texts.rs"]
+mod texts;
+
+use forja::DType;
+use forja::nn::KvPool;
+use inferllm_rs::batch::{Batch, Event, Request};
+use inferllm_rs::model::{BATCH, Next, Part};
+use inferllm_rs::{Sampler, Source, generate};
+use texts::{All, Got, alone, finish, greedy, open, step, tokens};
+
+/// The logits of sequences of different lengths, together and alone.
+#[test]
+fn logits_do_not_depend_on_the_others() {
+    let (model, _) = open("logits");
+    forja::no_grad(|| {
+        let texts: Vec<Vec<u32>> = [1, 70, 5, 200].iter().map(|&n| tokens(n, n as u64)).collect();
+        let mut sessions: Vec<_> = texts.iter().map(|_| model.session(None)).collect();
+        let (mut pool, mut ids) = (KvPool::new(), Vec::new());
+        for round in 0..3 {
+            let new: Vec<Vec<u32>> = match round {
+                0 => texts.clone(),
+                // One goes on with several tokens among others that write one.
+                _ => (0..4).map(|i| tokens(if i == 2 { 9 } else { 1 }, 50 + 4 * round + i)).collect(),
+            };
+            // From the second round on, the first and the last go through a pool.
+            let next: Vec<u32> = if round == 0 { vec![] } else { vec![new[3][0], new[0][0]] };
+            let parts = new.iter().zip(&mut sessions).enumerate();
+            let parts = parts.filter(|(i, _)| next.is_empty() || [1, 2].contains(i));
+            let mut parts: Vec<Part> =
+                parts.map(|(i, (tokens, session))| Part { tokens, session, logits: i != 1 }).collect();
+            let pooled = (round > 0).then_some(Next { pool: &mut pool, ids: &ids, tokens: &next });
+            let got = model.forward_batch(pooled, &mut parts).unwrap();
+            assert_eq!(got.shape(), [3, model.vocabulary()]);
+            if round == 0 {
+                ids = [3, 0].map(|i| pool.insert(sessions[i].caches())).to_vec();
+            }
+            let rows = if round == 0 { [0, 2, 3] } else { [3, 0, 2] };
+            for (row, i) in rows.into_iter().enumerate() {
+                let mut whole = texts[i].clone();
+                (1..=round).for_each(|r| whole.extend(tokens(if i == 2 { 9 } else { 1 }, 50 + 4 * r + i as u64)));
+                let want = model.forward(&whole, &mut model.session(None));
+                let error = (&got.narrow(0, row, 1).reshape(&[model.vocabulary()]) - &want).abs().max().item();
+                let size = want.abs().max().item();
+                assert!(error <= 2e-5 * size, "round {round}, sequence {i}: {error} of {size}");
+            }
+        }
+    });
+}
+
+/// Thirteen texts of all lengths in three slots, some of them drawn at random, that arrive while
+/// others are being written.
+#[test]
+fn every_text_is_the_one_it_gives_alone() {
+    let (model, tokenizer) = open("alone");
+    let texts: Vec<(Vec<u32>, usize, Sampler)> = (0..13)
+        .map(|i| {
+            let length = [1, 300, 17, 64, 1100, 2, 129, 513, 40, 512, 7, 90, 33][i];
+            let sampler = match i % 3 {
+                0 => Sampler::new(0.9, 40, 0.95, 0.01, i as u64),
+                _ => Sampler::greedy(),
+            };
+            (tokens(length, i as u64 + 1), 3 + i * 5 % 37, sampler)
+        })
+        .collect();
+    for cache in [None, Some(DType::F16)] {
+        let mut batch = Batch::new(&model, &tokenizer, 3, 4096, cache);
+        let (mut all, mut ids) = (All::new(), Vec::new());
+        for (prompt, max, sampler) in &texts {
+            let (prompt, sampler) = (prompt.clone(), sampler.clone());
+            ids.push(batch.submit(Request { prompt, max: *max, sampler, ignore_end: false }).unwrap());
+            (0..2).for_each(|_| step(&mut batch, &mut all));
+        }
+        finish(&mut batch, &mut all);
+        let mut ended = 0;
+        for (id, (prompt, max, sampler)) in ids.iter().zip(&texts) {
+            let mut sampler = sampler.clone();
+            let session = &mut model.session(cache);
+            let want = generate(&model, session, &tokenizer, &mut sampler, prompt, *max, |_| {});
+            assert_eq!(all[id].tokens, want, "prompt of {} tokens, cache {cache:?}", prompt.len());
+            let last = if want.len() == *max { Event::Length } else { Event::End };
+            assert_eq!(all[id].last, Some(last));
+            ended += (want.len() < *max) as usize;
+        }
+        assert!(ended < texts.len(), "all the texts were short");
+    }
+}
+
+#[test]
+fn a_known_beginning_is_not_read_again() {
+    let (model, tokenizer) = open("prefix");
+    let mut batch = Batch::new(&model, &tokenizer, 3, 4096, None);
+    let mut all = All::new();
+    let start = tokens(700, 3);
+    let with = |more: &[u32]| [&start[..], more].concat();
+    let check = |got: &Got, prompt: &[u32], cached: usize| {
+        assert_eq!(got.cached, cached);
+        assert_eq!(got.tokens, alone(&model, &tokenizer, prompt, 20, Sampler::greedy()));
+    };
+
+    // Two that start alike at the same time: the second waits for the first to read it.
+    let (a, b) = (with(&[1, 2, 3]), with(&[4, 5]));
+    let ids = [&a, &b].map(|p| batch.submit(greedy(p.clone(), 20)).unwrap());
+    finish(&mut batch, &mut all);
+    check(&all[&ids[0]], &a, 0);
+    check(&all[&ids[1]], &b, 700);
+
+    // The same again, a conversation that goes on, and one that goes back.
+    let again = batch.submit(greedy(a.clone(), 20)).unwrap();
+    finish(&mut batch, &mut all);
+    check(&all[&again], &a, a.len() - 1);
+    let more = [&b[..], &all[&ids[1]].tokens, &[9, 8, 7]].concat();
+    let id = batch.submit(greedy(more.clone(), 20)).unwrap();
+    finish(&mut batch, &mut all);
+    // The last token written has not been through the model.
+    check(&all[&id], &more, more.len() - 4);
+    let back = batch.submit(greedy(start[..50].to_vec(), 20)).unwrap();
+    finish(&mut batch, &mut all);
+    check(&all[&back], &start[..50], 49);
+
+    // A short beginning did not cost the long ones their place.
+    let id = batch.submit(greedy(more.clone(), 20)).unwrap();
+    finish(&mut batch, &mut all);
+    check(&all[&id], &more, more.len() - 1);
+}
+
+/// Nobody stops writing while a long prompt is read.
+#[test]
+fn a_long_prompt_leaves_room_for_the_others() {
+    let (model, tokenizer) = open("long");
+    let mut batch = Batch::new(&model, &tokenizer, 2, 4096, None);
+    let mut all = All::new();
+    let endless = |prompt| Request { ignore_end: true, ..greedy(prompt, 30) };
+    let short = batch.submit(endless(tokens(3, 1))).unwrap();
+    step(&mut batch, &mut all);
+    let long = batch.submit(endless(tokens(4 * BATCH, 2))).unwrap();
+    for i in 0..4 {
+        step(&mut batch, &mut all);
+        assert_eq!(all[&short].tokens.len(), 2 + i);
+        assert!(all[&long].tokens.is_empty());
+    }
+    // Each step gave one place to the short text, so the last tokens need a fifth.
+    step(&mut batch, &mut all);
+    assert_eq!(all[&long].tokens.len(), 1);
+}
+
+#[test]
+fn a_cancelled_text_leaves_its_place() {
+    let (model, tokenizer) = open("cancel");
+    let mut batch = Batch::new(&model, &tokenizer, 1, 4096, None);
+    let mut all = All::new();
+    let first = batch.submit(Request { ignore_end: true, ..greedy(tokens(40, 1), 4000) }).unwrap();
+    let never = batch.submit(greedy(tokens(5, 2), 10)).unwrap();
+    let last = batch.submit(greedy(tokens(6, 3), 10)).unwrap();
+    (0..3).for_each(|_| step(&mut batch, &mut all));
+    batch.cancel(first);
+    batch.cancel(never);
+    finish(&mut batch, &mut all);
+    assert_eq!((all[&first].tokens.len(), all[&first].last.as_ref()), (3, None));
+    assert!(!all.contains_key(&never));
+    assert_eq!(all[&last].tokens, alone(&model, &tokenizer, &tokens(6, 3), 10, Sampler::greedy()));
+}
+
+#[test]
+fn what_cannot_be_done_is_refused() {
+    let (model, tokenizer) = open("refused");
+    let mut batch = Batch::new(&model, &tokenizer, 1, 100, None);
+    for (prompt, max) in [(vec![], 1), (vec![1], 0), (vec![1; 100], 1), (vec![259], 1)] {
+        assert!(batch.submit(greedy(prompt, max)).is_err());
+    }
+    assert!(batch.is_idle());
+    // The context ends the text.
+    let id = batch.submit(Request { ignore_end: true, ..greedy(vec![1; 90], usize::MAX) }).unwrap();
+    let mut all = All::new();
+    finish(&mut batch, &mut all);
+    assert_eq!((all[&id].tokens.len(), all[&id].last.as_ref()), (10, Some(&Event::Length)));
+}
+
+/// Qwen3.5, whose linear attention cannot go back to an earlier position, and Hy-MT2.
+#[test]
+fn other_kinds_of_layers() {
+    for name in ["small-qwen35", "small-hunyuan"] {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
+        let source = Source::open(dir, &small::setup()).unwrap();
+        let (model, tokenizer) = (source.load().unwrap(), source.tokenizer().unwrap());
+        let text = |n: usize, seed: u64| -> Vec<u32> {
+            tokens(n, seed).iter().map(|t| t % model.vocabulary() as u32).collect()
+        };
+        let mut batch = Batch::new(&model, &tokenizer, 4, 4096, None);
+        let mut all = All::new();
+        let endless = |prompt: &[u32], max| Request { ignore_end: true, ..greedy(prompt.to_vec(), max) };
+        let mut check = |batch: &mut Batch, prompts: &[Vec<u32>]| -> Vec<Got> {
+            let submit = |p: &Vec<u32>| {
+                let id = batch.submit(endless(p, 12)).unwrap();
+                step(batch, &mut all);
+                id
+            };
+            let ids: Vec<u64> = prompts.iter().map(submit).collect();
+            finish(batch, &mut all);
+            let got: Vec<Got> = ids.iter().map(|id| all.remove(id).unwrap()).collect();
+            for (prompt, got) in prompts.iter().zip(&got) {
+                // One by one, without the tokens that end a text.
+                let mut session = model.session(None);
+                let (mut next, mut want) = (prompt.clone(), Vec::new());
+                for _ in 0..12 {
+                    let logits = forja::no_grad(|| model.forward(&next, &mut session)).to_vec();
+                    let id = Sampler::greedy().sample(&logits);
+                    want.push(id);
+                    next = vec![id];
+                }
+                assert_eq!(got.tokens, want, "{name}, a prompt of {} tokens", prompt.len());
+            }
+            got
+        };
+        let start = text(100, 1);
+        let first = check(&mut batch, &[start.clone(), text(1, 2), text(40, 3), text(7, 4)]);
+        // It goes on after all that was read; another one leaves it halfway.
+        let more = [&start[..], &first[0].tokens, &text(5, 5)].concat();
+        let other = [&start[..60], &text(9, 6)].concat();
+        let got = check(&mut batch, &[more, other]);
+        let kept = if name == "small-qwen35" { [111, 0] } else { [111, 60] };
+        assert_eq!([got[0].cached, got[1].cached], kept, "{name}");
+    }
+}

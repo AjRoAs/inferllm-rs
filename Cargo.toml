@@ -6,6 +6,7 @@ description = "Text generation with GGUF and Hugging Face language models on for
 
 [dependencies]
 forja = { package = "forja-rs", path = "../forja-rs" }
+httparse = "1"
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }

@@ -14,7 +14,7 @@ use crate::delta::{DeltaNet, DeltaShape, DeltaState};
 use crate::source::{Metadata, ROPE_FACTORS};
 use forja::io::gguf::{Gguf, Value};
 use forja::io::{Weight, Weights};
-use forja::nn::{AttentionOptions, KvCache, Rope, Yarn};
+use forja::nn::{AttentionOptions, KvCache, KvPool, PoolStep, Rope, Yarn};
 use forja::{DType, Device, Error, Result, Tensor};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -456,7 +456,7 @@ pub struct Model {
 #[derive(Clone)]
 pub struct Session {
     /// Of the layers with attention: the others leave theirs empty.
-    caches: Vec<KvCache>,
+    pub(crate) caches: Vec<KvCache>,
     /// The tables of the first positions, by the position, the length and the layer that asked for
     /// them: a sequence that starts again and again, as when a small network completes each step of
     /// a larger one, would send the same ones to the device every time.
@@ -469,6 +469,10 @@ pub struct Session {
 const KEPT: usize = 32;
 
 impl Session {
+    /// Of a model without linear attention.
+    pub(crate) fn of(caches: Vec<KvCache>) -> Session {
+        Session { caches, places: HashMap::new(), deltas: Vec::new() }
+    }
     pub fn len(&self) -> usize {
         self.caches.iter().map(KvCache::len).max().unwrap_or(0)
     }
@@ -478,6 +482,11 @@ impl Session {
     /// Makes room for `len` positions at once, when their number is known.
     pub fn reserve(&mut self, len: usize) {
         self.caches.iter_mut().for_each(|c| c.reserve(len));
+    }
+    /// The cache of each layer, for [`KvPool::insert`]. With linear attention they are not all the
+    /// state, and a pool cannot hold it.
+    pub fn caches(&self) -> &[KvCache] {
+        &self.caches
     }
     /// Forgets everything after the first `len` positions and returns how many are left: none if
     /// the model has linear attention, which cannot go back.
@@ -494,6 +503,51 @@ impl Session {
     }
 }
 
+/// Tokens of one sequence that go through the layers together with those of others: see
+/// [`Model::forward_batch`].
+pub struct Part<'a> {
+    pub tokens: &'a [u32],
+    pub session: &'a mut Session,
+    /// Whether the logits after the last token are wanted.
+    pub logits: bool,
+}
+
+/// Sequences whose caches are in a pool, and the next token of each.
+pub struct Next<'a> {
+    pub pool: &'a mut KvPool,
+    pub ids: &'a [usize],
+    pub tokens: &'a [u32],
+}
+
+/// Whose are the rows that go through a layer: first one of each sequence of a pool, and then some
+/// of each sequence with a cache of its own.
+pub(crate) struct Shares<'a> {
+    /// The pool, its step and the number of the layer.
+    pool: Option<(&'a mut KvPool, &'a mut PoolStep, usize)>,
+    own: Vec<Own<'a>>,
+}
+
+/// How many rows a sequence has, and its state in this layer.
+struct Own<'a> {
+    rows: usize,
+    cache: &'a mut KvCache,
+    delta: Option<&'a mut DeltaState>,
+}
+
+impl<'a> Shares<'a> {
+    pub fn one(rows: usize, cache: &'a mut KvCache, delta: Option<&'a mut DeltaState>) -> Shares<'a> {
+        Shares { pool: None, own: vec![Own { rows, cache, delta }] }
+    }
+}
+
+/// What came out for each sequence, one after another along `axis`.
+fn joined(all: Vec<Tensor>, axis: isize) -> Tensor {
+    match &all[..] {
+        [one] => one.clone(),
+        all => Tensor::cat(&all.iter().collect::<Vec<_>>(), axis),
+    }
+}
+
 /// What a layer computes. It depends on the configuration alone, so a layer can run without the rest
 /// of the model.
 impl Config {
@@ -501,14 +555,13 @@ impl Config {
         x.rms_norm(w, self.eps)
     }
 
-    pub(crate) fn places(&self, positions: std::ops::Range<usize>, device: &Device) -> Places {
+    pub(crate) fn places(&self, positions: &[usize], device: &Device) -> Places {
         let c = self;
-        let positions: Vec<usize> = positions.collect();
-        let tables = |rope: &Rope| rope.tables(&positions, device);
+        let tables = |rope: &Rope| rope.tables(positions, device);
         let growth = c.query_growth.and_then(|(beta, length)| {
             // Nothing to do in the first `length` positions, where most texts stay.
             let grow = |p: &usize| 1.0 + beta * ((p / length) as f32 + 1.0).ln();
-            positions.last().is_some_and(|&p| p >= length).then(|| {
+            positions.iter().any(|&p| p >= length).then(|| {
                 let each = positions.iter().map(grow).collect();
                 Tensor::from_vec(each, &[positions.len(), 1], device)
             })
@@ -520,26 +573,27 @@ impl Config {
         }
     }
 
-    /// The state after `layer`, with what came before in `cache`.
-    pub(crate) fn step(
-        &self,
-        layer: &Layer,
-        x: &Tensor,
-        places: &Places,
-        cache: &mut KvCache,
-        delta: Option<&mut DeltaState>,
-    ) -> Tensor {
+    /// The state after `layer`. The rows of `x` belong to the sequences of `shares`, in order, and
+    /// each one sees only what is in its cache and its own rows.
+    pub(crate) fn step(&self, layer: &Layer, x: &Tensor, places: &Places, shares: &mut Shares) -> Tensor {
         let after = |x: Tensor, norm: &Option<Tensor>| match norm {
             Some(w) => self.norm(&x, w),
             None => x,
         };
         let h = self.norm(x, &layer.attn_norm);
-        let a = match (&layer.mixer, &self.delta, delta) {
-            (Mixer::Attention(a), ..) => self.attention(a, layer.window, &h, places, cache),
-            (Mixer::Delta(d), Some((shape, _)), Some(state)) => {
-                d.forward(&h, shape, self.eps, state)
+        let a = match (&layer.mixer, &self.delta) {
+            (Mixer::Attention(a), _) => self.attention(a, layer.window, &h, places, shares),
+            (Mixer::Delta(d), Some((shape, _))) => {
+                assert!(shares.pool.is_none(), "a pool has no state for linear attention");
+                let mut at = 0;
+                let each = shares.own.iter_mut().map(|own| {
+                    let state = own.delta.as_mut().expect("linear attention has a state");
+                    at += own.rows;
+                    d.forward(&h.narrow(0, at - own.rows, own.rows), shape, self.eps, state)
+                });
+                joined(each.collect(), 0)
             }
-            _ => unreachable!("linear attention has a shape and a state"),
+            _ => unreachable!("linear attention has a shape"),
         };
         let x = x + &after(a, &layer.attn_post_norm);
         let f = self.feed(layer, &self.norm(&x, &layer.ffn_norm));
@@ -552,7 +606,7 @@ impl Config {
         window: Option<usize>,
         h: &Tensor,
         places: &Places,
-        cache: &mut KvCache,
+        shares: &mut Shares,
     ) -> Tensor {
         let c = self;
         let (t, hd) = (h.shape()[0], c.head_dim);
@@ -589,8 +643,22 @@ impl Config {
             window,
             ..AttentionOptions::causal()
         };
-        let a = cache.attention_with(&q, &k, &v, &options);
-        let mut a = a.permute(&[0, 2, 1, 3]).reshape(&[t, c.heads * hd]);
+        // The rows from `at` on, without a copy if they are all.
+        let part = |at: usize, rows: usize| {
+            [&q, &k, &v].map(|x| if rows == t { x.clone() } else { x.narrow(2, at, rows) })
+        };
+        let (mut at, mut all) = (0, Vec::new());
+        if let Some((pool, step, layer)) = &mut shares.pool {
+            at = step.positions().count();
+            let [q, k, v] = part(0, at);
+            all.push(pool.attention(*layer, step, &q, &k, &v, &options));
+        }
+        for own in &mut shares.own {
+            let [q, k, v] = part(at, own.rows);
+            all.push(own.cache.attention_with(&q, &k, &v, &options));
+            at += own.rows;
+        }
+        let mut a = joined(all, 2).permute(&[0, 2, 1, 3]).reshape(&[t, c.heads * hd]);
         if let Some(gate) = &gate {
             a = &a * gate;
         }
@@ -661,9 +729,33 @@ impl Model {
     /// of attention take memory in proportion to the tokens of a part times all the ones before.
     pub fn forward(&self, tokens: &[u32], s: &mut Session) -> Tensor {
         let parts = tokens.chunks(BATCH);
-        let last = parts.map(|part| self.layers(self.embed(part), s)).last();
+        let last = parts.map(|part| self.last(self.embed(part), s)).last();
         let last = last.expect("no tokens to run");
         self.head(&last).reshape(&[self.vocabulary()])
+    }
+
+    /// Runs the tokens of several sequences at once, each after the ones already in its cache, and
+    /// returns the logits `[wanted, vocabulary]` after the token of each one of `next` and then after
+    /// the last token of every part that wants them, or `None` if none does.
+    ///
+    /// All the tokens go through the layers together: it is for the caller to keep them to about
+    /// [`BATCH`].
+    pub fn forward_batch(&self, next: Option<Next>, parts: &mut [Part]) -> Option<Tensor> {
+        let mut end = next.as_ref().map_or(0, |n| n.ids.len());
+        let mut last: Vec<u32> = (0..end as u32).collect();
+        let mut tokens = next.as_ref().map_or(Vec::new(), |n| n.tokens.to_vec());
+        assert_eq!(tokens.len(), end, "a token for each sequence");
+        parts.iter().for_each(|p| tokens.extend_from_slice(p.tokens));
+        let mut own: Vec<_> = parts.iter_mut().map(|p| (p.tokens.len(), &mut *p.session)).collect();
+        let x = self.layers(self.embed(&tokens), next.map(|n| (n.pool, n.ids)), &mut own);
+        for part in parts.iter() {
+            end += part.tokens.len();
+            if part.logits {
+                last.push(end as u32 - 1);
+            }
+        }
+        let rows = |x: Tensor| if last.len() == x.shape()[0] { x } else { x.select(&last) };
+        (!last.is_empty()).then(|| self.head(&rows(x)))
     }
 
     /// Runs `tokens` on their own and returns the logits after `count` of them from `first` on,
@@ -680,7 +772,7 @@ impl Model {
     pub fn advance(&self, x: &Tensor, s: &mut Session) -> Tensor {
         let len = x.shape()[0];
         let part = |at: usize| x.narrow(0, at, BATCH.min(len - at));
-        let last = (0..len).step_by(BATCH).map(|at| self.layers(part(at), s)).last();
+        let last = (0..len).step_by(BATCH).map(|at| self.last(part(at), s)).last();
         self.normalized(&last.expect("no states to run"))
     }
 
@@ -714,34 +806,66 @@ impl Model {
     /// The state after `layer` of a text of its own.
     pub(crate) fn through(&self, layer: &Layer, x: &Tensor) -> Tensor {
         let x = x.to_device(layer.device());
-        let places = self.config.places(0..x.shape()[0], x.device());
-        let delta = &mut DeltaState::default();
-        self.config.step(layer, &x, &places, &mut KvCache::new(), Some(delta))
+        let rows = x.shape()[0];
+        let places = self.config.places(&Vec::from_iter(0..rows), x.device());
+        let (cache, delta) = (&mut KvCache::new(), &mut DeltaState::default());
+        self.config.step(layer, &x, &places, &mut Shares::one(rows, cache, Some(delta)))
     }
 
     /// Attention over a text of its own.
     pub(crate) fn attend(&self, layer: &Attention, window: Option<usize>, h: &Tensor) -> Tensor {
-        let places = self.config.places(0..h.shape()[0], h.device());
-        self.config.attention(layer, window, h, &places, &mut KvCache::new())
+        let rows = h.shape()[0];
+        let places = self.config.places(&Vec::from_iter(0..rows), h.device());
+        let mut cache = KvCache::new();
+        self.config.attention(layer, window, h, &places, &mut Shares::one(rows, &mut cache, None))
     }
 
-    /// The last of the states `x` after every layer.
-    fn layers(&self, mut x: Tensor, s: &mut Session) -> Tensor {
-        let (t, pos) = (x.shape()[0], s.len());
+    /// The last of the states `x` of a sequence after every layer.
+    fn last(&self, x: Tensor, s: &mut Session) -> Tensor {
+        let t = x.shape()[0];
+        self.layers(x, None, &mut [(t, s)]).narrow(0, t - 1, 1)
+    }
+
+    /// The states `x` after every layer. The first ones are the next position of each of these
+    /// sequences of a pool, and then come as many as it says of each sequence of `own`.
+    fn layers(
+        &self,
+        mut x: Tensor,
+        next: Option<(&mut KvPool, &[usize])>,
+        own: &mut [(usize, &mut Session)],
+    ) -> Tensor {
+        let mut positions = Vec::new();
+        let mut pool = next.map(|(pool, ids)| {
+            let step = pool.step(ids);
+            positions.extend(step.positions());
+            (pool, step)
+        });
+        for (rows, s) in own.iter() {
+            assert!(*rows > 0, "a sequence without tokens");
+            positions.extend(s.len()..s.len() + rows);
+        }
         let mut places = None;
-        let mut deltas = s.deltas.iter_mut();
-        for (i, (layer, cache)) in self.layers.iter().zip(&mut s.caches).enumerate() {
+        for (i, layer) in self.layers.iter().enumerate() {
             let device = layer.device();
             if places.is_none() || x.device() != device {
                 x = x.to_device(device);
-                let make = || Arc::new(self.config.places(pos..pos + t, device));
-                places = Some(match pos + t <= KEPT {
-                    true => s.places.entry([pos, t, i]).or_insert_with(make).clone(),
-                    false => make(),
+                let make = || Arc::new(self.config.places(&positions, device));
+                places = Some(match (&pool, &mut *own) {
+                    (None, [(t, s)]) if positions[0] + *t <= KEPT => {
+                        s.places.entry([positions[0], *t, i]).or_insert_with(make).clone()
+                    }
+                    _ => make(),
                 });
             }
-            x = self.config.step(layer, &x, places.as_ref().expect("just made"), cache, deltas.next());
+            let pool = pool.as_mut().map(|(pool, step)| (&mut **pool, step, i));
+            let own = own.iter_mut().map(|(rows, s)| Own {
+                rows: *rows,
+                cache: &mut s.caches[i],
+                delta: s.deltas.get_mut(i),
+            });
+            let mut shares = Shares { pool, own: own.collect() };
+            x = self.config.step(layer, &x, places.as_ref().expect("just made"), &mut shares);
         }
-        x.narrow(0, t - 1, 1)
+        x
     }
 }

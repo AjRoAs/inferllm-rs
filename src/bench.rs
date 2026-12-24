@@ -1,13 +1,17 @@
 //! `inferllm-rs bench`: the two measurements of `llama-bench`, reading a prompt and generating.
 
 use forja::DType;
+use forja::nn::KvPool;
 use inferllm_rs::Model;
+use inferllm_rs::model::Next;
 use std::time::Instant;
 
 pub struct Options {
     pub prompt: usize,
     pub tokens: usize,
     pub rounds: usize,
+    /// Sequences generated together, besides one alone; 0 for none.
+    pub parallel: usize,
     pub cache: Option<DType>,
 }
 
@@ -63,6 +67,25 @@ pub fn run(model: &Model, o: &Options) {
                 model.forward(&[id], &mut s).to_vec();
             }
         });
+        if o.parallel > 0 {
+            // As `Batch` does it: the first token alone and the others in a pool.
+            time(&format!("tg x{} ", o.parallel), o.tokens * o.parallel, &|round| {
+                let text = |i: usize| ids(o.tokens, (round * o.parallel + i) as u64 + 200, vocabulary);
+                let texts: Vec<Vec<u32>> = (0..o.parallel).map(text).collect();
+                let mut pool = KvPool::new();
+                let first = |t: &Vec<u32>| {
+                    let mut s = model.session(o.cache);
+                    model.forward(&t[..1], &mut s).to_vec();
+                    pool.insert(s.caches())
+                };
+                let ids: Vec<usize> = texts.iter().map(first).collect();
+                for at in 1..o.tokens {
+                    let tokens: Vec<u32> = texts.iter().map(|t| t[at]).collect();
+                    let next = Next { pool: &mut pool, ids: &ids, tokens: &tokens };
+                    model.forward_batch(Some(next), &mut []).expect("logits of each").to_vec();
+                }
+            });
+        }
     });
     if let Some(mib) = peak_memory() {
         println!("peak memory: {mib:.0} MiB");

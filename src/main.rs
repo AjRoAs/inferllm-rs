@@ -11,6 +11,11 @@
 //! with the template of the model, one message per line of the input, or only the one of `-p`.
 //! `--vars` gives the template variables, such as `{"enable_thinking": false}`.
 //!
+//! `inferllm-rs serve -m MODEL [--host 127.0.0.1] [--port 8080] [--parallel 4] [-c 8192]
+//! [--api-key KEY] [--cache f16|f32]`: OpenAI's `/v1/chat/completions` and `/v1/completions`, only
+//! for this machine unless `--host` says otherwise. `-c` is for each text. The key can come in
+//! `INFERLLM_API_KEY`, which other users of the machine do not see.
+//!
 //! `inferllm-rs template -m MODEL|--template FILE --messages FILE.json [--vars JSON]
 //! [--no-generation-prompt]`: the text that the template makes of a list of messages.
 //!
@@ -20,8 +25,9 @@
 //!
 //! `inferllm-rs tokenize -m MODEL -p TEXT`
 //!
-//! `inferllm-rs bench -m MODEL [-p 512] [-n 128] [-r 3] [--cache f16|f32]`: tokens
+//! `inferllm-rs bench -m MODEL [-p 512] [-n 128] [-r 3] [--parallel 16] [--cache f16|f32]`: tokens
 //! per second reading a prompt of `-p` tokens and generating `-n`, as `llama-bench` measures them.
+//! `--parallel` also generates that many texts at once.
 //!
 //! `inferllm-rs convert -m MODEL -o OUT.gguf --quant q4_k`: writes the weights as they are loaded.
 //!
@@ -46,7 +52,9 @@ use forja::calibrate::{Gptq, Groups, Order};
 use forja::io::Recipe;
 use forja::{DType, Setup};
 use inferllm_rs::quantize::{Method, quantize};
-use inferllm_rs::{Chat, Model, RopeScaling, Sampler, Source, Template, Tokenizer, generate, text};
+use inferllm_rs::{
+    Chat, Model, RopeScaling, Sampler, Source, Template, TextStream, Tokenizer, generate, server, text,
+};
 use std::io::{BufRead, IsTerminal, Write};
 use std::time::Instant;
 
@@ -127,28 +135,18 @@ fn logprobs(
     });
 }
 
-/// Prints tokens as they come. One can end in the middle of a character: only whole characters
-/// go out.
+/// Prints tokens as they come.
 #[derive(Default)]
-struct Printer {
-    pending: Vec<u8>,
-}
+struct Printer(TextStream);
 
 impl Printer {
     fn push(&mut self, bytes: &[u8]) {
-        self.pending.extend(bytes);
-        let valid = match std::str::from_utf8(&self.pending) {
-            Err(e) if e.error_len().is_none() => e.valid_up_to(),
-            _ => self.pending.len(),
-        };
-        print!("{}", String::from_utf8_lossy(&self.pending[..valid]));
+        print!("{}", self.0.push(bytes));
         let _ = std::io::stdout().flush();
-        self.pending.drain(..valid);
     }
 
     fn end(&mut self) {
-        println!("{}", String::from_utf8_lossy(&self.pending));
-        self.pending.clear();
+        println!("{}", self.0.finish());
     }
 }
 
@@ -263,6 +261,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             prompt: num(&["-p"], 512.0)? as usize,
             tokens: num(&["-n"], 128.0)? as usize,
             rounds: num(&["-r"], 3.0)?.max(1.0) as usize,
+            parallel: num(&["--parallel"], 0.0)? as usize,
             cache,
         };
         println!("{}", setup.describe());
@@ -329,6 +328,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("\nwritten to {out}");
         return Ok(());
     }
+    if command == "serve" {
+        let (tokenizer, template) = (source.tokenizer()?, source.template());
+        if let Err(e) = &template {
+            eprintln!("only /v1/completions: {e}");
+        }
+        let parallel = num(&["--parallel"], 4.0)?.max(1.0) as usize;
+        let context = num(&["-c"], 8192.0)? as usize;
+        let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned());
+        let options = server::Options {
+            name: name.map_or("model".into(), |n| n.trim_end_matches(".gguf").to_string()),
+            parallel,
+            context,
+            cache,
+            key: flag(&["--api-key"]).or_else(|| std::env::var("INFERLLM_API_KEY").ok()),
+        };
+        let host = flag(&["--host"]).unwrap_or("127.0.0.1".into());
+        let listener = std::net::TcpListener::bind((host.as_str(), num(&["--port"], 8080.0)? as u16))?;
+        let address = listener.local_addr()?;
+        let model = source.place(&setup, parallel * context, cache)?.load()?;
+        if !address.ip().is_loopback() && options.key.is_none() {
+            eprintln!("warning: anyone who reaches {address} can use the model: see --api-key");
+        }
+        eprintln!("{}, {parallel} texts at once: http://{address}/v1", setup.describe());
+        setup.run(|| server::serve(&listener, &model, &tokenizer, template.as_ref().ok(), &options))?;
+        return Ok(());
+    }
     let given = match flag(&["-f", "--file"]) {
         Some(file) => Some(std::fs::read_to_string(file)?),
         None => flag(&["-p", "--prompt"]),
@@ -353,7 +378,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "generate" | "chat" | "margin" | "logprobs" => {}
         _ => {
             return Err(
-                "usage: inferllm-rs generate|chat|template|tokenize|margin|logprobs|bench|convert|perplexity|imatrix|gptq|awq -m MODEL ...".into(),
+                "usage: inferllm-rs generate|chat|serve|template|tokenize|margin|logprobs|bench|convert|perplexity|imatrix|gptq|awq -m MODEL ...".into(),
             );
         }
     }
