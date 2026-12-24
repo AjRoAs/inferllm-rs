@@ -77,6 +77,74 @@ Qwen2.5-0.5B no sirve para esta prueba: su GGUF `fp16` oficial no lleva los peso
 - **Dispositivos.** Qwen3-0.6B sin cuantizar, su GPTQ, su NF4 y el AWQ de Llama 3.2 dan los mismos 24 tokens en CPU, CUDA, Vulkan y OpenCL (RTX 5060 Ti), HIP (Radeon 880M) y XDNA.
 - **Sin comparar con transformers:** mgoin/Qwen3-0.6B-NVFP4 y vllm/Qwen3-0.6B-MXFP8 dan texto correcto en CUDA, pero transformers cuantiza además las activaciones.
 
+## Mistral, Gemma y contextos largos
+
+24 de diciembre de 2026. Greedy con pesos y caché en `f32` en los dos programas; llama.cpp en CPU, con flash attention desactivada. Los pesos son los `Q8_0` publicados, pasados a `f32` con `examples/widen.rs`.
+
+### Prompts cortos
+
+Los 12 prompts de `scripts/prompts.py`, 64 tokens por prompt.
+
+| Modelo | Tokenizador | inferllm-rs en | Textos idénticos |
+|---|---|---|---|
+| Ministral 3 3B Instruct | BPE, `tekken` | CPU | **12 de 12** |
+| Gemma 3 270M | SentencePiece | CPU, CUDA, Vulkan (RTX 5060 Ti y Radeon 880M) | **12 de 12** en cada uno |
+| Gemma 3 1B | SentencePiece | CPU | **12 de 12** |
+| Gemma 2 2B | SentencePiece | CUDA (9 prompts) y CPU (los otros 3) | 11 de 12, y un empate |
+| Gemma 1 2B | SentencePiece | CPU y CUDA | **12 de 12** en cada uno |
+| TinyLlama 1.1B (vocabulario de LLaMA 2) | SentencePiece | CPU y Vulkan (RTX 5060 Ti) | **12 de 12** en cada uno |
+
+**El empate de Gemma 2.** En el prompt de la paella, los dos candidatos distan 0,0012 en un rango de logits de 38,4. La diferencia viene de llama.cpp en CPU, que lee GELU de una tabla redondeada a `f16`. llama.cpp por Vulkan usa la fórmula y da el texto de inferllm-rs, que es el mismo en CPU y en CUDA.
+
+### Prompts largos
+
+48 tokens después de cada prompt. Son listas de datos con preguntas al final (`compare_llama.py --long`) y un documento en español. Los modelos son pequeños y a menudo contestan mal: lo que se compara es que se equivoquen igual.
+
+| Modelo | RoPE | Tokens del prompt | inferllm-rs en | Texto |
+|---|---|---|---|---|
+| Ministral 3 3B | YaRN x16 sobre 16.384, el del archivo | 8570 | CPU | idéntico |
+| Qwen3-0.6B | YaRN x4 sobre 4096, a mano | 8569 y 9613 | CUDA | idéntico en los dos |
+| TinyLlama 1.1B | YaRN x8 sobre 2048, a mano | 9334 y 11352 | CUDA | idéntico en los dos |
+| Gemma 3 270M | ventana de 512, sin escalado | 1405 y 8953 | CUDA | idéntico en los dos |
+| Gemma 3 1B | ventana de 512, sin escalado | 1405 y 8953 | CUDA | idéntico en los dos |
+| Gemma 2 2B | ventana de 4096, sin escalado | 5871 | CUDA | idéntico |
+
+NTK no está en llama.cpp: sus frecuencias coinciden con las de transformers 5.27 (`tests/llm.rs` de forja), pero no se ha comparado texto.
+
+### Tokenizadores
+
+`scripts/compare_tokens.py` contra `llama-tokenize`: 65 textos por modelo (los 12 prompts, espacios y bytes raros, marcas de chat, varios alfabetos y mezclas al azar). **585 de 585 iguales**, unos 61.000 tokens, en TinyLlama, Mistral 7B v0.3, Ministral 3 3B, Gemma 1 2B, Gemma 2 2B, Gemma 3 270M y 1B, Qwen3-0.6B y Llama 3.2 1B.
+
+### Plantillas de chat
+
+`scripts/compare_templates.py` contra `apply_chat_template` de transformers 5.27: las 87 plantillas que trae llama.cpp y las de 7 modelos GGUF, con 12 conversaciones cada una (herramientas, razonamiento, contenido por partes, orden incorrecto...).
+
+| Resultado | Casos |
+|---|---|
+| Mismo texto | 917 |
+| Los dos rechazan la conversación | 205 |
+| Distinto | 6 |
+
+- **3 casos de `llama-cpp-deepseek-r1`:** transformers falla (`tojson` no acepta un generador) e inferllm-rs escribe la lista de herramientas.
+- **3 casos de `meetkai-functionary-medium-v3.1`:** la plantilla usa `| safe`, y Jinja2 convierte entonces `<` y `"` en entidades HTML. inferllm-rs deja el texto como está.
+
+### Lo que cuesta cuantizar
+
+`scripts/quant_loss.py` en CUDA: log-probabilidades de `--quant q4_k` frente a las de `f32`, en las posiciones del texto greedy de `f32`. «Diferencia» es la de los 10 tokens más probables; «pérdida», la log-probabilidad que pierde el token que elige `f32`.
+
+| Modelo | Posiciones | Mismo token más probable | Diferencia media | p99 | Pérdida (nats por token) |
+|---|---|---|---|---|---|
+| Gemma 3 1B | 779 | 90,6 % | 0,76 | 4,0 | 0,088 |
+| TinyLlama 1.1B | 682 | 89,3 % | 0,53 | 3,4 | 0,082 |
+
+La referencia sale del `Q8_0` publicado, así que esto mide lo que se pierde de `Q8_0` a `Q4_K`, no desde los pesos originales. Por lo mismo, `Q8_0` da en CUDA exactamente las cifras de `f32`: son los mismos pesos.
+
+### Sin comprobar
+
+- **Mistral 7B v0.3** solo con `Q8_0`: tokenizador y un texto con sentido. En `f32` ocupa 29 GB, más del límite de memoria de estas pruebas (20 GB).
+- **Gemma 2 y 3 27B**, que tienen otra escala de atención.
+- **Velocidad:** no se midió contra llama.cpp. La máquina estuvo ocupada por otros programas (carga de 15 a 60) todo el tiempo.
+
 ## Velocidad y memoria
 
 23 de diciembre de 2026, contra llama.cpp b13548, alternando los dos programas en cada ronda (`scripts/bench.py`, 5 rondas). Cada cifra es la mediana; la proporción es la mediana de las proporciones de cada ronda, con la peor y la mejor entre paréntesis. inferllm-rs usa caché `f32`; llama.cpp, sus opciones por defecto (caché `f16`, flash attention).
@@ -187,6 +255,10 @@ for m in Qwen3-0.6B-Q8_0 qwen2.5-0.5b-instruct-q8_0 Llama-3.2-1B-Instruct-Q8_0; 
   target/release/examples/widen $M/$m.gguf $M/${m%-*}-F32.gguf   # nombres de tests/models.rs
 done
 PYTHON=venv/bin/python scripts/compare_all.sh LLAMA_DIR target/release/inferllm-rs $M OUT cpu
+python scripts/compare_llama.py LLAMA_DIR target/release/inferllm-rs MODEL-F32.gguf -n 64 "--llama-args=-fa off -ctk f32 -ctv f32 -c 4096"
+python scripts/compare_llama.py LLAMA_DIR target/release/inferllm-rs $M/Qwen3-0.6B-F32.gguf -n 48 --device cuda:0 --long 380 \
+  "--llama-args=-fa off -ctk f32 -ctv f32 -c 16384 --rope-scaling yarn --rope-scale 4 --yarn-orig-ctx 4096" \
+  "--forja-args=--rope-scaling yarn --rope-scale 4 --rope-orig-ctx 4096"
 PYTHON=venv/bin/python scripts/agreement_all.sh LLAMA_DIR target/release/inferllm-rs $M OUT 32
 scripts/speed.sh LLAMA_DIR target/release/inferllm-rs $M/Qwen3-0.6B-Q8_0.gguf 5 128 "cpu cuda:0" "none CUDA0"
 python scripts/bench.py LLAMA_DIR target/release/inferllm-rs $M/Qwen3-0.6B-Q8_0.gguf --devices cuda:0 cpu --rounds 5 --threads 4
@@ -199,6 +271,8 @@ python scripts/quant_reference.py gptq $HF cal.txt OUT/gptqmodel                
 python scripts/quant_reference.py awq $HF cal.txt OUT/autoawq                        # con autoawq y transformers 4.51.3
 python scripts/hf_perplexity.py OUT/gptq $W/wiki.test.raw 1000 transformers float16  # con gptqmodel y optimum
 ```
+
+**Pasa siempre `-c` a llama.cpp.** Sin él reserva la caché de todo el contexto del modelo: con Ministral 3 (262.144 posiciones) y caché `f32` son unos 55 GB.
 
 Los directorios de Hugging Face que piden los tests están en la cabecera de `tests/models.rs`. Para comparar con otros programas:
 
