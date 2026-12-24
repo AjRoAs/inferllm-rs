@@ -62,24 +62,28 @@ impl Llm {
     /// What the model is asked.
     pub fn request(&self, text: &str, hints: &Hints) -> String {
         match self.kind {
-            Kind::HyMt2 => {
+            Kind::HyMt2 if *hints == Hints::default() => {
                 let to = self.to.0;
+                format!(
+                    "Translate the following text into {to}. Note that you should only output the translated result \
+                     without any additional explanation:\n\n{text}"
+                )
+            }
+            // In Chinese: with the English form it copies the context into the translation and forgets
+            // some terms.
+            Kind::HyMt2 => {
+                let to = self.to.1;
                 let mut out = String::new();
                 if !hints.terms.is_empty() {
-                    out.push_str("Reference the following translations:\n");
-                    hints.terms.iter().for_each(|(a, b)| out.push_str(&format!("{a} translates to {b}\n")));
-                    out.push('\n');
+                    out.push_str("参考下面的翻译：\n");
+                    hints.terms.iter().for_each(|(a, b)| out.push_str(&format!("{a} 翻译成 {b}\n")));
                 }
                 if hints.context.is_empty() {
-                    out + &format!(
-                        "Translate the following text into {to}. Note that you should only output the translated \
-                         result without any additional explanation:\n\n{text}"
-                    )
+                    out + &format!("将以下文本翻译为{to}，注意只需要输出翻译后的结果，不要额外解释：\n\n{text}")
                 } else {
+                    let context = &hints.context;
                     out + &format!(
-                        "[Background Information]\n{}\n\nPlease translate the following text into {to}, taking the \
-                         provided background information into consideration.\n\n[Source Text]\n{text}",
-                        hints.context
+                        "【背景信息】\n{context}\n\n请结合背景信息将以下文本翻译为{to}。\n\n【待翻译文本】\n{text}"
                     )
                 }
             }

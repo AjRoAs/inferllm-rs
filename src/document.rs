@@ -168,7 +168,9 @@ impl Translator {
                     terms.map(|s| (jobs[i].source[s.range.clone()].to_string(), s.out.clone())).collect();
                 terms.sort();
                 terms.dedup();
-                self.encode_with(text, &Hints { terms, context: jobs[i].context.clone() })
+                // What fails with context may work without it.
+                let context = if matches!(style, Marks::None) { jobs[i].context.clone() } else { String::new() };
+                self.encode_with(text, &Hints { terms, context })
             });
             let tokens = tokens.collect::<Result<Vec<_>, _>>()?;
             for ((&i, (text, marks)), hypotheses) in left.iter().zip(&masked).zip(self.hypotheses(&tokens)?) {
@@ -195,7 +197,7 @@ impl Translator {
             // A paragraph is a line.
             let text = if text.contains('\n') { text.split_whitespace().collect::<Vec<_>>().join(" ") } else { text };
             let kept = match marks {
-                [] => job.spans.iter().all(|s| s.kept(job, &text)),
+                [] => job.spans.iter().all(|s| s.kept(job, &text)) && !leaks(job, &text),
                 _ => marks.iter().all(|m| appears_once(&text, m)),
             };
             if !kept {
@@ -210,7 +212,8 @@ impl Translator {
                 break;
             }
         }
-        let (text, check) = best?;
+        let (text, mut check) = best?;
+        numbers::rewrite(&mut check, masked, self.from, &text, self.to);
         if let Some(fixed) = numbers::repair(&text, &check, self.from, self.to) {
             return Some(unmask(&fixed, marks, job));
         }
@@ -259,6 +262,12 @@ impl Span {
         let same = job.spans.iter().filter(|s| !s.term && s.out == self.out).count();
         translation.matches(self.out.as_str()).count() >= same
     }
+}
+
+/// Whether a translation is so long that it must have the context in it too.
+fn leaks(job: &Job, translation: &str) -> bool {
+    let length = |s: &str| s.chars().count();
+    !job.context.is_empty() && length(translation) > 2 * length(&job.source) + 40
 }
 
 /// The fixed parts of a text, in order and disjoint. What is kept goes before the glossary.

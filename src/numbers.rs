@@ -249,6 +249,22 @@ pub(crate) fn check(source: &str, from: Language, output: &str, to: Language) ->
     Check { missing: wanted, extra }
 }
 
+/// Adds to what [`repair`] changes the numbers that the translation copies with the marks of the
+/// source, such as `1.234,5` in English: their value is clear, so [`check`] accepts them.
+pub(crate) fn rewrite(c: &mut Check, source: &str, from: Language, output: &str, to: Language) {
+    let source = find(source);
+    let copied = |m: &Number| {
+        let n = source.iter().find(|n| n.text == m.text)?;
+        let two_marks = n.text.contains('.') && n.text.contains(',');
+        (two_marks && localized(&n.text, from, to) != n.text).then(|| n.clone())
+    };
+    let found: Vec<(Number, Number)> = find(output).into_iter().filter_map(|m| Some((copied(&m)?, m))).collect();
+    // Only when nothing else is wrong: which number is which has to be clear.
+    if c.missing.is_empty() && c.extra.is_empty() {
+        (c.missing, c.extra) = found.into_iter().unzip();
+    }
+}
+
 /// Whether one looks like a wrong copy of the other: the same digits in another order, or at most
 /// half of them changed. `37` and `17` do; `5` and `1998` do not.
 fn alike(a: &str, b: &str) -> bool {
@@ -352,6 +368,11 @@ mod tests {
             assert!(!c.missing.is_empty());
             assert_eq!(check(es, Spanish, fixed, English), Check::default());
         }
+        let en = "It needs 1.234,5 kg of 3.5";
+        let mut c = check("Necesita 1.234,5 kg de 3,5", Spanish, en, English);
+        assert_eq!(c, Check::default());
+        rewrite(&mut c, "Necesita 1.234,5 kg de 3,5", Spanish, en, English);
+        assert_eq!(repair(en, &c, Spanish, English).as_deref(), Some("It needs 1,234.5 kg of 3.5"));
         // Not a wrong copy: only a warning.
         let en = "In 1998 there were ships";
         assert_eq!(repair(en, &check("Hubo 5 barcos", Spanish, en, English), Spanish, English), None);
