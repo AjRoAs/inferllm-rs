@@ -26,8 +26,18 @@ TEXTS = [
     "trailing space ",
 ]
 
-for name, pattern in (("Qwen2", QWEN2), ("Llama3", LLAMA3)):
-    for t in TEXTS:
+TEKKEN = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+
+# Case changes, letters without case next to upper case, combining marks and slashes.
+CASES = [
+    "camelCase HTTPServer parseJSONFast ABC aB Ab",
+    "AB日C 日AB ʰAB ABʰ ǅx",
+    "e\u0301te\u0301 \u0301A \u0301\u0301b A\u0301B",
+    "https://a.b/c//d\n/e //\r\n/",
+]
+
+for name, pattern in (("Qwen2", QWEN2), ("Llama3", LLAMA3), ("Tekken", TEKKEN)):
+    for t in TEXTS + (CASES if name == "Tekken" else []):
         words = regex.findall(pattern, t)
         assert "".join(words) == t
         print(f"(Split::{name}, {json.dumps(t, ensure_ascii=False)}, &{json.dumps(words, ensure_ascii=False)}),")

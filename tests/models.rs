@@ -7,36 +7,38 @@
 //! `INFERLLM_MODELS=DIR cargo test --release -- --ignored`
 //!
 //! DIR holds the `f32` copies that `cargo run --release --example widen` writes from the `Q8_0`
-//! files of Qwen/Qwen3-0.6B-GGUF, Qwen/Qwen2.5-0.5B-Instruct-GGUF and
-//! bartowski/Llama-3.2-1B-Instruct-GGUF, and the directories Qwen/Qwen3-0.6B,
+//! files of Qwen/Qwen3-0.6B-GGUF, Qwen/Qwen2.5-0.5B-Instruct-GGUF,
+//! bartowski/Llama-3.2-1B-Instruct-GGUF, ggml-org/gemma-3-270m-it-GGUF and
+//! TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF, and the directories Qwen/Qwen3-0.6B,
 //! unsloth/Llama-3.2-1B-Instruct, JunHowie/Qwen3-0.6B-GPTQ-Int4, AMead10/Llama-3.2-1B-Instruct-AWQ
 //! and unsloth/Qwen3-0.6B-bnb-4bit, by the last part of their names. A missing model is a failure,
 //! not a skip.
 
 use forja::{DType, Device, Setup, io::Recipe};
-use inferllm_rs::{Sampler, Source, generate};
+use inferllm_rs::{Chat, Model, RopeScaling, Sampler, Source, Tokenizer, generate};
 
-fn run(file: &str, prompt: &str, want_prompt: &[u32], want: &[u32]) {
+fn open(file: &str) -> Source {
     let dir = std::env::var("INFERLLM_MODELS").expect("INFERLLM_MODELS is not set");
     let device =
         Device::open(&std::env::var("FORJA_TEST_DEVICE").unwrap_or_else(|_| "cpu".into())).unwrap();
     let mut setup = Setup::new(&device);
     setup.recipe = Recipe::new().float(DType::F32).unwrap();
-    let source = Source::open(format!("{dir}/{file}"), &setup).unwrap();
+    Source::open(format!("{dir}/{file}"), &setup).unwrap()
+}
+
+fn greedy(model: &Model, tokenizer: &Tokenizer, ids: &[u32], max: usize) -> Vec<u32> {
+    let mut session = model.session(None);
+    let mut sampler = Sampler::greedy();
+    generate(model, &mut session, tokenizer, &mut sampler, ids, max, |_| {})
+}
+
+fn run(file: &str, prompt: &str, want_prompt: &[u32], want: &[u32]) {
+    let source = open(file);
     let tokenizer = source.tokenizer().unwrap();
     let model = source.load().unwrap();
     let ids = tokenizer.encode(prompt, true);
     assert_eq!(ids, want_prompt, "{file}: prompt tokens");
-    let mut session = model.session(None);
-    let got = generate(
-        &model,
-        &mut session,
-        &tokenizer,
-        &mut Sampler::greedy(),
-        &ids,
-        want.len(),
-        |_| {},
-    );
+    let got = greedy(&model, &tokenizer, &ids, want.len());
     assert_eq!(got, want, "{file}: {:?}", tokenizer.decode(&got, false));
 }
 
@@ -154,4 +156,104 @@ fn bitsandbytes_matches_transformers() {
             16141, 510, 785, 6722, 315, 9625, 374, 3070, 59604,
         ],
     );
+}
+
+/// Every answer of a conversation, which reads only what is new, is the one that a new session gives
+/// to the whole text.
+#[test]
+#[ignore = "needs INFERLLM_MODELS"]
+fn conversation_answers_as_from_the_start() {
+    let source = open("gemma-3-270m-it-F32.gguf");
+    let tokenizer = source.tokenizer().unwrap();
+    let template = source.template().unwrap();
+    let model = source.load().unwrap();
+    let mut chat = Chat::new(&model, &tokenizer, &template, model.session(None));
+    chat.push("system", "Answer in one line.");
+    let mut sampler = Sampler::greedy();
+    for (i, text) in [
+        "Name three colors.",
+        "Now three animals.",
+        "And three cities.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // The second answer is cut: its last token has not been through the model.
+        let max = if i == 1 { 5 } else { 40 };
+        let turn = chat.send(text, &mut sampler, max, |_| {}).unwrap();
+        assert!(
+            i == 0 || turn.read < turn.prompt / 2,
+            "{} of {}",
+            turn.read,
+            turn.prompt
+        );
+        let before = serde_json::Value::from(chat.messages[..chat.messages.len() - 1].to_vec());
+        let whole = template.render(&before, &chat.vars, true).unwrap();
+        let ids = tokenizer.encode_chat(&whole);
+        assert_eq!(ids.len(), turn.prompt);
+        let want = greedy(&model, &tokenizer, &ids, max);
+        assert_eq!(turn.text, tokenizer.decode(&want, false));
+        assert!(!turn.text.is_empty());
+    }
+}
+
+#[test]
+#[ignore = "needs INFERLLM_MODELS"]
+fn gemma3_matches_llama_cpp() {
+    run(
+        "gemma-3-270m-it-F32.gguf",
+        PROMPT,
+        &[2, 818, 5279, 529, 7001, 563],
+        &[
+            9079, 236761, 108, 818, 5279, 529, 7001, 563, 9079, 236761, 108, 818, 5279, 529, 7001,
+            563, 9079, 236761, 108, 818, 3890, 563, 5213, 50429,
+        ],
+    );
+}
+
+/// LLaMA 2's tokenizer.
+#[test]
+#[ignore = "needs INFERLLM_MODELS"]
+fn tinyllama_matches_llama_cpp() {
+    run(
+        "tinyllama-1.1b-chat-v1.0-F32.gguf",
+        PROMPT,
+        &[1, 450, 7483, 310, 3444, 338],
+        &[
+            3681, 29889, 13, 13, 29906, 29889, 350, 29889, 315, 29889, 450, 7483, 310, 7400, 338,
+            13476, 10011, 29889, 13, 13, 29941, 29889, 319, 29889,
+        ],
+    );
+}
+
+/// `scripts/compare_llama.py --long 380` with YaRN by 4 from 4096 positions, in both programs.
+#[test]
+#[ignore = "needs INFERLLM_MODELS"]
+fn yarn_matches_llama_cpp() {
+    let code = |i: usize| (i * 7919 + 1234) % 9000 + 1000;
+    let mut prompt = String::new();
+    for i in 1..=380 {
+        let (day, code) = (i * 37 % 365, code(i));
+        prompt += &format!("Box {i} was packed on day {day} and its code is {code}.\n");
+    }
+    prompt.push('\n');
+    for i in [380 / 7, 380 / 2, 375] {
+        prompt += &format!("The code of box {i} is {}.\n", code(i));
+    }
+    prompt += &format!("The code of box {} is", 380 / 3);
+
+    let source = open("Qwen3-0.6B-F32.gguf");
+    let tokenizer = source.tokenizer().unwrap();
+    let mut model = source.load().unwrap();
+    let ids = tokenizer.encode(&prompt, true);
+    assert_eq!(ids.len(), 8569);
+    model.config.scale_rope(RopeScaling::Yarn {
+        factor: 4.0,
+        trained: Some(4096),
+    });
+    let want = [
+        220, 19, 21, 19, 23, 624, 785, 2038, 315, 3745, 220, 16, 24, 23, 374, 220, 19, 16, 24, 21,
+        624, 785, 2038, 315,
+    ];
+    assert_eq!(greedy(&model, &tokenizer, &ids, want.len()), want);
 }

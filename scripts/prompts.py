@@ -14,3 +14,12 @@ PROMPTS = [
     "<|im_start|>user\nWrite a haiku about rust (the metal).<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
     "Ünïcödé, émojis 🦀🔥 and ¿signos? ¡raros! — “quotes” …",
 ]
+
+
+def long_prompt(boxes):
+    """Facts, about 23 tokens each, and questions about some of them: only a model that tells far
+    positions apart answers."""
+    code = lambda i: (i * 7919 + 1234) % 9000 + 1000
+    facts = "".join(f"Box {i} was packed on day {i * 37 % 365} and its code is {code(i)}.\n" for i in range(1, boxes + 1))
+    asked = [boxes // 7, boxes // 2, boxes - 5]
+    return facts + "\n" + "".join(f"The code of box {i} is {code(i)}.\n" for i in asked) + f"The code of box {boxes // 3} is"

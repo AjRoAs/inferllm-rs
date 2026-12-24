@@ -5,6 +5,18 @@
 //! `tokenizer.json` and safetensors, quantized (GPTQ, AWQ, bitsandbytes...) or not.
 //!
 //! The prompt is read with special tokens, as llama.cpp does: `<|im_start|>` is one token.
+//! `-f FILE` reads it from a file.
+//!
+//! `inferllm-rs chat -m MODEL [--system TEXT] [-p MESSAGE] [--vars JSON] [-n 1024]`: a conversation
+//! with the template of the model, one message per line of the input, or only the one of `-p`.
+//! `--vars` gives the template variables, such as `{"enable_thinking": false}`.
+//!
+//! `inferllm-rs template -m MODEL|--template FILE --messages FILE.json [--vars JSON]
+//! [--no-generation-prompt]`: the text that the template makes of a list of messages.
+//!
+//! Longer contexts: `--rope-scaling none|linear|yarn|ntk --rope-scale FACTOR [--rope-orig-ctx N]`
+//! in place of what the file says. `ntk` stretches as much as `-c N` positions need, by default the
+//! prompt and `-n`.
 //!
 //! `inferllm-rs tokenize -m MODEL -p TEXT`
 //!
@@ -32,8 +44,8 @@ use forja::calibrate::{Gptq, Groups, Order};
 use forja::io::Recipe;
 use forja::{DType, Setup};
 use inferllm_rs::quantize::{Method, quantize};
-use inferllm_rs::{Model, Sampler, Source, Tokenizer, generate, text};
-use std::io::Write;
+use inferllm_rs::{Chat, Model, RopeScaling, Sampler, Source, Template, Tokenizer, generate, text};
+use std::io::{BufRead, IsTerminal, Write};
 use std::time::Instant;
 
 fn main() {
@@ -113,6 +125,82 @@ fn logprobs(
     });
 }
 
+/// Prints tokens as they come. One can end in the middle of a character: only whole characters
+/// go out.
+#[derive(Default)]
+struct Printer {
+    pending: Vec<u8>,
+}
+
+impl Printer {
+    fn push(&mut self, bytes: &[u8]) {
+        self.pending.extend(bytes);
+        let valid = match std::str::from_utf8(&self.pending) {
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            _ => self.pending.len(),
+        };
+        print!("{}", String::from_utf8_lossy(&self.pending[..valid]));
+        let _ = std::io::stdout().flush();
+        self.pending.drain(..valid);
+    }
+
+    fn end(&mut self) {
+        println!("{}", String::from_utf8_lossy(&self.pending));
+        self.pending.clear();
+    }
+}
+
+/// Answers each line of the input, or only `first`.
+fn chat(
+    chat: &mut Chat,
+    tokenizer: &Tokenizer,
+    sampler: &mut Sampler,
+    max: usize,
+    first: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut turn = |text: &str| {
+        let (start, mut first) = (Instant::now(), None);
+        let mut printer = Printer::default();
+        let turn = chat.send(text, sampler, max, |id| {
+            first.get_or_insert_with(|| start.elapsed());
+            printer.push(&tokenizer.bytes(id, false));
+        })?;
+        printer.end();
+        let total = start.elapsed();
+        let first = first.unwrap_or(total);
+        eprintln!(
+            "[{} prompt tokens, {} read in {:.0} ms, {} tokens at {:.1} tokens/s]",
+            turn.prompt,
+            turn.read,
+            first.as_secs_f64() * 1e3,
+            turn.tokens,
+            turn.tokens.saturating_sub(1) as f64 / (total - first).as_secs_f64().max(1e-9)
+        );
+        forja::Result::Ok(())
+    };
+    if let Some(text) = first {
+        return Ok(turn(&text)?);
+    }
+    let person = std::io::stdin().is_terminal();
+    let ask = || {
+        if person {
+            eprint!("> ");
+        }
+    };
+    ask();
+    for line in std::io::stdin().lock().lines() {
+        let line = line?;
+        if !line.trim().is_empty() {
+            match turn(&line) {
+                Err(e) if person => eprintln!("error: {e}"),
+                other => other?,
+            }
+        }
+        ask();
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut setup = Setup::from_args(&mut args)?;
@@ -124,6 +212,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .cloned()
     };
     let has = |name: &str| args.iter().any(|a| a == name);
+    let vars = match flag(&["--vars"]) {
+        Some(text) => serde_json::from_str(&text).map_err(|e| format!("--vars: {e}"))?,
+        None => serde_json::Map::new(),
+    };
+    if command == "template" {
+        let template = match flag(&["--template"]) {
+            Some(file) => Template::new(&std::fs::read_to_string(file)?, Vec::new())?,
+            None => {
+                let path = flag(&["-m", "--model"]).ok_or("missing -m or --template")?;
+                Source::open(&path, &setup)?.template()?
+            }
+        };
+        let file = flag(&["--messages"]).ok_or("missing --messages FILE.json")?;
+        let messages = serde_json::from_str(&std::fs::read_to_string(file)?)?;
+        let answer = !has("--no-generation-prompt");
+        print!("{}", template.render(&messages, &vars, answer)?);
+        return Ok(());
+    }
     let path = flag(&["-m", "--model"]).ok_or("missing -m MODEL, a GGUF file or a directory of Hugging Face")?;
     let num = |names: &[&str], default: f64| -> Result<f64, Box<dyn std::error::Error>> {
         Ok(flag(names)
@@ -220,9 +326,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("\nwritten to {out}");
         return Ok(());
     }
-    let prompt = flag(&["-p", "--prompt"]).ok_or("missing -p PROMPT")?;
+    let given = match flag(&["-f", "--file"]) {
+        Some(file) => Some(std::fs::read_to_string(file)?),
+        None => flag(&["-p", "--prompt"]),
+    };
+    let prompt = match &given {
+        None if command == "chat" => "",
+        None => return Err("missing -p PROMPT or -f FILE".into()),
+        Some(text) => text,
+    };
     let tokenizer = source.tokenizer()?;
-    let ids = tokenizer.encode(&prompt, true);
+    let ids = tokenizer.encode(prompt, true);
     match command {
         "tokenize" => {
             for id in ids {
@@ -233,14 +347,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             return Ok(());
         }
-        "generate" | "margin" | "logprobs" => {}
+        "generate" | "chat" | "margin" | "logprobs" => {}
         _ => {
             return Err(
-                "usage: inferllm-rs generate|tokenize|margin|logprobs|bench|convert|perplexity|imatrix|gptq|awq -m MODEL ...".into(),
+                "usage: inferllm-rs generate|chat|template|tokenize|margin|logprobs|bench|convert|perplexity|imatrix|gptq|awq -m MODEL ...".into(),
             );
         }
     }
-    let n = num(&["-n"], 64.0)? as usize;
+    let n = num(&["-n"], if command == "chat" { 1024.0 } else { 64.0 })? as usize;
     let mut sampler = Sampler::new(
         num(&["--temp"], 0.0)? as f32,
         num(&["--top-k"], 40.0)? as usize,
@@ -250,8 +364,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let t0 = Instant::now();
-    let model = source.load()?;
+    let mut model = source.load()?;
     let loaded = t0.elapsed();
+    let factor = num(&["--rope-scale"], 1.0)? as f32;
+    let trained = flag(&["--rope-orig-ctx"]).map(|v| v.parse()).transpose()?;
+    if !(factor.is_finite() && factor >= 1.0) || trained == Some(0) {
+        return Err("--rope-scale must be 1 or more, and --rope-orig-ctx positive".into());
+    }
+    let length = num(&["-c"], (ids.len() + n) as f64)? as usize;
+    if let Some(kind) = flag(&["--rope-scaling"]) {
+        model.config.scale_rope(match kind.as_str() {
+            "none" => RopeScaling::None,
+            "linear" => RopeScaling::Linear(factor),
+            "yarn" => RopeScaling::Yarn { factor, trained },
+            "ntk" => RopeScaling::Ntk {
+                factor,
+                trained,
+                length,
+            },
+            other => return Err(format!("rope scaling {other}").into()),
+        });
+        let trained = trained.unwrap_or(model.config.context);
+        model.config.context = model.config.context.max((trained as f32 * factor) as usize);
+    }
+    let model = model;
     let mut session = model.session(cache);
     if command == "margin" {
         let text = flag(&["--ref"]).ok_or("margin needs --ref TEXT, the reference continuation")?;
@@ -263,30 +399,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         setup.run(|| logprobs(&model, &mut session, &tokenizer, &ids, &text, k));
         return Ok(());
     }
+    if command == "chat" {
+        let template = source.template()?;
+        let mut talk = Chat::new(&model, &tokenizer, &template, session);
+        talk.vars = vars;
+        if let Some(system) = flag(&["--system"]) {
+            talk.push("system", &system);
+        }
+        return setup.run(|| chat(&mut talk, &tokenizer, &mut sampler, n, given));
+    }
     session.reserve(ids.len() + n);
     if !has("--no-display-prompt") {
         print!("{prompt}");
         std::io::stdout().flush()?;
     }
-    // Tokens can end in the middle of a character: print whole characters only.
-    let mut pending = Vec::new();
+    let mut printer = Printer::default();
     let mut first = None;
     let t1 = Instant::now();
     let out = setup.run(|| {
         generate(&model, &mut session, &tokenizer, &mut sampler, &ids, n, |id| {
             first.get_or_insert_with(|| t1.elapsed());
-            pending.extend(tokenizer.bytes(id, false));
-            let valid = match std::str::from_utf8(&pending) {
-                Ok(_) => pending.len(),
-                Err(e) if e.error_len().is_none() => e.valid_up_to(),
-                Err(_) => pending.len(),
-            };
-            print!("{}", String::from_utf8_lossy(&pending[..valid]));
-            let _ = std::io::stdout().flush();
-            pending.drain(..valid);
+            printer.push(&tokenizer.bytes(id, false));
         })
     });
-    println!("{}", String::from_utf8_lossy(&pending));
+    printer.end();
     let total = t1.elapsed();
     let first = first.unwrap_or(total);
     let rest = out.len().saturating_sub(1).max(1);

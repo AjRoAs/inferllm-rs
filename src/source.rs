@@ -4,7 +4,7 @@
 //! Inside, both look like GGUF: the weights take its names and the JSON files become its metadata,
 //! so the rest of the crate knows only one format.
 
-use crate::{Config, Model, Tokenizer};
+use crate::{Config, Model, Template, Tokenizer};
 use forja::io::gguf::{self, Value};
 use forja::io::{Remap, Storage, Weight, Weights};
 use forja::{DType, Device, Error, Result, Setup, Tensor};
@@ -203,6 +203,11 @@ impl Source {
 
     pub fn tokenizer(&self) -> Result<Tokenizer> {
         Tokenizer::from_metadata(&self.metadata)
+    }
+
+    /// The chat template.
+    pub fn template(&self) -> Result<Template> {
+        Template::from_metadata(&self.metadata, &self.tokenizer()?)
     }
 
     /// Reads the weights.

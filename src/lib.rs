@@ -3,16 +3,21 @@
 //! forja provides the generic parts (reading weights, rotary tables, key/value cache, grouped-query
 //! attention); this crate adds what only language models need.
 
+pub mod chat;
+mod jinja;
 pub mod model;
 pub mod quantize;
 pub mod sample;
 pub mod source;
+pub mod template;
 pub mod text;
 pub mod tokenizer;
 
-pub use model::{Config, Model, Session};
+pub use chat::Chat;
+pub use model::{Config, Model, RopeScaling, Session};
 pub use sample::Sampler;
 pub use source::Source;
+pub use template::Template;
 pub use tokenizer::Tokenizer;
 
 /// Generates up to `max` tokens after `prompt`, stopping at an end token, and calls `each` with

@@ -1,0 +1,152 @@
+use super::*;
+use serde_json::json;
+use std::time::Instant;
+
+fn render(source: &str) -> Result<String> {
+    let t = Template::new(source, vec![("bos_token", "<s>".into())])?;
+    let messages = json!([{"role": "user", "content": "hi"}]);
+    t.render(&messages, &Map::new(), true)
+}
+
+/// Written by scripts/gen_jinja_cases.py: `[source, what Jinja2 prints]`, with the settings of
+/// transformers.
+#[test]
+fn renders_as_jinja2() {
+    let cases: Vec<(String, String)> =
+        serde_json::from_str(include_str!("../../tests/data/jinja.json")).unwrap();
+    assert!(cases.len() > 100);
+    let mut wrong = Vec::new();
+    for (source, want) in cases {
+        let got = render(&source).unwrap_or_else(|e| e.to_string());
+        if got != want {
+            wrong.push(format!("{source:?}\n  got  {got:?}\n  want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn errors_name_the_line() {
+    let e = render("a\nb\n{% if true %}\n{{ raise_exception('no system role') }}{% endif %}");
+    let e = e.unwrap_err().to_string();
+    assert!(e.contains("line 4: no system role"), "{e}");
+    for bad in [
+        "{% if %}",
+        "{% if x %}",
+        "{{ x",
+        "{{ 'a }}",
+        "{# a",
+        "{% endif %}",
+        "{{ missing.name }}",
+        "{{ 1 / 0 }}",
+        "{{ 1 % 0 }}",
+        "{{ [].append(1) }}",
+        "{{ 'a' + 1 }}",
+        "{{ 9223372036854775807 + 1 }}",
+        "{{ (-9223372036854775807 - 1) // -1 }}",
+        "{{ (-9223372036854775807 - 1) % -1 }}",
+        "{{ '%s' % () }}",
+    ] {
+        assert!(render(bad).is_err(), "{bad:?}");
+    }
+    let year = render("{{ strftime_now('%Y') }}").unwrap();
+    assert!(year.starts_with("20"), "{year}");
+}
+
+/// None of these may hang, fill the memory, overflow the stack or read anything outside.
+#[test]
+fn hostile_templates_fail() {
+    // A list with 2^60 elements in 60 steps.
+    let twice = |last: &str| {
+        format!(
+            "{{% set ns = namespace(x=[1]) %}}{{% for i in range(60) %}}\
+             {{% set ns.x = [ns.x, ns.x] %}}{{% endfor %}}{last}"
+        )
+    };
+    let grow = |step: &str| {
+        format!(
+            "{{% set ns = namespace(x='aaaaaaaa') %}}{{% for i in range(99) %}}\
+             {{% set ns.x = {step} %}}{{% endfor %}}{{{{ ns.x | length }}}}"
+        )
+    };
+    let mut all: Vec<String> = [
+        "{{ ns.x }}",
+        "{{ ns.x | tojson }}",
+        "{{ ns.x ~ '' }}",
+        "{{ ns.x | string }}",
+        "{{ ns.x | join }}",
+        "{{ '%s' % (ns.x,) }}",
+        "{{ '{}'.format(ns.x) }}",
+        "{% set a = ns.x %}{% set ns.x = [1] %}{% for i in range(60) %}\
+         {% set ns.x = [ns.x, ns.x] %}{% endfor %}{{ a == ns.x }}",
+        "{{ ns.x | list | unique }}",
+        "{{ ns.x is eq ns.x }}",
+        "{{ ns.x in [ns.x] }}",
+        "{{ [ns.x, ns.x] | sort }}",
+        "{{ {'a': ns.x} | dictsort(by='value') }}",
+        "{{ [ns.x].index(ns.x) }}",
+        "{{ ns.x | replace('1', '2') }}",
+    ]
+    .map(twice)
+    .to_vec();
+    all.extend(
+        [
+            "ns.x ~ ns.x",
+            "ns.x + ns.x",
+            "ns.x * 9",
+            "ns.x.replace('a', 'aaaaaaaa')",
+            "ns.x | replace('', ns.x)",
+            "'{0}{0}'.format(ns.x)",
+            "'%s%s' % (ns.x, ns.x)",
+            "ns.x | indent(1000, true) | replace(' ', '\\n')",
+            "ns.x.join([ns.x, ns.x, ns.x])",
+            "ns.x | list | join(ns.x)",
+            "ns.x | tojson | tojson",
+        ]
+        .map(grow),
+    );
+    let around =
+        |open: &str, middle: &str, close: &str| open.repeat(90000) + middle + &close.repeat(90000);
+    let spin = "{% for a in range(9999) %}{% for b in range(9999) %}{% for c in range(9999) %}";
+    all.push(format!("{spin}{}", "{% endfor %}".repeat(3)));
+    all.push(format!("{{{{ {} }}}}", around("(", "1", ")")));
+    all.push(format!("{{{{ {} }}}}", around("[", "1", "]")));
+    all.push(format!("{{{{ {} }}}}", around("1+", "1", "")));
+    all.push(format!("{{{{ {} }}}}", around("-", "1", "")));
+    all.push(format!("{{{{ {} }}}}", around("not ", "1", "")));
+    all.push(format!("{{{{ {} }}}}", around("", "x", "|e")));
+    all.push(format!("{{{{ {} }}}}", around("", "x", ".y")));
+    all.push(format!("{{% set {} = 1 %}}", around("(", "a", ")")));
+    all.push(around("{% if 1 %}", "", "{% endif %}"));
+    all.extend(
+        [
+            "{% set ns = namespace(x=[1]) %}{% for i in range(90000) %}\
+             {% set ns.x = [ns.x] %}{% endfor %}",
+            "{% set ns = namespace() %}{% set ns.x = ns %}",
+            "{% set ns = namespace() %}{% set ns.x = [ns] %}",
+            "{% macro f(x) %}{{ f(x) }}{% endmacro %}{{ f(1) }}",
+            "{% macro f(x) %}{{ [[[(1 + f(x))]]] }}{% endmacro %}{{ f(1) }}",
+            "{% macro f(x) %}{{ f(x) }}{{ f(x) }}{% endmacro %}{{ f(1) }}",
+            "{{ range(1000000000) | length }}",
+            "{{ range(-9223372036854775807, 9223372036854775807) | length }}",
+            "{{ 'a' * 9999999999 }}",
+            "{{ [1] * 9999999999 }}",
+            "{{ 'a' * 9223372036854775807 }}",
+            "{{ '%9999999999d' % 1 }}{{ strftime_now('%99999999999d') }}",
+            "{% include '/etc/passwd' %}",
+            "{% import '/etc/passwd' as x %}",
+            "{% extends '/etc/passwd' %}",
+            "{{ ''.__class__.__mro__ }}",
+            "{{ range.__globals__['os'] }}",
+            "{{ open('/etc/passwd') }}",
+        ]
+        .map(String::from),
+    );
+    for source in all {
+        let start = Instant::now();
+        let shown: String = source.chars().take(200).collect();
+        assert!(render(&source).is_err(), "{shown}");
+        let took = start.elapsed().as_secs();
+        assert!(took < 10, "{shown}: {took} s");
+    }
+}

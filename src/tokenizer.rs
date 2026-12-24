@@ -1,15 +1,37 @@
-//! Byte-level BPE tokenizer read from a GGUF file (`tokenizer.ggml.model = gpt2`), as llama.cpp
-//! runs it: special tokens first, then the pre-tokenizer split, then merges by rank.
+//! Tokenizers read from a GGUF file, as llama.cpp runs them. Special tokens come out first; the
+//! text between them goes through byte-level BPE (`tokenizer.ggml.model = gpt2`: the pre-tokenizer
+//! split, then merges by rank) or SentencePiece ([`spm`], `tokenizer.ggml.model = llama`).
+
+mod spm;
 
 use crate::source::Metadata;
 use forja::io::gguf::{Gguf, Value};
-use std::collections::HashMap;
-use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+use std::collections::{HashMap, HashSet};
+use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
 /// Token types of GGUF's `tokenizer.ggml.token_type`.
 const UNKNOWN: i32 = 2;
 const CONTROL: i32 = 3;
 const USER_DEFINED: i32 = 4;
+const BYTE: i32 = 6;
+
+/// Tokens that end a text whatever the file says, as in llama.cpp.
+const ENDS: [&str; 14] = [
+    "<|eot_id|>",
+    "<|im_end|>",
+    "<|end|>",
+    "<end_of_turn>",
+    "<|endoftext|>",
+    "</s>",
+    "<|eom_id|>",
+    "<EOT>",
+    "_<EOT>",
+    "[EOT]",
+    "[EOS]",
+    "<|end_of_text|>",
+    "<end_of_utterance>",
+    "<eos>",
+];
 
 /// How text is cut into words before merging: llama.cpp's `tokenizer.ggml.pre`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -18,22 +40,43 @@ enum Split {
     Qwen2,
     /// `llama3` / `llama-bpe`: numbers in groups of up to three digits.
     Llama3,
+    /// `tekken` (Mistral since Nemo): words also end where lower case turns into upper case.
+    Tekken,
+}
+
+enum Kind {
+    Bpe {
+        ranks: HashMap<(String, String), usize>,
+        split: Split,
+        byte_char: Box<[char; 256]>,
+        char_byte: HashMap<char, u8>,
+    },
+    Spm {
+        scores: Vec<f32>,
+        /// Puts a space before the text and after every special token.
+        prefix: bool,
+    },
 }
 
 pub struct Tokenizer {
     tokens: Vec<String>,
     types: Vec<i32>,
     ids: HashMap<String, u32>,
-    ranks: HashMap<(String, String), usize>,
+    kind: Kind,
     /// Special tokens matched in raw text, longest first.
     special: Vec<u32>,
-    split: Split,
+    ends: HashSet<u32>,
     pub bos: Option<u32>,
     pub eos: Option<u32>,
     /// Whether [`Tokenizer::encode`] puts `bos` first.
     pub add_bos: bool,
-    byte_char: [char; 256],
-    char_byte: HashMap<char, u8>,
+}
+
+/// A stretch of the text while the special tokens are taken out of it.
+#[derive(Clone, Copy)]
+enum Piece<'a> {
+    Text(&'a str),
+    Token(u32),
 }
 
 fn err(m: impl std::fmt::Display) -> forja::Error {
@@ -69,20 +112,6 @@ impl Tokenizer {
             .get("tokenizer.ggml.model")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if model != "gpt2" {
-            return Err(err(format!(
-                "model {model:?} is not supported, only gpt2 (byte-level BPE)"
-            )));
-        }
-        let pre = g
-            .get("tokenizer.ggml.pre")
-            .and_then(Value::as_str)
-            .unwrap_or("default");
-        let split = match pre {
-            "qwen2" | "deepseek-r1-qwen" => Split::Qwen2,
-            "llama3" | "llama-bpe" | "llama-v3" | "smaug-bpe" => Split::Llama3,
-            other => return Err(err(format!("pre-tokenizer {other:?} is not supported"))),
-        };
         let strings = |key: &str| -> forja::Result<Vec<String>> {
             let a = g
                 .get(key)
@@ -97,22 +126,80 @@ impl Tokenizer {
                 .collect()
         };
         let tokens = strings("tokenizer.ggml.tokens")?;
-        let types: Vec<i32> = match g.get("tokenizer.ggml.token_type").and_then(Value::as_array) {
+        let mut types: Vec<i32> = match g.get("tokenizer.ggml.token_type").and_then(Value::as_array)
+        {
             Some(a) => a.iter().map(|v| v.as_i64().unwrap_or(1) as i32).collect(),
             None => vec![1; tokens.len()],
         };
-        let mut ranks = HashMap::new();
-        for (rank, m) in strings("tokenizer.ggml.merges")?.into_iter().enumerate() {
-            let (a, b) = m
-                .split_once(' ')
-                .ok_or_else(|| err(format!("merge {m:?}")))?;
-            ranks.insert((a.to_string(), b.to_string()), rank);
+        if types.len() < tokens.len() {
+            return Err(err("fewer token types than tokens"));
         }
+        let flag = |key: &str| g.get(key).and_then(Value::as_bool);
+        let id = |key: &str| {
+            let id = g.get(key).and_then(Value::as_u64)?;
+            (id < tokens.len() as u64).then_some(id as u32)
+        };
+        let (kind, default_bos, default_eos, add_bos) = match model {
+            "gpt2" => {
+                let pre = g
+                    .get("tokenizer.ggml.pre")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default");
+                let split = match pre {
+                    "qwen2" | "deepseek-r1-qwen" => Split::Qwen2,
+                    "llama3" | "llama-bpe" | "llama-v3" | "smaug-bpe" => Split::Llama3,
+                    "tekken" | "pixtral" => Split::Tekken,
+                    other => return Err(err(format!("pre-tokenizer {other:?} is not supported"))),
+                };
+                let mut ranks = HashMap::new();
+                for (rank, m) in strings("tokenizer.ggml.merges")?.into_iter().enumerate() {
+                    let (a, b) = m
+                        .split_once(' ')
+                        .ok_or_else(|| err(format!("merge {m:?}")))?;
+                    ranks.insert((a.to_string(), b.to_string()), rank);
+                }
+                let byte_char = Box::new(byte_chars());
+                let pairs = byte_char.iter().enumerate();
+                let kind = Kind::Bpe {
+                    ranks,
+                    split,
+                    char_byte: pairs.map(|(b, &c)| (c, b as u8)).collect(),
+                    byte_char,
+                };
+                // llama.cpp's default when the file does not say: these start with a BOS token.
+                (kind, None, None, split != Split::Qwen2)
+            }
+            "llama" => {
+                let scores = g.get("tokenizer.ggml.scores").and_then(Value::as_array);
+                let scores = scores.ok_or_else(|| err("no tokenizer.ggml.scores"))?;
+                let score = |v: &Value| v.as_f64().unwrap_or(0.0) as f32;
+                let scores: Vec<f32> = scores.iter().map(score).collect();
+                if scores.len() < tokens.len() {
+                    return Err(err("fewer scores than tokens"));
+                }
+                let prefix = flag("tokenizer.ggml.add_space_prefix").unwrap_or(true);
+                (Kind::Spm { scores, prefix }, Some(1), Some(2), true)
+            }
+            other => {
+                return Err(err(format!(
+                    "model {other:?} is not supported, only gpt2 (byte-level BPE) and llama \
+                     (SentencePiece)"
+                )));
+            }
+        };
+        let bos = id("tokenizer.ggml.bos_token_id").or(default_bos);
+        let eos = id("tokenizer.ggml.eos_token_id").or(default_eos);
         let ids: HashMap<String, u32> = tokens
             .iter()
             .enumerate()
             .map(|(i, t)| (t.clone(), i as u32))
             .collect();
+        // llama.cpp makes these control tokens even where the file says otherwise, as Gemma's and
+        // Qwen's do of `</s>`.
+        let named: Vec<u32> = ENDS.iter().filter_map(|&t| ids.get(t).copied()).collect();
+        for &id in &named {
+            types[id as usize] = CONTROL;
+        }
         let mut special: Vec<u32> = (0..tokens.len() as u32)
             .filter(|&i| {
                 matches!(types[i as usize], UNKNOWN | CONTROL | USER_DEFINED)
@@ -120,28 +207,21 @@ impl Tokenizer {
             })
             .collect();
         special.sort_by_key(|&i| std::cmp::Reverse(tokens[i as usize].len()));
-        let id = |key: &str| g.get(key).and_then(Value::as_u64).map(|v| v as u32);
-        let byte_char = byte_chars();
+        let turns = ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"];
+        let ends = named
+            .into_iter()
+            .chain(eos)
+            .chain(turns.into_iter().filter_map(id));
         Ok(Tokenizer {
+            ends: ends.collect(),
             special,
-            split,
-            bos: id("tokenizer.ggml.bos_token_id"),
-            eos: id("tokenizer.ggml.eos_token_id"),
-            // llama.cpp's default when the file does not say: LLaMA 3 starts with its BOS token.
-            add_bos: g
-                .get("tokenizer.ggml.add_bos_token")
-                .and_then(Value::as_bool)
-                .unwrap_or(split == Split::Llama3),
-            char_byte: byte_char
-                .iter()
-                .enumerate()
-                .map(|(b, &c)| (c, b as u8))
-                .collect(),
-            byte_char,
+            kind,
+            bos,
+            eos,
+            add_bos: flag("tokenizer.ggml.add_bos_token").unwrap_or(add_bos),
             tokens,
             types,
             ids,
-            ranks,
         })
     }
 
@@ -151,15 +231,10 @@ impl Tokenizer {
     pub fn token(&self, id: u32) -> &str {
         &self.tokens[id as usize]
     }
-    /// Whether generating this token ends the text: the end-of-sequence token or another control
-    /// token marked as an end, such as `<|im_end|>` or `<|endoftext|>`.
+    /// Whether generating this token ends the text: the end-of-sequence token or one that ends a
+    /// turn, such as `<|im_end|>` or `<end_of_turn>`.
     pub fn is_end(&self, id: u32) -> bool {
-        Some(id) == self.eos
-            || (self.types[id as usize] == CONTROL
-                && matches!(
-                    self.token(id),
-                    "<|endoftext|>" | "<|im_end|>" | "<|eot_id|>" | "<|eom_id|>" | "<|end_of_text|>"
-                ))
+        self.ends.contains(&id)
     }
 
     /// Token ids of `text`. With `parse_special`, control tokens written in the text become their
@@ -175,36 +250,84 @@ impl Tokenizer {
     /// [`Tokenizer::encode`] without the BOS token, for text that continues other text.
     pub fn encode_raw(&self, text: &str, parse_special: bool) -> Vec<u32> {
         let mut out = Vec::new();
-        let mut rest = text;
-        while !rest.is_empty() {
-            // The earliest special token, the longest one where several start at the same place.
-            let mut found: Option<(usize, u32)> = None;
-            for &id in &self.special {
-                if !parse_special && self.types[id as usize] != USER_DEFINED {
-                    continue;
+        let mut after_special = true;
+        for piece in self.pieces(text, parse_special) {
+            match (piece, &self.kind) {
+                (Piece::Token(id), _) => out.push(id),
+                (Piece::Text(text), Kind::Bpe { split, .. }) => {
+                    for word in words(text, *split) {
+                        self.bpe(word, &mut out);
+                    }
                 }
-                if let Some(p) = rest.find(self.token(id))
-                    && found.is_none_or(|(q, _)| p < q)
-                {
-                    found = Some((p, id));
+                (Piece::Text(text), Kind::Spm { scores, prefix }) => {
+                    let mut spaced = text.replace(' ', spm::SPACE);
+                    if *prefix && after_special {
+                        spaced.insert_str(0, spm::SPACE);
+                    }
+                    let byte = |b: u8| {
+                        let id = self.ids.get(&format!("<0x{b:02X}>"));
+                        id.or_else(|| self.ids.get("<unk>")).copied()
+                    };
+                    spm::encode(&spaced, &self.ids, scores, byte, &mut out);
                 }
             }
-            let (plain, special) = match found {
-                Some((p, id)) => (&rest[..p], Some(id)),
-                None => (rest, None),
-            };
-            for word in words(plain, self.split) {
-                self.bpe(word, &mut out);
-            }
-            match special {
-                Some(id) => {
-                    out.push(id);
-                    rest = &rest[plain.len() + self.token(id).len()..];
-                }
-                None => break,
-            }
+            after_special = matches!(piece, Piece::Token(_));
         }
         out
+    }
+
+    /// The ids of a rendered chat template. Most templates write the BOS token themselves; it is
+    /// added to the others when the file asks for it.
+    pub fn encode_chat(&self, text: &str) -> Vec<u32> {
+        let mut ids = self.encode_raw(text, true);
+        if let Some(bos) = self.bos.filter(|_| self.add_bos)
+            && ids.first() != Some(&bos)
+        {
+            ids.insert(0, bos);
+        }
+        ids
+    }
+
+    /// The special tokens under the names that chat templates give them.
+    pub fn named_tokens(&self, g: &Metadata) -> Vec<(&'static str, String)> {
+        let id = |key: &str| {
+            let id = g.get(&format!("tokenizer.ggml.{key}_token_id"));
+            id.and_then(Value::as_u64).map(|id| id as u32)
+        };
+        let named = [
+            ("bos_token", self.bos),
+            ("eos_token", self.eos),
+            ("unk_token", id("unknown")),
+            ("pad_token", id("padding")),
+        ];
+        let text = |id: u32| self.tokens.get(id as usize).cloned();
+        let known = named.into_iter();
+        known.filter_map(|(n, id)| Some((n, text(id?)?))).collect()
+    }
+
+    /// Takes the special tokens out of `text`, the longest ones first wherever they are, as
+    /// llama.cpp does.
+    fn pieces<'a>(&self, text: &'a str, parse_special: bool) -> Vec<Piece<'a>> {
+        let mut pieces = vec![Piece::Text(text)];
+        for &id in &self.special {
+            let token = self.token(id);
+            if (!parse_special && self.types[id as usize] != USER_DEFINED) || !text.contains(token)
+            {
+                continue;
+            }
+            let cut = |piece: Piece<'a>| -> Vec<Piece<'a>> {
+                let Piece::Text(text) = piece else {
+                    return vec![piece];
+                };
+                let texts = text.split(token).enumerate();
+                let all = texts
+                    .flat_map(|(i, t)| [(i > 0).then_some(Piece::Token(id)), Some(Piece::Text(t))]);
+                all.flatten().collect()
+            };
+            pieces = pieces.into_iter().flat_map(cut).collect();
+        }
+        pieces.retain(|p| !matches!(p, Piece::Text("")));
+        pieces
     }
 }
 
@@ -223,15 +346,17 @@ fn words(text: &str, split: Split) -> Vec<&str> {
     };
     let space = |c: Option<char>| c.is_some_and(char::is_whitespace);
     let newline = |c: Option<char>| matches!(c, Some('\r' | '\n'));
-    let max_digits = if split == Split::Qwen2 { 1 } else { 3 };
+    let max_digits = if split == Split::Llama3 { 3 } else { 1 };
     let mut words = Vec::new();
     let mut i = 0;
     while i < n {
         let start = i;
         let c = at(i);
         let lower = |k: usize| at(i + k).map(|c| c.to_ascii_lowercase());
-        // Contractions.
-        if c == Some('\'') {
+        if split == Split::Tekken {
+            i = tekken_word(&chars, i).unwrap_or(i);
+        } else if c == Some('\'') {
+            // Contractions.
             let len = match (lower(1), lower(2)) {
                 (Some('r'), Some('e')) | (Some('v'), Some('e')) | (Some('l'), Some('l')) => 3,
                 (Some('s' | 't' | 'm' | 'd'), _) => 2,
@@ -242,7 +367,8 @@ fn words(text: &str, split: Split) -> Vec<&str> {
             }
         }
         if i == start {
-            if letter(c) || (!newline(c) && !letter(c) && !number(c) && letter(at(i + 1))) {
+            let word = letter(c) || (!newline(c) && !number(c) && letter(at(i + 1)));
+            if split != Split::Tekken && word {
                 i += 1;
                 while letter(at(i)) {
                     i += 1;
@@ -259,7 +385,7 @@ fn words(text: &str, split: Split) -> Vec<&str> {
                     while other(at(i)) {
                         i += 1;
                     }
-                    while newline(at(i)) {
+                    while newline(at(i)) || (split == Split::Tekken && at(i) == Some('/')) {
                         i += 1;
                     }
                 } else {
@@ -287,12 +413,70 @@ fn words(text: &str, split: Split) -> Vec<&str> {
     words
 }
 
+/// Where the word that starts at `i` ends, by the first two choices of tekken's regex:
+/// `[^\r\n\p{L}\p{N}]?U*L+|[^\r\n\p{L}\p{N}]?U+L*`, with `U` `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]` and
+/// `L` `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`.
+fn tekken_word(chars: &[(usize, char)], i: usize) -> Option<usize> {
+    use GeneralCategory as G;
+    // Letters without case and marks belong to both classes.
+    let class = |k: usize| -> (bool, bool) {
+        let Some(&(_, c)) = chars.get(k) else {
+            return (false, false);
+        };
+        match c.general_category() {
+            G::UppercaseLetter | G::TitlecaseLetter => (true, false),
+            G::LowercaseLetter => (false, true),
+            G::ModifierLetter | G::OtherLetter => (true, true),
+            _ => {
+                let mark = c.general_category_group() == GeneralCategoryGroup::Mark;
+                (mark, mark)
+            }
+        }
+    };
+    let run = |mut k: usize, of: &dyn Fn((bool, bool)) -> bool| {
+        while of(class(k)) {
+            k += 1;
+        }
+        k
+    };
+    let first = chars[i].1;
+    let group = first.general_category_group();
+    let prefix = !matches!(first, '\r' | '\n')
+        && !matches!(
+            group,
+            GeneralCategoryGroup::Letter | GeneralCategoryGroup::Number
+        );
+    // With the optional first character, then without it.
+    let starts = || [prefix.then_some(i + 1), Some(i)].into_iter().flatten();
+    for start in starts() {
+        let upper = run(start, &|c| c.0);
+        if class(upper).1 {
+            return Some(run(upper, &|c| c.1));
+        }
+        // The upper case run gives characters back until one can be the lower case part.
+        if let Some(k) = (start..upper).rev().find(|&k| class(k).1) {
+            return Some(k + 1);
+        }
+    }
+    let upper = |start| Some(run(start, &|c| c.0)).filter(|&end| end > start);
+    starts().find_map(upper).map(|end| run(end, &|c| c.1))
+}
+
 impl Tokenizer {
     /// Merges one word and appends its ids.
     fn bpe(&self, word: &str, out: &mut Vec<u32>) {
-        let mapped: String = word.bytes().map(|b| self.byte_char[b as usize]).collect();
-        // LLaMA 3 takes a word that is in the vocabulary as it is, without merging.
-        if self.split == Split::Llama3
+        let Kind::Bpe {
+            ranks,
+            split,
+            byte_char,
+            ..
+        } = &self.kind
+        else {
+            unreachable!("only byte-level BPE merges words")
+        };
+        let mapped: String = word.bytes().map(|b| byte_char[b as usize]).collect();
+        // These take a word that is in the vocabulary as it is, without merging.
+        if *split != Split::Qwen2
             && let Some(&id) = self.ids.get(&mapped)
         {
             out.push(id);
@@ -302,7 +486,7 @@ impl Tokenizer {
         loop {
             let best = (0..parts.len().saturating_sub(1))
                 .filter_map(|i| {
-                    self.ranks
+                    ranks
                         .get(&(parts[i].clone(), parts[i + 1].clone()))
                         .map(|&r| (r, i))
                 })
@@ -335,10 +519,14 @@ impl Tokenizer {
                 }
             }
             USER_DEFINED => text.as_bytes().to_vec(),
-            _ => text
-                .chars()
-                .filter_map(|c| self.char_byte.get(&c).copied())
-                .collect(),
+            BYTE => spm::byte_of(text).into_iter().collect(),
+            _ => match &self.kind {
+                Kind::Bpe { char_byte, .. } => {
+                    let bytes = text.chars().filter_map(|c| char_byte.get(&c).copied());
+                    bytes.collect()
+                }
+                Kind::Spm { .. } => text.replace(spm::SPACE, " ").into_bytes(),
+            },
         }
     }
 
@@ -488,6 +676,112 @@ mod tests {
             Split::Llama3,
             "trailing space ",
             &["trailing", " space", " "],
+        ),
+        (
+            Split::Tekken,
+            "Hello world's end, I'M here; they'LL see",
+            &[
+                "Hello", " world", "'s", " end", ",", " I", "'M", " here", ";", " they", "'LL",
+                " see",
+            ],
+        ),
+        (
+            Split::Tekken,
+            "1234567 numbers 3.14159 and 2026-12-22",
+            &[
+                "1", "2", "3", "4", "5", "6", "7", " numbers", " ", "3", ".", "1", "4", "1", "5",
+                "9", " and", " ", "2", "0", "2", "6", "-", "1", "2", "-", "2", "2",
+            ],
+        ),
+        (
+            Split::Tekken,
+            "  leading spaces\n\n  and   inner   gaps  ",
+            &[
+                " ", " leading", " spaces", "\n\n", " ", " and", "  ", " inner", "  ", " gaps",
+                "  ",
+            ],
+        ),
+        (
+            Split::Tekken,
+            "tabs\tand\r\nwindows\r\n\r\nlines \n",
+            &[
+                "tabs", "\tand", "\r\n", "windows", "\r\n\r\n", "lines", " \n",
+            ],
+        ),
+        (
+            Split::Tekken,
+            "¿Qué tal? ¡Ñandú! café naïve",
+            &["¿Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"],
+        ),
+        (
+            Split::Tekken,
+            "日本語のテキスト、句読点。",
+            &["日本語のテキスト", "、句読点", "。"],
+        ),
+        (
+            Split::Tekken,
+            "emoji 🦀🔥 mixed!!! ... ---",
+            &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"],
+        ),
+        (
+            Split::Tekken,
+            "a\n\n\nb \t\n c",
+            &["a", "\n\n\n", "b", " \t\n", " c"],
+        ),
+        (
+            Split::Tekken,
+            "x'y 'tis 'Re 'vE",
+            &["x", "'y", " '", "tis", " '", "Re", " '", "v", "E"],
+        ),
+        (
+            Split::Tekken,
+            "Ⅻ ½ ٣ numbers",
+            &["Ⅻ", " ", "½", " ", "٣", " numbers"],
+        ),
+        (Split::Tekken, "   ", &["   "]),
+        (
+            Split::Tekken,
+            "trailing space ",
+            &["trailing", " space", " "],
+        ),
+        (
+            Split::Tekken,
+            "camelCase HTTPServer parseJSONFast ABC aB Ab",
+            &[
+                "camel",
+                "Case",
+                " HTTPServer",
+                " parse",
+                "JSONFast",
+                " ABC",
+                " a",
+                "B",
+                " Ab",
+            ],
+        ),
+        (
+            Split::Tekken,
+            "AB日C 日AB ʰAB ABʰ ǅx",
+            &["AB日", "C", " 日", "AB", " ʰ", "AB", " ABʰ", " ǅx"],
+        ),
+        (
+            Split::Tekken,
+            "e\u{301}te\u{301} \u{301}A \u{301}\u{301}b A\u{301}B",
+            &[
+                "e\u{301}te\u{301}",
+                " \u{301}",
+                "A",
+                " \u{301}\u{301}b",
+                " A\u{301}",
+                "B",
+            ],
+        ),
+        (
+            Split::Tekken,
+            "https://a.b/c//d\n/e //\r\n/",
+            &[
+                "https", "://", "a", ".b", "/c", "//", "d", "\n", "/e", " //\r\n/",
+            ],
         ),
     ];
 

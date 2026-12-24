@@ -1,0 +1,79 @@
+//! Chat templates: the Jinja text of `tokenizer.chat_template`, rendered as transformers'
+//! `apply_chat_template` does. [`crate::jinja`] says how a template that cannot be trusted is
+//! contained.
+
+use crate::Tokenizer;
+use crate::jinja::Jinja;
+use crate::source::Metadata;
+use forja::io::gguf::Value as Meta;
+use forja::{Error, Result};
+use serde_json::{Map, Value as Json};
+
+pub struct Template {
+    jinja: Jinja,
+    /// Texts of the special tokens, by the names templates use.
+    tokens: Vec<(&'static str, String)>,
+}
+
+fn err(m: impl std::fmt::Display) -> Error {
+    Error::Format(format!("chat template: {m}"))
+}
+
+impl Template {
+    /// The template of a model: see [`crate::Source::template`].
+    pub fn from_metadata(g: &Metadata, tokenizer: &Tokenizer) -> Result<Template> {
+        let source = g.get("tokenizer.chat_template").and_then(Meta::as_str);
+        let source = source.ok_or_else(|| err("the model has none"))?;
+        Template::new(source, tokenizer.named_tokens(g))
+    }
+
+    /// `tokens` are the values of names such as `bos_token`.
+    pub fn new(source: &str, tokens: Vec<(&'static str, String)>) -> Result<Template> {
+        let jinja = Jinja::new(source).map_err(err)?;
+        Ok(Template { jinja, tokens })
+    }
+
+    /// The text of a conversation: a list of objects with `role` and `content`. `extra` adds or
+    /// replaces variables, such as `enable_thinking` or `tools`. With `answer`, the text ends where
+    /// the assistant starts to write.
+    pub fn render(
+        &self,
+        messages: &Json,
+        extra: &Map<String, Json>,
+        answer: bool,
+    ) -> Result<String> {
+        let mut vars = Map::new();
+        for (name, text) in &self.tokens {
+            vars.insert(name.to_string(), Json::from(text.as_str()));
+        }
+        vars.insert("tools".into(), Json::Null);
+        vars.insert("documents".into(), Json::Null);
+        vars.extend(extra.clone());
+        let messages = messages
+            .as_array()
+            .ok_or_else(|| err("messages is not a list"))?;
+        let messages = messages.iter().map(plain_message).collect();
+        vars.insert("messages".into(), Json::Array(messages));
+        vars.insert("add_generation_prompt".into(), answer.into());
+        self.jinja.render(&vars).map_err(err)
+    }
+}
+
+/// What transformers does to a message first: fields without a value go away, because many templates
+/// print them, and the reasoning is under each of the names that templates read.
+fn plain_message(message: &Json) -> Json {
+    let Json::Object(fields) = message else {
+        return message.clone();
+    };
+    let mut fields = fields.clone();
+    fields.retain(|_, v| !v.is_null());
+    let names = ["reasoning_content", "thinking", "reasoning"];
+    if let Some(text) = names.iter().find_map(|n| fields.get(*n)).cloned() {
+        fields.entry("thinking").or_insert_with(|| text.clone());
+        fields.insert("reasoning_content".into(), text);
+    }
+    Json::Object(fields)
+}
+
+#[cfg(test)]
+mod tests;

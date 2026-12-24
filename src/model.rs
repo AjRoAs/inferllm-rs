@@ -1,15 +1,36 @@
-//! Decoder-only transformers of the LLaMA family described by GGUF: `llama`, `qwen2` and `qwen3`.
+//! Decoder-only transformers read from GGUF: `llama` (LLaMA and Mistral), `mistral3`, `qwen2`,
+//! `qwen3`, `gemma`, `gemma2` and `gemma3`.
 //!
-//! The graph is llama.cpp's: RMSNorm before attention and before the SwiGLU feed-forward,
-//! rotary positions, grouped-query attention with a cache, optional biases on the projections
-//! (Qwen2) and RMSNorm on each query and key head (Qwen3).
+//! The graph is llama.cpp's: RMSNorm before attention and before a gated feed-forward layer, rotary
+//! positions and grouped-query attention with a cache. What changes from one family to another is
+//! in [`Config`] or in which tensors the file has: biases on the projections (Qwen2), RMSNorm on
+//! each query and key head (Qwen3, Gemma 3), RMSNorm after each block (Gemma 2 and 3).
 
 use crate::source::{Metadata, ROPE_FACTORS};
 use forja::io::gguf::{Gguf, Value};
 use forja::io::{Weight, Weights};
-use forja::nn::{KvCache, Rope};
-use forja::{DType, Error, Result, Tensor};
+use forja::nn::{AttentionOptions, KvCache, Rope, Yarn};
+use forja::{DType, Device, Error, Result, Tensor};
 use std::cell::RefCell;
+
+/// How a model reads more positions than it was trained with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RopeScaling {
+    None,
+    /// Every position divided by this factor.
+    Linear(f32),
+    /// `trained` positions, those of the file if `None`, times `factor`.
+    Yarn {
+        factor: f32,
+        trained: Option<usize>,
+    },
+    /// Dynamic NTK for a sequence of `length` positions.
+    Ntk {
+        factor: f32,
+        trained: Option<usize>,
+        length: usize,
+    },
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -21,7 +42,24 @@ pub struct Config {
     pub head_dim: usize,
     pub eps: f32,
     pub rope: Rope,
+    /// The positions of the layers with a window, where they differ (Gemma 3).
+    pub local_rope: Option<Rope>,
+    /// How far back each layer sees, if not to the start.
+    pub windows: Vec<Option<usize>>,
+    /// What attention scores are multiplied by; `1 / sqrt(head_dim)` if `None`.
+    pub score_scale: Option<f32>,
+    /// `cap * tanh(x / cap)` on the attention scores and on the logits (Gemma 2).
+    pub score_cap: Option<f32>,
+    pub logit_cap: Option<f32>,
+    pub embd_scale: Option<f32>,
+    /// GELU instead of SiLU in the feed-forward layers.
+    pub gelu: bool,
+    /// Queries grow by `1 + beta * ln(1 + floor(position / length))` (Mistral 3).
+    pub query_growth: Option<(f32, usize)>,
     pub context: usize,
+    /// The file's YaRN settings and the weight that corrects their magnitude, if any.
+    yarn: Yarn,
+    yarn_weight: f32,
 }
 
 impl Config {
@@ -36,10 +74,11 @@ impl Config {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let interleaved = match arch.as_str() {
-            // ggml's normal mode: the converter reorders LLaMA's query and key rows for it.
-            "llama" => true,
-            "qwen2" | "qwen3" => false,
+        // Interleaved is ggml's normal mode: the converter reorders the query and key rows for it.
+        let (interleaved, gemma) = match arch.as_str() {
+            "llama" | "mistral3" => (true, false),
+            "qwen2" | "qwen3" => (false, false),
+            "gemma" | "gemma2" | "gemma3" => (false, true),
             other => {
                 return Err(Error::Format(format!(
                     "architecture {other:?} is not supported"
@@ -53,8 +92,25 @@ impl Config {
                 .map(|v| v as usize)
                 .ok_or_else(|| Error::Format(format!("missing {}", key(k))))
         };
-        let (embd, heads) = (int("embedding_length")?, int("attention.head_count")?);
+        if num("expert_count").is_some_and(|n| n > 0.0) {
+            return Err(Error::Format(
+                "mixtures of experts are not supported".into(),
+            ));
+        }
+        // Better no text than a wrong one.
+        let exact = g.get(&key("rope.scaling.yarn_truncate")).and_then(Value::as_bool);
+        if exact == Some(false) || num("rope.scaling.attn_factor").is_some_and(|f| f != 1.0) {
+            return Err(Error::Format(
+                "rope.scaling.attn_factor and yarn_truncate = false are not supported".into(),
+            ));
+        }
+        let (embd, heads, layers) = (
+            int("embedding_length")?,
+            int("attention.head_count")?,
+            int("block_count")?,
+        );
         let head_dim = num("attention.key_length").map_or(embd / heads, |v| v as usize);
+        let context = int("context_length").unwrap_or(4096);
         let mut rope = Rope::new(
             num("rope.dimension_count").map_or(head_dim, |v| v as usize),
             num("rope.freq_base").unwrap_or(10000.0) as f32,
@@ -64,26 +120,114 @@ impl Config {
             let factors = factors.iter().filter_map(Value::as_f64);
             rope.factors = Some(factors.map(|v| v as f32).collect());
         }
-        match g.get(&key("rope.scaling.type")).and_then(Value::as_str) {
-            None | Some("none") => {}
-            Some("linear") => rope.scale = 1.0 / num("rope.scaling.factor").unwrap_or(1.0) as f32,
-            Some(other) => {
-                return Err(Error::Format(format!(
-                    "rope scaling {other:?} is not supported"
-                )));
+        let yarn = Yarn {
+            trained: num("rope.scaling.original_context_length").map_or(context, |v| v as usize),
+            beta_fast: num("rope.scaling.yarn_beta_fast").unwrap_or(32.0) as f32,
+            beta_slow: num("rope.scaling.yarn_beta_slow").unwrap_or(1.0) as f32,
+            extrapolation: num("rope.scaling.yarn_ext_factor").unwrap_or(1.0) as f32,
+            magnitude: num("rope.scaling.yarn_attn_factor").unwrap_or(1.0) as f32,
+        };
+
+        let window = num("attention.sliding_window").map(|w| w as usize);
+        let mut windows = vec![None; layers];
+        if arch == "gemma2" || arch == "gemma3" {
+            let window = window.or((arch == "gemma2").then_some(4096));
+            let window = window.filter(|&w| w > 0);
+            match g.get(&key("attention.sliding_window_pattern")) {
+                Some(Value::Array(each)) => {
+                    for (w, on) in windows.iter_mut().zip(each) {
+                        *w = window.filter(|_| on.as_bool() == Some(true));
+                    }
+                }
+                every => {
+                    // The last layer of every group sees everything.
+                    let default = if arch == "gemma2" { 2 } else { 6 };
+                    let n = every.and_then(Value::as_u64).unwrap_or(default) as usize;
+                    for (i, w) in windows.iter_mut().enumerate() {
+                        *w = window.filter(|_| n == 0 || i % n < n - 1);
+                    }
+                }
             }
         }
-        Ok(Config {
-            layers: int("block_count")?,
+        // The 27B models divide by the size of a head as if they filled the embedding.
+        let wide = matches!((arch.as_str(), layers), ("gemma2", 46) | ("gemma3", 62));
+        let growth = num("attention.temperature_scale").filter(|&b| b != 0.0);
+        let mut config = Config {
+            local_rope: (arch == "gemma3" && window.is_some_and(|w| w > 0)).then(|| Rope {
+                base: num("rope.freq_base_swa").unwrap_or(10000.0) as f32,
+                ..rope.clone()
+            }),
+            windows,
+            score_scale: wide.then(|| 1.0 / ((embd / heads) as f32).sqrt()),
+            score_cap: (arch == "gemma2")
+                .then(|| num("attn_logit_softcapping").unwrap_or(50.0) as f32),
+            logit_cap: num("final_logit_softcapping")
+                .or((arch == "gemma2").then_some(30.0))
+                .filter(|&cap| gemma && cap != 0.0)
+                .map(|cap| cap as f32),
+            embd_scale: gemma.then(|| (embd as f32).sqrt()),
+            gelu: gemma,
+            query_growth: growth.map(|b| (b as f32, yarn.trained)),
+            layers,
             embd,
             heads,
             kv_heads: num("attention.head_count_kv").map_or(heads, |v| v as usize),
             head_dim,
             eps: num("attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32,
             rope,
-            context: int("context_length").unwrap_or(4096),
-            arch,
-        })
+            context,
+            yarn,
+            yarn_weight: num("rope.scaling.yarn_log_multiplier").unwrap_or(0.0) as f32,
+            arch: arch.clone(),
+        };
+        let factor = num("rope.scaling.factor").or_else(|| num("rope.scale_linear"));
+        let factor = factor.filter(|&f| f != 0.0).unwrap_or(1.0) as f32;
+        let scaling = match g.get(&key("rope.scaling.type")).and_then(Value::as_str) {
+            Some("none") => RopeScaling::None,
+            None | Some("linear") => RopeScaling::Linear(factor),
+            Some("yarn") => RopeScaling::Yarn {
+                factor,
+                trained: None,
+            },
+            Some(other) => {
+                return Err(Error::Format(format!(
+                    "rope scaling {other:?} is not supported"
+                )));
+            }
+        };
+        config.scale_rope(scaling);
+        Ok(config)
+    }
+
+    /// Changes how positions are scaled, in place of what the file says. Do it before the first
+    /// token of a session: the keys in a cache keep the positions they were made with. Layers with
+    /// positions of their own keep them.
+    pub fn scale_rope(&mut self, scaling: RopeScaling) {
+        self.rope.scale = 1.0;
+        self.rope.yarn = None;
+        match scaling {
+            RopeScaling::None => {}
+            RopeScaling::Linear(factor) => self.rope.scale = 1.0 / factor,
+            RopeScaling::Yarn { factor, trained } => {
+                let mut yarn = self.yarn;
+                yarn.trained = trained.unwrap_or(yarn.trained);
+                if yarn.extrapolation != 0.0 {
+                    // Without a weight, the denominator is 1.
+                    yarn.magnitude =
+                        Yarn::magnitude(factor, 1.0) / Yarn::magnitude(factor, self.yarn_weight);
+                }
+                self.rope.scale = 1.0 / factor;
+                self.rope.yarn = Some(yarn);
+            }
+            RopeScaling::Ntk {
+                factor,
+                trained,
+                length,
+            } => {
+                let trained = trained.unwrap_or(self.yarn.trained);
+                self.rope = self.rope.clone().with_dynamic_ntk(factor, trained, length);
+            }
+        }
     }
 }
 
@@ -149,10 +293,23 @@ pub(crate) struct Layer {
     pub q_norm: Option<Tensor>,
     pub k_norm: Option<Tensor>,
     pub out: Linear,
+    pub attn_post_norm: Option<Tensor>,
     pub ffn_norm: Tensor,
     pub gate: Linear,
     pub up: Linear,
     pub down: Linear,
+    pub ffn_post_norm: Option<Tensor>,
+    /// How far back it sees: see [`Config::windows`].
+    pub window: Option<usize>,
+}
+
+/// What attention needs to know of the positions of some tokens.
+struct Places {
+    /// Rotary tables, and those of the layers with a window where they differ.
+    global: (Tensor, Tensor),
+    local: Option<(Tensor, Tensor)>,
+    /// See [`Config::query_growth`]; `None` where it is 1.
+    growth: Option<Tensor>,
 }
 
 impl Layer {
@@ -217,9 +374,9 @@ impl Model {
         let t = |name: &str| w.tensor(name);
         let opt = |name: &str| w.find(name);
         let mut layers = Vec::with_capacity(config.layers);
-        for i in 0..config.layers {
+        for (i, &window) in config.windows.iter().enumerate() {
             let p = |s: &str| format!("blk.{i}.{s}");
-            let proj = |s: &str| -> Result<Linear> {
+            let linear = |s: &str| -> Result<Linear> {
                 let name = p(&format!("{s}.weight"));
                 Ok(Linear {
                     weight: w.weight(&name)?,
@@ -229,16 +386,19 @@ impl Model {
             };
             layers.push(Layer {
                 attn_norm: t(&p("attn_norm.weight"))?,
-                q: proj("attn_q")?,
-                k: proj("attn_k")?,
-                v: proj("attn_v")?,
+                q: linear("attn_q")?,
+                k: linear("attn_k")?,
+                v: linear("attn_v")?,
                 q_norm: opt(&p("attn_q_norm.weight"))?,
                 k_norm: opt(&p("attn_k_norm.weight"))?,
-                out: proj("attn_output")?,
+                out: linear("attn_output")?,
+                attn_post_norm: opt(&p("post_attention_norm.weight"))?,
                 ffn_norm: t(&p("ffn_norm.weight"))?,
-                gate: proj("ffn_gate")?,
-                up: proj("ffn_up")?,
-                down: proj("ffn_down")?,
+                gate: linear("ffn_gate")?,
+                up: linear("ffn_up")?,
+                down: linear("ffn_down")?,
+                ffn_post_norm: opt(&p("post_ffw_norm.weight"))?,
+                window,
             });
         }
         let embd = t("token_embd.weight")?;
@@ -281,9 +441,7 @@ impl Model {
     pub fn forward(&self, tokens: &[u32], s: &mut Session) -> Tensor {
         let parts = tokens.chunks(BATCH);
         let last = parts.map(|part| self.layers(part, s)).last().expect("no tokens to run");
-        self.output
-            .forward(&self.norm(&last, &self.norm))
-            .reshape(&[self.vocabulary()])
+        self.head(&last).reshape(&[self.vocabulary()])
     }
 
     /// Runs `tokens` on their own and returns the logits after `count` of them from `first` on,
@@ -291,39 +449,77 @@ impl Model {
     pub fn logits(&self, tokens: &[u32], first: usize, count: usize) -> Tensor {
         let layers = self.layers.iter();
         let x = layers.fold(self.embed(tokens), |x, layer| self.through(layer, &x));
-        let x = x.narrow(0, first, count);
-        self.output.forward(&self.norm(&x, &self.norm))
+        self.head(&x.narrow(0, first, count))
+    }
+
+    /// The logits of some states after the last layer.
+    fn head(&self, x: &Tensor) -> Tensor {
+        let logits = self.output.forward(&self.norm(x, &self.norm));
+        match self.config.logit_cap {
+            Some(cap) => &(&logits * (1.0 / cap)).tanh() * cap,
+            None => logits,
+        }
     }
 
     /// The state before the first layer, in F32 whatever the table is stored in.
     pub(crate) fn embed(&self, tokens: &[u32]) -> Tensor {
-        self.embd.select(tokens).to_dtype(DType::F32)
+        let x = self.embd.select(tokens).to_dtype(DType::F32);
+        match self.config.embd_scale {
+            Some(scale) => &x * scale,
+            None => x,
+        }
+    }
+
+    fn places(&self, positions: std::ops::Range<usize>, device: &Device) -> Places {
+        let c = &self.config;
+        let positions: Vec<usize> = positions.collect();
+        let tables = |rope: &Rope| rope.tables(&positions, device);
+        let growth = c.query_growth.and_then(|(beta, length)| {
+            // Nothing to do in the first `length` positions, where most texts stay.
+            let grow = |p: &usize| 1.0 + beta * ((p / length) as f32 + 1.0).ln();
+            positions.last().is_some_and(|&p| p >= length).then(|| {
+                let each = positions.iter().map(grow).collect();
+                Tensor::from_vec(each, &[positions.len(), 1], device)
+            })
+        });
+        Places {
+            global: tables(&c.rope),
+            local: c.local_rope.as_ref().map(tables),
+            growth,
+        }
     }
 
     /// The state after `layer` of a text of its own.
     pub(crate) fn through(&self, layer: &Layer, x: &Tensor) -> Tensor {
-        let x = x + &self.attend(layer, &self.norm(x, &layer.attn_norm));
-        &x + &self.feed(layer, &self.norm(&x, &layer.ffn_norm))
+        let places = self.places(0..x.shape()[0], x.device());
+        self.step(layer, x, &places, &mut KvCache::new())
+    }
+
+    /// The state after `layer`, with what came before in `cache`.
+    fn step(&self, layer: &Layer, x: &Tensor, places: &Places, cache: &mut KvCache) -> Tensor {
+        let after = |x: Tensor, norm: &Option<Tensor>| match norm {
+            Some(w) => self.norm(&x, w),
+            None => x,
+        };
+        let a = self.attention(layer, &self.norm(x, &layer.attn_norm), places, cache);
+        let x = x + &after(a, &layer.attn_post_norm);
+        let f = self.feed(layer, &self.norm(&x, &layer.ffn_norm));
+        &x + &after(f, &layer.ffn_post_norm)
     }
 
     /// Attention over a text of its own.
     pub(crate) fn attend(&self, layer: &Layer, h: &Tensor) -> Tensor {
-        let positions: Vec<usize> = (0..h.shape()[0]).collect();
-        let tables = self.config.rope.tables(&positions, h.device());
-        self.attention(layer, h, &tables, &mut KvCache::new())
+        let places = self.places(0..h.shape()[0], h.device());
+        self.attention(layer, h, &places, &mut KvCache::new())
     }
 
     /// The hidden state of the last of `tokens` after every layer.
     fn layers(&self, tokens: &[u32], s: &mut Session) -> Tensor {
-        let c = &self.config;
         let (t, pos) = (tokens.len(), s.len());
         let mut x = self.embed(tokens);
-        let positions: Vec<usize> = (pos..pos + t).collect();
-        let tables = c.rope.tables(&positions, x.device());
+        let places = self.places(pos..pos + t, x.device());
         for (layer, cache) in self.layers.iter().zip(&mut s.caches) {
-            let h = self.norm(&x, &layer.attn_norm);
-            x = &x + &self.attention(layer, &h, &tables, cache);
-            x = &x + &self.feed(layer, &self.norm(&x, &layer.ffn_norm));
+            x = self.step(layer, &x, &places, cache);
         }
         x.narrow(0, t - 1, 1)
     }
@@ -332,7 +528,7 @@ impl Model {
         &self,
         layer: &Layer,
         h: &Tensor,
-        (cos, sin): &(Tensor, Tensor),
+        places: &Places,
         cache: &mut KvCache,
     ) -> Tensor {
         let c = &self.config;
@@ -351,14 +547,30 @@ impl Model {
         if let Some(w) = &layer.k_norm {
             k = self.norm(&k, w);
         }
-        let (q, k) = (c.rope.rotate(&q, cos, sin), c.rope.rotate(&k, cos, sin));
-        let a = cache.attention(&q, &k, &v, true, None);
+        let local = places.local.as_ref().filter(|_| layer.window.is_some());
+        let (cos, sin) = local.unwrap_or(&places.global);
+        let (mut q, k) = (c.rope.rotate(&q, cos, sin), c.rope.rotate(&k, cos, sin));
+        if let Some(growth) = &places.growth {
+            q = &q * growth;
+        }
+        let options = AttentionOptions {
+            scale: c.score_scale,
+            softcap: c.score_cap,
+            window: layer.window,
+            ..AttentionOptions::causal()
+        };
+        let a = cache.attention_with(&q, &k, &v, &options);
         let a = a.permute(&[0, 2, 1, 3]).reshape(&[t, c.heads * hd]);
         layer.out.forward(&a)
     }
 
     pub(crate) fn feed(&self, layer: &Layer, h: &Tensor) -> Tensor {
-        let f = layer.gate.forward(h).swiglu(&layer.up.forward(h));
+        let (gate, up) = (layer.gate.forward(h), layer.up.forward(h));
+        let f = if self.config.gelu {
+            &gate.gelu() * &up
+        } else {
+            gate.swiglu(&up)
+        };
         layer.down.forward(&f)
     }
 }
