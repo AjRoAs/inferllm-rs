@@ -85,7 +85,7 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 - Si `model.safetensors.index.json` nombra un tensor que el archivo no tiene (pasa en shuyuej/Llama-3.2-1B-Instruct-GPTQ), abre el archivo directamente: `-m DIR/model.safetensors`.
 - Calibrar guarda en la memoria del dispositivo los estados de todo el texto, y con AWQ también las entradas de cada matriz de la capa.
 - `gptq` y `awq` dejan sin cuantizar la tabla de embeddings y la matriz de salida, y solo parten de un directorio de Hugging Face.
-- **Varios textos a la vez en CUDA** van a un tercio de la velocidad de llama.cpp con 16, y con pesos cuantizados en la CPU un texto puede salir distinto que solo ([medidas](docs/RESULTADOS.md#varias-peticiones-a-la-vez)).
+- **Varios textos a la vez en CUDA** generan entre 0,75 y 0,92 veces lo que llama.cpp, y con pesos cuantizados en la CPU un texto puede salir distinto que solo ([medidas](docs/RESULTADOS.md#varias-peticiones-a-la-vez)).
 - **El servidor** rechaza con un error lo que cambiaría la respuesta y no hace: herramientas, `response_format`, `logprobs`, `logit_bias`, penalizaciones, `echo`, `suffix`, imágenes y sonido. Los campos que no conoce los ignora sin avisar. No cifra (sin HTTPS) y solo compara una clave.
 - Un cliente que cierra su mitad de escritura de la conexión cuenta como uno que se va, y su texto se cancela.
 - La caché se reutiliza desde el principio del prompt; un trozo común en medio se vuelve a leer. No se guarda en disco.

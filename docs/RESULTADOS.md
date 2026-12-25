@@ -239,20 +239,24 @@ En casi todas las tandas, entre 863 y 1811 tokens salieron de la caché de otro 
 
 ### Sin servidor
 
-`scripts/bench_batch.py`: `inferllm-rs bench --parallel` contra `llama-batched-bench`, 7 rondas alternadas, 128 tokens por texto. Depende menos de la CPU y es la mejor medida de los núcleos de CUDA:
+`scripts/bench_batch.py`: `inferllm-rs bench --parallel` contra `llama-batched-bench`, 5 rondas alternadas, 128 tokens por texto, caché `f16`. CUDA en la RTX 5060 Ti, con los demás programas en pausa (de 1 a 3 núcleos en uso). «Antes» es la proporción de la versión anterior, medida el mismo día con entre 3 y 7 núcleos en uso:
 
-| Modelo | Textos | inferllm-rs | llama.cpp | Proporción |
-|---|---:|---:|---:|---|
-| Qwen2.5-0.5B `Q8_0` | 1 | 133 | 191 | **0,68** (0,59-0,84) |
-| | 4 | 247 | 530 | **0,47** (0,34-0,51) |
-| | 16 | 675 | 2142 | **0,30** (0,14-0,33) |
-| Qwen3-0.6B `Q8_0` | 1 | 127 | 146 | 0,82 (0,56-1,24) |
-| | 4 | 206 | 411 | **0,48** (0,41-0,64) |
-| | 16 | 245 | 707 | **0,34** (0,24-0,39) |
+| Modelo | Textos | inferllm-rs, tokens/s | llama.cpp, tokens/s | Proporción | Antes |
+|---|---:|---:|---:|---|---:|
+| Qwen2.5-0.5B `Q8_0` | 1 | 354 | 470 | **0,75** (0,74-0,77) | 0,60 |
+| | 4 | 1196 | 1497 | **0,80** (0,79-0,81) | 0,31 |
+| | 16 | 2104 | 2848 | **0,75** (0,72-0,78) | 0,23 |
+| Qwen3-0.6B `Q8_0` | 1 | 302 | 391 | **0,77** (0,76-0,79) | 0,62 |
+| | 4 | 1044 | 1138 | **0,92** (0,91-0,95) | 0,31 |
+| | 16 | 2260 | 2846 | **0,79** (0,79-0,80) | 0,26 |
 
-- **En CUDA llama.cpp aprovecha mejor el lote:** con 16 textos genera unas 3 veces más. El casi empate de los servidores lo pone la CPU ocupada; en una máquina libre hay que esperar una proporción como la de esta tabla.
+- **Qué cambió:** con más de 8 textos, cada producto abría antes los pesos a `f32`. Ahora los lee como están guardados, una vez para cada 16 filas ([detalle](../../forja-rs/docs/BACKENDS.md#operaciones-en-una-pasada)).
+- **Lo que queda en CUDA:** los productos con pesos guardados son aún entre el 71 y el 79 % del tiempo de GPU con 16 textos. Calculan en `f32` y leen los pesos a unos 200 GB/s, de los 448 de la tarjeta: el límite es el cálculo, no la memoria. La tarjeta `t_3f53b140` propone activaciones en 8 bits, como ya hace la CPU.
+- **Con la CPU llena inferllm-rs pierde más que llama.cpp:** la misma medida con los 20 hilos ocupados dio entre 0,37 y 0,90 con 16 textos. Un paso son unos 620 lanzamientos (690 en Qwen3), y cada uno necesita la CPU.
+- **En HIP (Radeon 880M),** Qwen2.5-0.5B con 16 textos pasa de 170 a 319 tokens/s, y con uno sigue en unos 80. No se ha comparado con llama.cpp.
+- **La tabla de los servidores, arriba, es anterior a este cambio.**
 - **En CPU gana inferllm-rs** con 4 peticiones en todas las rondas. Con 1 y con 16 las rondas se contradicen.
-- **Falta** repetirlo con la máquina libre y con modelos más grandes.
+- **Falta** medir modelos más grandes, otros formatos además de `Q8_0`, y repetir la tabla de los servidores.
 
 ## Modelo repartido entre dispositivos
 
