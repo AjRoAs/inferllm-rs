@@ -795,7 +795,13 @@ impl Model {
             config.rope.factors = Some(w.tensor("rope_freqs.weight")?.to_vec());
         }
         let layers = (0..config.layers).map(|i| Layer::load(w, i, &config, i)).collect::<Result<_>>()?;
-        let (embd, norm) = (w.tensor(TABLE)?, w.tensor("output_norm.weight")?.to_dtype(DType::F32));
+        // Without a product to do with it, the table stays in the memory of the host: a step reads a row of it
+        // per text, and in a model of 8B it would take 630 MiB of the GPU.
+        let embd = match w.contains(HEAD) {
+            true => w.tensor_on(TABLE, &Device::cpu())?,
+            false => w.tensor(TABLE)?,
+        };
+        let norm = w.tensor("output_norm.weight")?.to_dtype(DType::F32);
         // Tied embeddings when there is no separate output matrix.
         let (name, weight) = match w.contains(HEAD) {
             true => (HEAD, w.weight(HEAD)?),
@@ -910,6 +916,7 @@ impl Model {
     /// The state before the first layer, in F32 whatever the table is stored in.
     pub fn embed(&self, tokens: &[u32]) -> Tensor {
         let x = self.embd.select(tokens).to_dtype(DType::F32);
+        let x = if self.output.name == TABLE { x } else { x.to_device(self.layers[0].device()) };
         match self.config.embd_scale {
             Some(scale) => &x * scale,
             None => x,
