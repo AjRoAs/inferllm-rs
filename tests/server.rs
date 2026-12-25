@@ -201,12 +201,13 @@ fn stops_and_several_texts() {
     }
 
     // Two texts for each of two prompts: they differ, and the seed repeats them.
-    let body = json!({"prompt": ["hello", "the end"], "n": 2, "max_tokens": 12, "temperature": 2.0, "seed": 5, "ignore_eos": true});
+    // Long ones, because bytes that are not text are all written alike.
+    let body = json!({"prompt": ["hello", "the end"], "n": 2, "max_tokens": 40, "temperature": 2.0, "seed": 5, "ignore_eos": true});
     let texts = |a: Answer| -> Vec<String> {
         let body = a.json();
         let choices = body["choices"].as_array().unwrap();
         assert!(choices.iter().enumerate().all(|(i, c)| c["index"] == i && c["finish_reason"] == "length"));
-        assert_eq!(body["usage"]["completion_tokens"], 48);
+        assert_eq!(body["usage"]["completion_tokens"], 160);
         choices.iter().map(|c| c["text"].as_str().unwrap().into()).collect()
     };
     let first = texts(post(address, "/v1/completions", body.clone()));

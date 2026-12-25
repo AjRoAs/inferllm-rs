@@ -15,6 +15,8 @@ use std::collections::VecDeque;
 
 /// Fewer common tokens than this are read again instead of copying a cache.
 const WORTH: usize = 16;
+/// Positions that a text gets in the pool from the start, if its limit is not lower.
+const RESERVED: usize = 512;
 
 /// A text to continue.
 pub struct Request {
@@ -307,6 +309,8 @@ impl<'a> Batch<'a> {
                 continue;
             }
             if let Cache::Own(session) = &slot.cache {
+                // Growing moves every text, and a text often ends before its limit.
+                self.pool.reserve(slot.job.as_ref().map_or(0, |j| j.limit.min(RESERVED)));
                 slot.cache = Cache::Pooled(self.pool.insert(&session.caches));
             }
             if let (Cache::Pooled(id), Some(job)) = (&slot.cache, &slot.job) {
