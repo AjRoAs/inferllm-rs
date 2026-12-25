@@ -14,7 +14,7 @@ use crate::delta::{DeltaNet, DeltaShape, DeltaState};
 use crate::source::{Metadata, ROPE_FACTORS};
 use forja::io::gguf::{Gguf, Value};
 use forja::io::{Weight, Weights};
-use forja::nn::{AttentionOptions, KvCache, KvPool, PoolStep, Rope, Yarn};
+use forja::nn::{AttentionOptions, KvCache, KvPool, PoolStep, Projected, Rope, Yarn};
 use forja::{DType, Device, Error, Result, Tensor};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -331,11 +331,21 @@ impl Linear {
 
     pub fn forward(&self, x: &Tensor) -> Tensor {
         seen(&self.name, x);
-        let y = self.weight.product(x);
+        self.biased(self.weight.product(x))
+    }
+
+    fn biased(&self, y: Tensor) -> Tensor {
         match &self.bias {
             Some(b) => &y + b,
             None => y,
         }
+    }
+
+    /// The products of several with the same `x`, without their biases.
+    fn products<const N: usize>(all: [&Linear; N], x: &Tensor) -> [Tensor; N] {
+        all.iter().for_each(|l| seen(&l.name, x));
+        let done = Weight::products(&all.map(|l| &l.weight), x);
+        done.try_into().expect("a product for each")
     }
 }
 
@@ -655,6 +665,17 @@ impl Config {
     ) -> Tensor {
         let c = self;
         let (t, hd) = (h.shape()[0], c.head_dim);
+        let local = places.local.as_ref().filter(|_| window.is_some());
+        let (cos, sin) = local.unwrap_or(&places.global);
+        let options = AttentionOptions {
+            scale: c.score_scale,
+            softcap: c.score_cap,
+            window,
+            ..AttentionOptions::causal()
+        };
+        if let Some(a) = self.attention_in_one(layer, h, places, (cos, sin), &options, shares) {
+            return layer.out.forward(&a);
+        }
         let split = |x: Tensor, heads: usize| x.reshape(&[1, t, heads, hd]).permute(&[0, 2, 1, 3]);
         let proj = |l: &Linear, heads: usize| split(l.forward(h), heads);
         let mut q = layer.q.forward(h);
@@ -668,8 +689,6 @@ impl Config {
             proj(&layer.k, c.kv_heads),
             proj(&layer.v, c.kv_heads),
         );
-        let local = places.local.as_ref().filter(|_| window.is_some());
-        let (cos, sin) = local.unwrap_or(&places.global);
         let ready = |x: Tensor, norm: &Option<Tensor>| {
             let rotate = |x: &Tensor| c.rope.rotate(x, cos, sin);
             match norm {
@@ -682,12 +701,6 @@ impl Config {
         if let Some(growth) = &places.growth {
             q = &q * growth;
         }
-        let options = AttentionOptions {
-            scale: c.score_scale,
-            softcap: c.score_cap,
-            window,
-            ..AttentionOptions::causal()
-        };
         // The rows from `at` on, without a copy if they are all.
         let part = |at: usize, rows: usize| {
             [&q, &k, &v].map(|x| if rows == t { x.clone() } else { x.narrow(2, at, rows) })
@@ -710,8 +723,54 @@ impl Config {
         layer.out.forward(&a)
     }
 
+    /// The usual attention, before its last product, when all the rows are of a pool or of one
+    /// sequence. `None`, with nothing done, for the rest.
+    fn attention_in_one(
+        &self,
+        layer: &Attention,
+        h: &Tensor,
+        places: &Places,
+        (cos, sin): (&Tensor, &Tensor),
+        options: &AttentionOptions,
+        shares: &mut Shares,
+    ) -> Option<Tensor> {
+        if layer.gated || places.growth.is_some() || shares.pool.iter().len() + shares.own.len() != 1 {
+            return None;
+        }
+        let all = [&layer.q, &layer.k, &layer.v];
+        let biases = match all.map(|l| l.bias.as_ref()) {
+            [Some(q), Some(k), Some(v)] => Some([q, k, v]),
+            [None, None, None] => None,
+            _ => return None,
+        };
+        let norms = match (&layer.q_norm, &layer.k_norm) {
+            (Some(q), Some(k)) => Some(([q, k], self.eps)),
+            (None, None) => None,
+            _ => return None,
+        };
+        let [q, k, v] = Linear::products(all, h);
+        let projected = Projected {
+            q: &q,
+            k: &k,
+            v: &v,
+            heads: self.heads,
+            kv_heads: self.kv_heads,
+            biases,
+            norms,
+            rope: Some((&self.rope, cos, sin)),
+            rotate_first: self.rotate_first,
+        };
+        Some(match (&mut shares.pool, &mut shares.own[..]) {
+            (Some((pool, step, layer)), _) => pool.attention_of(*layer, step, &projected, options),
+            (None, [own]) => own.cache.attention_of(&projected, options),
+            _ => unreachable!("there is one"),
+        })
+    }
+
     pub(crate) fn feed(&self, layer: &Layer, h: &Tensor) -> Tensor {
-        let (gate, up) = (layer.gate.forward(h), layer.up.forward(h));
+        let both = [&layer.gate, &layer.up];
+        let [gate, up] = Linear::products(both, h);
+        let (gate, up) = (layer.gate.biased(gate), layer.up.biased(up));
         let f = if self.gelu {
             &gate.gelu() * &up
         } else {

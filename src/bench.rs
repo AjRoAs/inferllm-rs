@@ -3,7 +3,7 @@
 use forja::DType;
 use forja::nn::KvPool;
 use inferllm_rs::Model;
-use inferllm_rs::model::Next;
+use inferllm_rs::model::{Next, Part};
 use std::time::Instant;
 
 pub struct Options {
@@ -68,17 +68,17 @@ pub fn run(model: &Model, o: &Options) {
             }
         });
         if o.parallel > 0 {
-            // As `Batch` does it: the first token alone and the others in a pool.
+            // As `Batch` does it: the first tokens in one step, each with its cache, and the others in a pool.
             time(&format!("tg x{} ", o.parallel), o.tokens * o.parallel, &|round| {
                 let text = |i: usize| ids(o.tokens, (round * o.parallel + i) as u64 + 200, vocabulary);
                 let texts: Vec<Vec<u32>> = (0..o.parallel).map(text).collect();
+                let mut sessions = vec![model.session(o.cache); o.parallel];
+                let part = |(t, session)| Part { tokens: &Vec::as_slice(t)[..1], session, logits: true };
+                let mut parts: Vec<Part> = texts.iter().zip(&mut sessions).map(part).collect();
+                model.forward_batch(None, &mut parts).expect("logits of each").to_vec();
                 let mut pool = KvPool::new();
-                let first = |t: &Vec<u32>| {
-                    let mut s = model.session(o.cache);
-                    model.forward(&t[..1], &mut s).to_vec();
-                    pool.insert(s.caches())
-                };
-                let ids: Vec<usize> = texts.iter().map(first).collect();
+                pool.reserve(o.tokens);
+                let ids: Vec<usize> = sessions.iter().map(|s| pool.insert(s.caches())).collect();
                 for at in 1..o.tokens {
                     let tokens: Vec<u32> = texts.iter().map(|t| t[at]).collect();
                     let next = Next { pool: &mut pool, ids: &ids, tokens: &tokens };
