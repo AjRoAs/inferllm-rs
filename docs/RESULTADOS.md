@@ -147,6 +147,8 @@ La referencia sale del `Q8_0` publicado, así que esto mide lo que se pierde de 
 
 ## Velocidad y memoria
 
+**En CUDA, estas tablas son anteriores a los kernels del 25 de diciembre:** para generar vale la [tabla de abajo](#sin-servidor), y para leer prompts y cargar, [esta otra](#leer-prompts-y-cargar-en-cuda).
+
 23 de diciembre de 2026, contra llama.cpp b13548, alternando los dos programas en cada ronda (`scripts/bench.py`, 5 rondas). Cada cifra es la mediana; la proporción es la mediana de las proporciones de cada ronda, con la peor y la mejor entre paréntesis. inferllm-rs usa caché `f32`; llama.cpp, sus opciones por defecto (caché `f16`, flash attention).
 
 **Con cuántos hilos.** Otros programas ocuparon entre 11 y 15 de los 20 hilos de la máquina todo el tiempo, así que cada programa usó 4. Con los hilos por defecto y la máquina casi libre (carga 5-7) solo hay una pasada, de una compilación anterior del mismo día: está al final.
@@ -183,6 +185,25 @@ La de CPU es la residente, con las páginas del archivo que llama.cpp proyecta e
 | Qwen3-0.6B `Q4_K_M` | 609 | 908 | 822 | 880 |
 | Qwen3-4B `Q4_K_M` | 2779 | 4446 | 3484 | 2908 |
 
+### Leer prompts y cargar en CUDA
+
+25 de diciembre de 2026, RTX 5060 Ti, con los demás programas en pausa.
+
+| Modelo | Leer 512 tokens, tokens/s: antes | Ahora | llama.cpp | Proporción |
+|---|---:|---:|---:|---:|
+| Qwen3-0.6B `Q8_0` | 8952 | 15432 | 31733 | **0,49** |
+| Qwen3-4B `Q4_K_M` | 1264 | 2657 | 6840 | **0,39** |
+| Qwen3-8B `Q8_0` | 784 | 1560 | 4091 | **0,38** |
+
+`bench -p 512 -n 0 -r 3` contra `llama-bench`, uno detrás de otro. Leer prompts sigue siendo lo más lento frente a llama.cpp.
+
+| Modelo | Arrancar, cargar y dar un token, s: antes | Ahora | llama.cpp | Memoria de vídeo, MiB: antes | Ahora | llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen3-4B `Q4_K_M` | 1,51 | 0,71 | 1,07 | 2542 | 2544 | 2902 |
+| Qwen3-8B `Q8_0` | 6,26 | 1,60 | 2,20 | 8624 | 7992 | 8194 |
+
+La mejor de 4 rondas alternadas en el 4B y de 2 en el 8B, con el archivo ya en la memoria del sistema; leerlo del disco no se ha medido. llama.cpp reserva la caché para 512 posiciones e inferllm-rs la va ampliando. Los pesos van del archivo a la GPU sin copias intermedias, y la tabla de embeddings se queda en la RAM si la salida tiene matriz propia, como en el 8B (631 MiB).
+
 ### Otras medidas de Qwen3-0.6B `Q8_0`
 
 | | inferllm-rs | llama.cpp | Proporción |
@@ -198,7 +219,7 @@ La de CPU es la residente, con las páginas del archivo que llama.cpp proyecta e
 
 Antes de esta fase, inferllm-rs iba a 0,33 veces la velocidad de llama.cpp en CPU y a 0,23 en CUDA: cada token copiaba la caché entera y cada capa eran unas 70 operaciones pequeñas. Ahora la caché se escribe en su sitio, la atención, RMSNorm, RoPE y SwiGLU van en una pasada, y los productos de CPU usan hilos que no se duermen entre bucle y bucle ([detalle](../../forja-rs/docs/BACKENDS.md#operaciones-en-una-pasada)).
 
-**Lo que queda.** Leer el prompt en CUDA va de 3 a 5 veces más lento que llama.cpp, y en el modelo de 4B generar apenas pasa de la mitad ([PENDIENTE.md](../../forja-rs/docs/PENDIENTE.md)). HIP, Vulkan y OpenCL no se han comparado con llama.cpp.
+**Lo que queda.** Leer el prompt en CUDA va de 2 a 2,6 veces más lento que llama.cpp ([PENDIENTE.md](../../forja-rs/docs/PENDIENTE.md)). HIP, Vulkan y OpenCL no se han comparado con llama.cpp.
 
 ## Varias peticiones a la vez
 
@@ -239,25 +260,32 @@ En casi todas las tandas, entre 863 y 1811 tokens salieron de la caché de otro 
 
 ### Sin servidor
 
-`scripts/bench_batch.py`: `inferllm-rs bench --parallel` contra `llama-batched-bench`, 5 rondas alternadas, 128 tokens por texto, caché `f16`. CUDA en la RTX 5060 Ti, con los demás programas en pausa (1 o 2 núcleos en uso). «Antes» es la proporción de la versión anterior, medida con más ruido; por eso conviene comparar proporciones y no tokens/s:
+`scripts/bench_batch.py`: `inferllm-rs bench --parallel` contra `llama-batched-bench`, 128 tokens por texto, caché `f16`. CUDA en la RTX 5060 Ti, con los demás programas en pausa, el 25 de diciembre de 2026. Rondas alternadas: 5 en el 4B y 3 en los demás. «Antes» es la proporción de la versión anterior, medida igual (con el 8B y 16 textos, sin pausar a los demás):
 
 | Modelo | Textos | inferllm-rs, tokens/s | llama.cpp, tokens/s | Proporción | Antes |
 |---|---:|---:|---:|---|---:|
-| Qwen2.5-0.5B `Q8_0` | 1 | 566 | 539 | **1,05** (1,05-1,06) | 0,75 |
-| | 4 | 2037 | 1715 | **1,19** (1,19-1,19) | 0,80 |
-| | 16 | 3662 | 3569 | **1,03** (1,02-1,03) | 0,75 |
-| Qwen3-0.6B `Q8_0` | 1 | 463 | 450 | **1,03** (1,03-1,03) | 0,77 |
-| | 4 | 1722 | 1390 | **1,24** (1,24-1,24) | 0,92 |
-| | 16 | 3107 | 2850 | **1,09** (1,09-1,09) | 0,79 |
+| Qwen2.5-0.5B `Q8_0` | 1 | 592,9 | 540,8 | **1,10** (1,10-1,10) | 1,05 |
+|  | 4 | 2028 | 1718 | **1,18** (1,18-1,18) | 1,19 |
+|  | 16 | 4515 | 3563 | **1,27** (1,26-1,27) | 1,03 |
+| Qwen3-0.6B `Q8_0` | 1 | 485,7 | 449,9 | **1,08** (1,08-1,08) | 1,03 |
+|  | 4 | 1705 | 1387 | **1,23** (1,22-1,23) | 1,24 |
+|  | 16 | 3805 | 2844 | **1,34** (1,34-1,37) | 1,08 |
+| Qwen3-4B `Q4_K_M` | 1 | 133,9 | 129,9 | **1,03** (1,03-1,03) | 0,56 |
+|  | 4 | 503,1 | 496,7 | **1,01** (1,01-1,02) | – |
+|  | 16 | 1497 | 1458 | **1,03** (1,03-1,03) | 0,36 |
+| Qwen3-8B `Q8_0` | 1 | 50,6 | 50,14 | **1,01** (1,01-1,01) | 0,63 |
+|  | 4 | 193,6 | 188,2 | **1,03** (1,03-1,03) | – |
+|  | 16 | 661,9 | 661,8 | **1,00** (0,99-1,00) | 0,6 |
 
-- **Qué cambió:** un paso de Qwen2.5 son 203 lanzamientos, y antes 532 con un texto y 628 con varios. Además, los logits se copian a la CPU mientras se calculan ([detalle](../../forja-rs/docs/BACKENDS.md#operaciones-en-una-pasada)). Los textos no cambian: 16 de 16 con `scripts/compare_server.py` en los dos modelos, con `f32` y con `Q8_0`.
+- **Qué cambió en los modelos grandes:** los productos con pesos empaquetados, que son casi todo el paso. Con un texto leen los pesos casi a la velocidad de la memoria. Con varios usan los tensor cores con enteros, sin pasar las activaciones a media precisión ([detalle](../../forja-rs/docs/BACKENDS.md#operaciones-en-una-pasada)).
+- **Los textos no cambian:** 16 de 16 iguales byte a byte a los de la versión anterior, de uno en uno (Qwen3 de 0,6B en `Q8_0` y `Q4_K_M`, 4B y 8B, 128 tokens). Y 16 de 16 iguales juntos que solos, con `scripts/compare_server.py`, en Qwen3-0.6B `Q8_0` y Qwen3-4B `Q4_K_M`.
+- **Qué cambió antes en los pequeños:** un paso de Qwen2.5 son 203 lanzamientos, y antes 532 con un texto y 628 con varios. Además, los logits se copian a la CPU mientras se calculan ([detalle](../../forja-rs/docs/BACKENDS.md#operaciones-en-una-pasada)). Los textos no cambian: 16 de 16 con `scripts/compare_server.py` en los dos modelos, con `f32` y con `Q8_0`.
 - **El banco también cambió:** lee los primeros tokens en un solo paso, como `Batch`, y reserva la caché para los 128 tokens, como llama.cpp. Sin eso, con 16 textos salían 0,98 y 1,03. El servidor reserva hasta 512 posiciones por texto; los más largos se mueven al crecer.
-- **Lo que queda en CUDA:** con 16 textos la GPU calcula 3,5 de los 4,4 ms del paso, casi todo productos. El resto es sobre todo terminar de copiar los logits.
 - **Con la CPU llena** no se ha repetido la medida. Antes de este cambio daba entre 0,37 y 0,90 con 16 textos, porque cada lanzamiento necesita la CPU.
 - **En HIP (Radeon 880M),** la versión anterior daba 319 tokens/s con Qwen2.5-0.5B y 16 textos, y unos 80 con uno. No se ha repetido con esta. No se ha comparado con llama.cpp.
 - **La tabla de los servidores, arriba, es anterior a este cambio.**
 - **En CPU gana inferllm-rs** con 4 peticiones en todas las rondas. Con 1 y con 16 las rondas se contradicen.
-- **Falta** medir modelos más grandes, otros formatos además de `Q8_0`, y repetir la tabla de los servidores.
+- **Falta** medir modelos enteros en otros formatos además de `Q8_0` y `Q4_K_M`, y repetir la tabla de los servidores.
 
 ## Modelo repartido entre dispositivos
 
