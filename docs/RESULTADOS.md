@@ -191,9 +191,9 @@ La de CPU es la residente, con las páginas del archivo que llama.cpp proyecta e
 
 | Modelo | Leer 512 tokens, tokens/s: al empezar el día | Antes de las teselas | Ahora | llama.cpp | Proporción |
 |---|---:|---:|---:|---:|---:|
-| Qwen3-0.6B `Q8_0` | 8952 | 15307 | 26228 | 31951 | **0,82** |
-| Qwen3-4B `Q4_K_M` | 1264 | 2652 | 4170 | 6845 | **0,61** |
-| Qwen3-8B `Q8_0` | 784 | 1551 | 2350 | 4095 | **0,57** |
+| Qwen3-0.6B `Q8_0` | 8952 | 15307 | 27814 | 31855 | **0,87** |
+| Qwen3-4B `Q4_K_M` | 1264 | 2652 | 4181 | 6841 | **0,61** |
+| Qwen3-8B `Q8_0` | 784 | 1551 | 2481 | 4092 | **0,61** |
 
 `bench -p 512 -n 0 -r 5 --cache f16` contra `llama-bench`, mediana de 3 rondas alternadas (las dos primeras columnas son de medidas anteriores). Leer prompts sigue siendo lo más lento frente a llama.cpp. Los textos no cambian: 20 de 20 iguales byte a byte a los de antes, en cuatro modelos y con prompts de unos 5 a 900 tokens.
 
@@ -219,7 +219,7 @@ llama.cpp redondea las activaciones a 8 bits; forja usa unos 23, en tres bytes. 
 - **Perplejidad:** WikiText-2 (test), los primeros 100 fragmentos de 512 tokens en el 0,6B y 40 en los otros. Sirve para comparar filas entre sí: el error de cada cifra (0,3 a 0,5) es mucho mayor que las diferencias.
 - **Un byte pierde más aquí que en llama.cpp.** El prototipo usa una escala por fila entera y llama.cpp una por bloque.
 - **Solo el 0,6B llega a 1,** con uno o dos bytes. En los otros no llega ninguna opción: parte del tiempo no son productos.
-- **Velocidad:** una tanda de 5 repeticiones por fila. La perplejidad se midió antes de afinar la atención, que no cambia la precisión de los productos.
+- **Velocidad:** una tanda de 5 repeticiones por fila, anterior a la última mejora de los productos (la tabla de arriba): el prototipo no la incluye. La perplejidad se midió antes de afinar la atención, que no cambia la precisión de los productos.
 
 | Modelo | Arrancar, cargar y dar un token, s: antes | Ahora | llama.cpp | Memoria de vídeo, MiB: antes | Ahora | llama.cpp |
 |---|---:|---:|---:|---:|---:|---:|
