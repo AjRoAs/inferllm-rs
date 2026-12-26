@@ -191,11 +191,11 @@ La de CPU es la residente, con las páginas del archivo que llama.cpp proyecta e
 
 | Modelo | Leer 512 tokens, tokens/s: al empezar el día | Antes de las teselas | Ahora | llama.cpp | Proporción |
 |---|---:|---:|---:|---:|---:|
-| Qwen3-0.6B `Q8_0` | 8952 | 15307 | 24113 | 31546 | **0,76** |
-| Qwen3-4B `Q4_K_M` | 1264 | 2652 | 4044 | 6839 | **0,59** |
-| Qwen3-8B `Q8_0` | 784 | 1551 | 2303 | 4111 | **0,56** |
+| Qwen3-0.6B `Q8_0` | 8952 | 15307 | 26228 | 31951 | **0,82** |
+| Qwen3-4B `Q4_K_M` | 1264 | 2652 | 4170 | 6845 | **0,61** |
+| Qwen3-8B `Q8_0` | 784 | 1551 | 2350 | 4095 | **0,57** |
 
-`bench -p 512 -n 0 -r 5 --cache f16` contra `llama-bench`, mediana de 3 rondas alternadas (la primera columna es de una medida anterior). Leer prompts sigue siendo lo más lento frente a llama.cpp. Los textos no cambian: 20 de 20 iguales byte a byte a los de antes, en cuatro modelos y con prompts de unos 5 a 900 tokens.
+`bench -p 512 -n 0 -r 5 --cache f16` contra `llama-bench`, mediana de 3 rondas alternadas (las dos primeras columnas son de medidas anteriores). Leer prompts sigue siendo lo más lento frente a llama.cpp. Los textos no cambian: 20 de 20 iguales byte a byte a los de antes, en cuatro modelos y con prompts de unos 5 a 900 tokens.
 
 #### Menos bits por activación
 
@@ -203,22 +203,23 @@ llama.cpp redondea las activaciones a 8 bits; forja usa unos 23, en tres bytes. 
 
 | Modelo | Bytes | Tokens/s | Frente a llama.cpp | Perplejidad |
 |---|---:|---:|---:|---:|
-| Qwen3-0.6B `Q8_0` | 3 (hoy) | 24235 | 0,77 | 22,1691 |
-| | 2 | 28313 | 0,90 | 22,1685 |
-| | 1 | 29986 | 0,95 | 22,6523 |
-| | llama.cpp | 31546 | 1 | 22,1552 |
-| Qwen3-4B `Q4_K_M` | 3 (hoy) | 4087 | 0,60 | 14,4917 |
-| | 2 | 4601 | 0,67 | 14,4920 |
-| | 1 | 5266 | 0,77 | 14,7474 |
-| | llama.cpp | 6839 | 1 | 14,5163 |
-| Qwen3-8B `Q8_0` | 3 (hoy) | 2312 | 0,56 | 9,1278 |
-| | 2 | 2791 | 0,68 | 9,1281 |
-| | 1 | 2929 | 0,71 | 9,1903 |
-| | llama.cpp | 4111 | 1 | 9,1284 |
+| Qwen3-0.6B `Q8_0` | 3 (hoy) | 26361 | 0,83 | 22,1691 |
+| | 2 | 31201 | 0,98 | 22,1685 |
+| | 1 | 33282 | 1,04 | 22,6523 |
+| | llama.cpp | 31951 | 1 | 22,1552 |
+| Qwen3-4B `Q4_K_M` | 3 (hoy) | 4206 | 0,61 | 14,4917 |
+| | 2 | 4795 | 0,70 | 14,4920 |
+| | 1 | 5528 | 0,81 | 14,7474 |
+| | llama.cpp | 6845 | 1 | 14,5163 |
+| Qwen3-8B `Q8_0` | 3 (hoy) | 2348 | 0,57 | 9,1278 |
+| | 2 | 2868 | 0,70 | 9,1281 |
+| | 1 | 3027 | 0,74 | 9,1903 |
+| | llama.cpp | 4095 | 1 | 9,1284 |
 
 - **Perplejidad:** WikiText-2 (test), los primeros 100 fragmentos de 512 tokens en el 0,6B y 40 en los otros. Sirve para comparar filas entre sí: el error de cada cifra (0,3 a 0,5) es mucho mayor que las diferencias.
 - **Un byte pierde más aquí que en llama.cpp.** El prototipo usa una escala por fila entera y llama.cpp una por bloque.
-- **Ninguna opción llega a 1:** parte del tiempo no son productos.
+- **Solo el 0,6B llega a 1,** con uno o dos bytes. En los otros no llega ninguna opción: parte del tiempo no son productos.
+- **Velocidad:** una tanda de 5 repeticiones por fila. La perplejidad se midió antes de afinar la atención, que no cambia la precisión de los productos.
 
 | Modelo | Arrancar, cargar y dar un token, s: antes | Ahora | llama.cpp | Memoria de vídeo, MiB: antes | Ahora | llama.cpp |
 |---|---:|---:|---:|---:|---:|---:|
@@ -242,7 +243,7 @@ La mejor de 4 rondas alternadas en el 4B y de 2 en el 8B, con el archivo ya en l
 
 Antes de esta fase, inferllm-rs iba a 0,33 veces la velocidad de llama.cpp en CPU y a 0,23 en CUDA: cada token copiaba la caché entera y cada capa eran unas 70 operaciones pequeñas. Ahora la caché se escribe en su sitio, la atención, RMSNorm, RoPE y SwiGLU van en una pasada, y los productos de CPU usan hilos que no se duermen entre bucle y bucle ([detalle](../../forja-rs/docs/BACKENDS.md#operaciones-en-una-pasada)).
 
-**Lo que queda.** Leer el prompt en CUDA va de 1,3 a 1,8 veces más lento que llama.cpp ([PENDIENTE.md](../../forja-rs/docs/PENDIENTE.md)). HIP, Vulkan y OpenCL no se han comparado con llama.cpp.
+**Lo que queda.** Leer el prompt en CUDA va de 1,2 a 1,7 veces más lento que llama.cpp ([PENDIENTE.md](../../forja-rs/docs/PENDIENTE.md)). HIP, Vulkan y OpenCL no se han comparado con llama.cpp.
 
 ## Varias peticiones a la vez
 
