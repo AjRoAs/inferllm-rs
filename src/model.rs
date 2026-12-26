@@ -18,7 +18,7 @@ use forja::nn::{AttentionOptions, KvCache, KvPool, PoolStep, Projected, Rope, Ya
 use forja::{DType, Device, Error, Result, Tensor};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// How a model reads more positions than it was trained with.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -382,11 +382,31 @@ pub(crate) struct Layer {
     pub window: Option<usize>,
 }
 
+/// The rotary tables of some positions, made when the first layer asks for them: those of 512 take the host 0.2 ms, in
+/// which the GPU already has the products of that layer to do.
+type Tables = LazyLock<(Tensor, Tensor), Box<dyn FnOnce() -> (Tensor, Tensor) + Send>>;
+
+fn tables_of(rope: &Rope, at: &[[usize; 3]], axes: Option<[usize; 3]>, device: &Device) -> (Tensor, Tensor) {
+    let axis = |a: usize| at.iter().map(|p| p[a]).collect::<Vec<_>>();
+    if at.iter().all(|p| p[0] == p[1] && p[0] == p[2]) {
+        return rope.tables(&axis(0), device);
+    }
+    let axes = axes.expect("a model without axes takes the positions of a text");
+    assert_eq!(2 * axes.iter().sum::<usize>(), rope.dims, "axes {axes:?} of a head");
+    let each = [0, 1, 2].map(|a| rope.tables(&axis(a), device));
+    let starts = [0, axes[0], axes[0] + axes[1]];
+    let join = |part: &dyn Fn(usize) -> Tensor| {
+        let [t, y, x] = [0, 1, 2].map(|a| part(a).narrow(1, starts[a], axes[a]));
+        Tensor::cat(&[&t, &y, &x], 1)
+    };
+    (join(&|a| each[a].0.clone()), join(&|a| each[a].1.clone()))
+}
+
 /// What attention needs to know of the positions of some tokens.
 pub(crate) struct Places {
     /// Rotary tables, and those of the layers with a window where they differ.
-    global: (Tensor, Tensor),
-    local: Option<(Tensor, Tensor)>,
+    global: Tables,
+    local: Option<Tables>,
     /// See [`Config::query_growth`]; `None` where it is 1.
     growth: Option<Tensor>,
 }
@@ -590,29 +610,18 @@ impl Config {
 
     #[cfg(test)]
     pub(crate) fn tables_at(&self, positions: &[[usize; 3]], device: &Device) -> (Tensor, Tensor) {
-        self.places_at(positions, device).global
+        self.places_at(positions, device).global.clone()
     }
 
     /// Of positions with an axis each for time, row and column. Text has the same in the three.
     fn places_at(&self, positions: &[[usize; 3]], device: &Device) -> Places {
         let c = self;
-        let axis = |a: usize| positions.iter().map(|p| p[a]).collect::<Vec<_>>();
-        let text = positions.iter().all(|p| p[0] == p[1] && p[0] == p[2]);
-        let tables = |rope: &Rope| {
-            if text {
-                return rope.tables(&axis(0), device);
-            }
-            let axes = c.axes.expect("a model without axes takes the positions of a text");
-            assert_eq!(2 * axes.iter().sum::<usize>(), rope.dims, "axes {axes:?} of a head");
-            let each = [0, 1, 2].map(|a| rope.tables(&axis(a), device));
-            let starts = [0, axes[0], axes[0] + axes[1]];
-            let join = |part: &dyn Fn(usize) -> Tensor| {
-                let [t, y, x] = [0, 1, 2].map(|a| part(a).narrow(1, starts[a], axes[a]));
-                Tensor::cat(&[&t, &y, &x], 1)
-            };
-            (join(&|a| each[a].0.clone()), join(&|a| each[a].1.clone()))
+        let at: Arc<[[usize; 3]]> = positions.into();
+        let tables = |rope: &Rope| -> Tables {
+            let (rope, at, axes, device) = (rope.clone(), at.clone(), c.axes, device.clone());
+            LazyLock::new(Box::new(move || tables_of(&rope, &at, axes, &device)))
         };
-        let positions = axis(0);
+        let positions: Vec<usize> = positions.iter().map(|p| p[0]).collect();
         let growth = c.query_growth.and_then(|(beta, length)| {
             // Nothing to do in the first `length` positions, where most texts stay.
             let grow = |p: &usize| 1.0 + beta * ((p / length) as f32 + 1.0).ln();
@@ -631,13 +640,32 @@ impl Config {
     /// The state after `layer`. The rows of `x` belong to the sequences of `shares`, in order, and
     /// each one sees only what is in its cache and its own rows.
     pub(crate) fn step(&self, layer: &Layer, x: &Tensor, places: &Places, shares: &mut Shares) -> Tensor {
+        let all = Vec::from_iter(0..x.shape()[0] as u32);
+        self.step_for(layer, x, places, shares, &all).expect("some rows")
+    }
+
+    /// The rows `wanted` of what [`Config::step`] gives, `None` if there are none. The caches get all of them, but only
+    /// these go through the rest of the layer: after the last one of a prompt nobody reads the others.
+    fn step_for(
+        &self,
+        layer: &Layer,
+        x: &Tensor,
+        places: &Places,
+        shares: &mut Shares,
+        wanted: &[u32],
+    ) -> Option<Tensor> {
+        let all = wanted.len() == x.shape()[0];
+        let pick = |x: &Tensor| if all { x.clone() } else { x.select(wanted) };
         let after = |x: Tensor, norm: &Option<Tensor>| match norm {
             Some(w) => self.norm(&x, w),
             None => x,
         };
         let h = self.norm(x, &layer.attn_norm);
         let a = match (&layer.mixer, &self.delta) {
-            (Mixer::Attention(a), _) => self.attention(a, layer.window, &h, places, shares),
+            (Mixer::Attention(a), _) => {
+                let seen = self.heads(a, layer.window, &h, places, shares);
+                (!wanted.is_empty()).then(|| a.out.forward(&pick(&seen)))
+            }
             (Mixer::Delta(d), Some((shape, _))) => {
                 assert!(shares.pool.is_none(), "a pool has no state for linear attention");
                 let mut at = 0;
@@ -646,16 +674,18 @@ impl Config {
                     at += own.rows;
                     d.forward(&h.narrow(0, at - own.rows, own.rows), shape, self.eps, state)
                 });
-                joined(each.collect(), 0)
+                let y = joined(each.collect(), 0);
+                (!wanted.is_empty()).then(|| pick(&y))
             }
             _ => unreachable!("linear attention has a shape"),
-        };
-        let x = x + &after(a, &layer.attn_post_norm);
+        }?;
+        let x = &pick(x) + &after(a, &layer.attn_post_norm);
         let f = self.feed(layer, &self.norm(&x, &layer.ffn_norm));
-        &x + &after(f, &layer.ffn_post_norm)
+        Some(&x + &after(f, &layer.ffn_post_norm))
     }
 
-    fn attention(
+    /// What the heads of attention give, `[rows, heads * head_dim]`, before the last product.
+    fn heads(
         &self,
         layer: &Attention,
         window: Option<usize>,
@@ -666,16 +696,17 @@ impl Config {
         let c = self;
         let (t, hd) = (h.shape()[0], c.head_dim);
         let local = places.local.as_ref().filter(|_| window.is_some());
-        let (cos, sin) = local.unwrap_or(&places.global);
+        let tables = local.unwrap_or(&places.global);
         let options = AttentionOptions {
             scale: c.score_scale,
             softcap: c.score_cap,
             window,
             ..AttentionOptions::causal()
         };
-        if let Some(a) = self.attention_in_one(layer, h, places, (cos, sin), &options, shares) {
-            return layer.out.forward(&a);
+        if let Some(a) = self.attention_in_one(layer, h, places, tables, &options, shares) {
+            return a;
         }
+        let (cos, sin) = &**tables;
         let split = |x: Tensor, heads: usize| x.reshape(&[1, t, heads, hd]).permute(&[0, 2, 1, 3]);
         let proj = |l: &Linear, heads: usize| split(l.forward(h), heads);
         let mut q = layer.q.forward(h);
@@ -720,7 +751,7 @@ impl Config {
         if let Some(gate) = &gate {
             a = &a * gate;
         }
-        layer.out.forward(&a)
+        a
     }
 
     /// The usual attention, before its last product, when all the rows are of a pool or of one
@@ -730,7 +761,7 @@ impl Config {
         layer: &Attention,
         h: &Tensor,
         places: &Places,
-        (cos, sin): (&Tensor, &Tensor),
+        tables: &Tables,
         options: &AttentionOptions,
         shares: &mut Shares,
     ) -> Option<Tensor> {
@@ -749,6 +780,8 @@ impl Config {
             _ => return None,
         };
         let [q, k, v] = Linear::products(all, h);
+        // Only now: the products are on their way.
+        let (cos, sin) = &**tables;
         let projected = Projected {
             q: &q,
             k: &k,
@@ -769,6 +802,10 @@ impl Config {
 
     pub(crate) fn feed(&self, layer: &Layer, h: &Tensor) -> Tensor {
         let both = [&layer.gate, &layer.up];
+        if !self.gelu && both.iter().all(|l| l.bias.is_none()) {
+            both.iter().for_each(|l| seen(&l.name, h));
+            return layer.down.forward(&Weight::swiglu(&layer.gate.weight, &layer.up.weight, h));
+        }
         let [gate, up] = Linear::products(both, h);
         let (gate, up) = (layer.gate.biased(gate), layer.up.biased(up));
         let f = if self.gelu {
@@ -838,9 +875,10 @@ impl Model {
     /// Long inputs go through the layers in parts of [`BATCH`] tokens, as in llama.cpp: the scores
     /// of attention take memory in proportion to the tokens of a part times all the ones before.
     pub fn forward(&self, tokens: &[u32], s: &mut Session) -> Tensor {
-        let parts = tokens.chunks(BATCH);
-        let last = parts.map(|part| self.last(self.embed(part), None, s)).last();
-        let last = last.expect("no tokens to run");
+        let parts = tokens.chunks(BATCH).enumerate();
+        let end = tokens.len().div_ceil(BATCH);
+        let last = parts.map(|(i, part)| self.last(self.embed(part), None, s, i + 1 == end)).last();
+        let last = last.flatten().expect("no tokens to run");
         self.head(&last).reshape(&[self.vocabulary()])
     }
 
@@ -856,16 +894,15 @@ impl Model {
         let mut tokens = next.as_ref().map_or(Vec::new(), |n| n.tokens.to_vec());
         assert_eq!(tokens.len(), end, "a token for each sequence");
         parts.iter().for_each(|p| tokens.extend_from_slice(p.tokens));
-        let mut own: Vec<_> = parts.iter_mut().map(|p| (p.tokens.len(), &mut *p.session)).collect();
-        let x = self.layers(self.embed(&tokens), next.map(|n| (n.pool, n.ids)), &mut own, None);
         for part in parts.iter() {
             end += part.tokens.len();
             if part.logits {
                 last.push(end as u32 - 1);
             }
         }
-        let rows = |x: Tensor| if last.len() == x.shape()[0] { x } else { x.select(&last) };
-        (!last.is_empty()).then(|| self.head(&rows(x)))
+        let mut own: Vec<_> = parts.iter_mut().map(|p| (p.tokens.len(), &mut *p.session)).collect();
+        let x = self.layers(self.embed(&tokens), next.map(|n| (n.pool, n.ids)), &mut own, None, &last);
+        x.map(|x| self.head(&x))
     }
 
     /// Runs `tokens` on their own and returns the logits after `count` of them from `first` on,
@@ -881,8 +918,9 @@ impl Model {
     pub fn advance_at(&self, x: &Tensor, positions: &[[usize; 3]], s: &mut Session) -> Tensor {
         assert_eq!(x.shape()[0], positions.len(), "a position for each state");
         let parts = positions.chunks(BATCH).enumerate();
-        let last = parts.map(|(i, at)| self.last(x.narrow(0, i * BATCH, at.len()), Some(at), s)).last();
-        self.normalized(&last.expect("no states to run"))
+        let end = positions.len().div_ceil(BATCH);
+        let run = |(i, at): (usize, &[_])| self.last(x.narrow(0, i * BATCH, at.len()), Some(at), s, i + 1 == end);
+        self.normalized(&parts.map(run).last().flatten().expect("no states to run"))
     }
 
     /// [`Model::forward`] of states `[positions, embd]` in place of tokens, for networks that add
@@ -891,8 +929,8 @@ impl Model {
     pub fn advance(&self, x: &Tensor, s: &mut Session) -> Tensor {
         let len = x.shape()[0];
         let part = |at: usize| x.narrow(0, at, BATCH.min(len - at));
-        let last = (0..len).step_by(BATCH).map(|at| self.last(part(at), None, s)).last();
-        self.normalized(&last.expect("no states to run"))
+        let last = (0..len).step_by(BATCH).map(|at| self.last(part(at), None, s, at + BATCH >= len)).last();
+        self.normalized(&last.flatten().expect("no states to run"))
     }
 
     fn normalized(&self, x: &Tensor) -> Tensor {
@@ -915,8 +953,10 @@ impl Model {
 
     /// The state before the first layer, in F32 whatever the table is stored in.
     pub fn embed(&self, tokens: &[u32]) -> Tensor {
-        let x = self.embd.select(tokens).to_dtype(DType::F32);
+        // To the device as they are stored: in F32 those of 512 tokens of a model of 8B take 2 ms.
+        let x = self.embd.select_stored(tokens);
         let x = if self.output.name == TABLE { x } else { x.to_device(self.layers[0].device()) };
+        let x = x.to_dtype(DType::F32);
         match self.config.embd_scale {
             Some(scale) => &x * scale,
             None => x,
@@ -937,17 +977,20 @@ impl Model {
         let rows = h.shape()[0];
         let places = self.config.places(&Vec::from_iter(0..rows), h.device());
         let mut cache = KvCache::new();
-        self.config.attention(layer, window, h, &places, &mut Shares::one(rows, &mut cache, None))
+        let seen = self.config.heads(layer, window, h, &places, &mut Shares::one(rows, &mut cache, None));
+        layer.out.forward(&seen)
     }
 
-    /// The last of the states `x` of a sequence after every layer, at the next positions or at others.
-    fn last(&self, x: Tensor, at: Option<&[[usize; 3]]>, s: &mut Session) -> Tensor {
+    /// The last of the states `x` of a sequence after every layer, at the next positions or at others; `None` if it is
+    /// not `wanted`.
+    fn last(&self, x: Tensor, at: Option<&[[usize; 3]]>, s: &mut Session, wanted: bool) -> Option<Tensor> {
         let t = x.shape()[0];
-        self.layers(x, None, &mut [(t, s)], at).narrow(0, t - 1, 1)
+        let rows = [t as u32 - 1];
+        self.layers(x, None, &mut [(t, s)], at, if wanted { &rows } else { &[] })
     }
 
-    /// The states `x` after every layer. The first ones are the next position of each of these
-    /// sequences of a pool, and then come as many as it says of each sequence of `own`.
+    /// The rows `wanted` of the states `x` after every layer, or `None` without any. The first rows of `x` are the next
+    /// position of each of these sequences of a pool, and then come as many as it says of each sequence of `own`.
     /// `at` gives other positions.
     fn layers(
         &self,
@@ -955,7 +998,8 @@ impl Model {
         next: Option<(&mut KvPool, &[usize])>,
         own: &mut [(usize, &mut Session)],
         at: Option<&[[usize; 3]]>,
-    ) -> Tensor {
+        wanted: &[u32],
+    ) -> Option<Tensor> {
         let mut positions = Vec::new();
         let mut pool = next.map(|(pool, ids)| {
             let step = pool.step(ids);
@@ -994,8 +1038,12 @@ impl Model {
                 delta: s.deltas.get_mut(i),
             });
             let mut shares = Shares { pool, own: own.collect() };
-            x = self.config.step(layer, &x, places.as_ref().expect("just made"), &mut shares);
+            let places = places.as_ref().expect("just made");
+            if i + 1 == self.layers.len() {
+                return self.config.step_for(layer, &x, places, &mut shares, wanted);
+            }
+            x = self.config.step(layer, &x, places, &mut shares);
         }
-        x
+        unreachable!("a model has layers")
     }
 }

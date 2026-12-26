@@ -51,6 +51,26 @@ fn logits_do_not_depend_on_the_others() {
     });
 }
 
+/// Only the last token of a prompt goes through the whole last layer, and none of the parts before: the logits are those
+/// of computing all the rows, also after going on.
+#[test]
+fn a_prompt_in_parts_gives_the_logits_of_the_whole() {
+    let (model, _) = open("parts");
+    forja::no_grad(|| {
+        for n in [2, 512, 513, 1100] {
+            let all = tokens(n + 1, n as u64);
+            let mut session = model.session(None);
+            for (from, to) in [(0, n), (n, n + 1)] {
+                let got = model.forward(&all[from..to], &mut session);
+                let want = model.logits(&all, to - 1, 1).reshape(&[model.vocabulary()]);
+                let error = (&got - &want).abs().max().item();
+                let size = want.abs().max().item();
+                assert!(error <= 2e-5 * size, "{n} tokens, up to {to}: {error} of {size}");
+            }
+        }
+    });
+}
+
 /// Thirteen texts of all lengths in three slots, some of them drawn at random, that arrive while
 /// others are being written.
 #[test]
