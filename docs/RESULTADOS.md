@@ -187,15 +187,19 @@ La de CPU es la residente, con las páginas del archivo que llama.cpp proyecta e
 
 ### Leer prompts y cargar en CUDA
 
-25 de diciembre de 2026, RTX 5060 Ti, con los demás programas en pausa.
+26 de diciembre de 2026, RTX 5060 Ti, con los demás programas en pausa.
 
-| Modelo | Leer 512 tokens, tokens/s: al empezar el día | Antes de las teselas | Ahora | llama.cpp | Proporción |
-|---|---:|---:|---:|---:|---:|
-| Qwen3-0.6B `Q8_0` | 8952 | 15307 | 27814 | 31855 | **0,87** |
-| Qwen3-4B `Q4_K_M` | 1264 | 2652 | 4181 | 6841 | **0,61** |
-| Qwen3-8B `Q8_0` | 784 | 1551 | 2481 | 4092 | **0,61** |
+| Modelo | Leer 512 tokens, tokens/s: el 25 por la mañana | Antes de las teselas | Con teselas | Ahora | llama.cpp | Proporción | Techo siendo exactos |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen3-0.6B `Q8_0` | 8952 | 15307 | 27934 | 30273 | 32027 | **0,95** | 1,13 |
+| Qwen3-4B `Q4_K_M` | 1264 | 2652 | 4255 | 4556 | 6857 | **0,66** | 0,79 |
+| Qwen3-8B `Q8_0` | 784 | 1551 | 2490 | 2691 | 4111 | **0,65** | 0,76 |
 
-`bench -p 512 -n 0 -r 5 --cache f16` contra `llama-bench`, mediana de 3 rondas alternadas (las dos primeras columnas son de medidas anteriores). Leer prompts sigue siendo lo más lento frente a llama.cpp. Los textos no cambian: 20 de 20 iguales byte a byte a los de antes, en cuatro modelos y con prompts de unos 5 a 900 tokens.
+`bench -p 512 -n 0 -r 5 --cache f16` contra `llama-bench`, mediana de 3 rondas alternadas (las dos primeras columnas son de medidas anteriores). El techo es un cálculo: los productos a la velocidad de una prueba mínima y el resto como está ([detalle](../../forja-rs/docs/TECHO-PROMPTS-CUDA.md)).
+
+**Los dos bancos hacen el mismo trabajo:** lotes de 512, caché en `f16` y logits solo de la última posición. En el final de la última capa, llama.cpp solo calcula esa posición; desde esta medida, inferllm-rs también. Una diferencia va en contra de inferllm-rs: crea la caché dentro del tiempo medido y `llama-bench` antes de empezar.
+
+ Leer prompts sigue siendo lo más lento frente a llama.cpp. Los textos no cambian: 20 de 20 iguales byte a byte a los de antes, en cuatro modelos y con prompts de unos 5 a 900 tokens.
 
 #### Menos bits por activación
 
@@ -243,7 +247,7 @@ La mejor de 4 rondas alternadas en el 4B y de 2 en el 8B, con el archivo ya en l
 
 Antes de esta fase, inferllm-rs iba a 0,33 veces la velocidad de llama.cpp en CPU y a 0,23 en CUDA: cada token copiaba la caché entera y cada capa eran unas 70 operaciones pequeñas. Ahora la caché se escribe en su sitio, la atención, RMSNorm, RoPE y SwiGLU van en una pasada, y los productos de CPU usan hilos que no se duermen entre bucle y bucle ([detalle](../../forja-rs/docs/BACKENDS.md#operaciones-en-una-pasada)).
 
-**Lo que queda.** Leer el prompt en CUDA va de 1,2 a 1,7 veces más lento que llama.cpp ([PENDIENTE.md](../../forja-rs/docs/PENDIENTE.md)). HIP, Vulkan y OpenCL no se han comparado con llama.cpp.
+**Lo que queda.** Leer el prompt en CUDA va de 1,06 a 1,5 veces más lento que llama.cpp ([PENDIENTE.md](../../forja-rs/docs/PENDIENTE.md)). HIP, Vulkan y OpenCL no se han comparado con llama.cpp.
 
 ## Varias peticiones a la vez
 
