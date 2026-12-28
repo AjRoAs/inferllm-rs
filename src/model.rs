@@ -37,7 +37,15 @@ pub enum RopeScaling {
         trained: Option<usize>,
         length: usize,
     },
+    /// Dynamic NTK as transformers does it for models that ask for it: past the positions of the
+    /// file, each call stretches as much as the sequence needs then, and the keys in the cache keep
+    /// what they had.
+    Dynamic(f32),
 }
+
+/// The key for the factor of [`RopeScaling::Dynamic`], which GGUF does not have. llama.cpp ignores it:
+/// up to the positions of the file nothing changes.
+pub(crate) const DYNAMIC_FACTOR: &str = "rope.scaling.dynamic_factor";
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -71,6 +79,8 @@ pub struct Config {
     /// For models that see images: how many pairs of each head turn with each axis of a position
     /// (time, row and column). They add up to half of the head.
     pub axes: Option<[usize; 3]>,
+    /// The factor of [`RopeScaling::Dynamic`].
+    dynamic: Option<f32>,
     /// The file's YaRN settings and the weight that corrects their magnitude, if any.
     yarn: Yarn,
     yarn_weight: f32,
@@ -167,6 +177,10 @@ impl Config {
                 }
             }
         }
+        if let (true, Some(window)) = (interleaved, window.filter(|&w| w > 0)) {
+            // The first Mistral. llama.cpp reads all the text instead.
+            windows.fill(Some(window));
+        }
         // The 27B models divide by the size of a head as if they filled the embedding.
         let wide = matches!((arch.as_str(), layers), ("gemma2", 46) | ("gemma3", 62));
         let growth = num("attention.temperature_scale").filter(|&b| b != 0.0);
@@ -221,6 +235,7 @@ impl Config {
             rope,
             context,
             axes: None,
+            dynamic: None,
             yarn,
             yarn_weight: num("rope.scaling.yarn_log_multiplier").unwrap_or(0.0) as f32,
             arch: arch.clone(),
@@ -240,7 +255,10 @@ impl Config {
                 )));
             }
         };
-        config.scale_rope(scaling);
+        config.scale_rope(match num(DYNAMIC_FACTOR) {
+            Some(factor) => RopeScaling::Dynamic(factor as f32),
+            None => scaling,
+        });
         Ok(config)
     }
 
@@ -250,8 +268,10 @@ impl Config {
     pub fn scale_rope(&mut self, scaling: RopeScaling) {
         self.rope.scale = 1.0;
         self.rope.yarn = None;
+        self.dynamic = None;
         match scaling {
             RopeScaling::None => {}
+            RopeScaling::Dynamic(factor) => self.dynamic = Some(factor),
             RopeScaling::Linear(factor) => self.rope.scale = 1.0 / factor,
             RopeScaling::Yarn { factor, trained } => {
                 let mut yarn = self.yarn;
@@ -604,6 +624,7 @@ impl Config {
         x.rms_norm(w, self.eps)
     }
 
+    /// Of sequences of one row or of a text from its start.
     pub(crate) fn places(&self, positions: &[usize], device: &Device) -> Places {
         self.places_at(&positions.iter().map(|&p| [p; 3]).collect::<Vec<_>>(), device)
     }
@@ -615,11 +636,36 @@ impl Config {
 
     /// Of positions with an axis each for time, row and column. Text has the same in the three.
     fn places_at(&self, positions: &[[usize; 3]], device: &Device) -> Places {
+        let length = positions.iter().map(|p| p[0] + 1).max().unwrap_or(0);
+        self.places_in(positions, &[(positions.len(), length)], device)
+    }
+
+    /// `lengths` says how many of the positions are of each sequence, in order, and how long the
+    /// sequence is with all that it is reading.
+    fn places_in(&self, positions: &[[usize; 3]], lengths: &[(usize, usize)], device: &Device) -> Places {
         let c = self;
         let at: Arc<[[usize; 3]]> = positions.into();
         let tables = |rope: &Rope| -> Tables {
             let (rope, at, axes, device) = (rope.clone(), at.clone(), c.axes, device.clone());
             LazyLock::new(Box::new(move || tables_of(&rope, &at, axes, &device)))
+        };
+        let stretched = |factor: f32| -> Tables {
+            let rope = |length| c.rope.clone().with_dynamic_ntk(factor, c.context, length);
+            let each: Vec<_> = lengths.iter().map(|&(rows, length)| (rows, rope(length))).collect();
+            let (at, axes, device) = (at.clone(), c.axes, device.clone());
+            LazyLock::new(Box::new(move || {
+                let mut from = 0;
+                let each = each.iter().map(|(rows, rope)| {
+                    from += rows;
+                    tables_of(rope, &at[from - rows..from], axes, &device)
+                });
+                let (cos, sin) = each.unzip();
+                (joined(cos, 0), joined(sin, 0))
+            }))
+        };
+        let global = match c.dynamic {
+            Some(factor) if lengths.iter().any(|&(_, length)| length > c.context) => stretched(factor),
+            _ => tables(&c.rope),
         };
         let positions: Vec<usize> = positions.iter().map(|p| p[0]).collect();
         let growth = c.query_growth.and_then(|(beta, length)| {
@@ -631,7 +677,7 @@ impl Config {
             })
         });
         Places {
-            global: tables(&c.rope),
+            global,
             local: c.local_rope.as_ref().map(tables),
             growth,
         }
@@ -876,8 +922,8 @@ impl Model {
     /// of attention take memory in proportion to the tokens of a part times all the ones before.
     pub fn forward(&self, tokens: &[u32], s: &mut Session) -> Tensor {
         let parts = tokens.chunks(BATCH).enumerate();
-        let end = tokens.len().div_ceil(BATCH);
-        let last = parts.map(|(i, part)| self.last(self.embed(part), None, s, i + 1 == end)).last();
+        let (count, end) = (tokens.len().div_ceil(BATCH), s.len() + tokens.len());
+        let last = parts.map(|(i, part)| self.last(self.embed(part), None, s, end, i + 1 == count)).last();
         let last = last.flatten().expect("no tokens to run");
         self.head(&last).reshape(&[self.vocabulary()])
     }
@@ -901,7 +947,7 @@ impl Model {
             }
         }
         let mut own: Vec<_> = parts.iter_mut().map(|p| (p.tokens.len(), &mut *p.session)).collect();
-        let x = self.layers(self.embed(&tokens), next.map(|n| (n.pool, n.ids)), &mut own, None, &last);
+        let x = self.layers(self.embed(&tokens), next.map(|n| (n.pool, n.ids)), &mut own, 0, None, &last);
         x.map(|x| self.head(&x))
     }
 
@@ -919,7 +965,7 @@ impl Model {
         assert_eq!(x.shape()[0], positions.len(), "a position for each state");
         let parts = positions.chunks(BATCH).enumerate();
         let end = positions.len().div_ceil(BATCH);
-        let run = |(i, at): (usize, &[_])| self.last(x.narrow(0, i * BATCH, at.len()), Some(at), s, i + 1 == end);
+        let run = |(i, at): (usize, &[_])| self.last(x.narrow(0, i * BATCH, at.len()), Some(at), s, 0, i + 1 == end);
         self.normalized(&parts.map(run).last().flatten().expect("no states to run"))
     }
 
@@ -929,7 +975,8 @@ impl Model {
     pub fn advance(&self, x: &Tensor, s: &mut Session) -> Tensor {
         let len = x.shape()[0];
         let part = |at: usize| x.narrow(0, at, BATCH.min(len - at));
-        let last = (0..len).step_by(BATCH).map(|at| self.last(part(at), None, s, at + BATCH >= len)).last();
+        let end = s.len() + len;
+        let last = (0..len).step_by(BATCH).map(|at| self.last(part(at), None, s, end, at + BATCH >= len)).last();
         self.normalized(&last.flatten().expect("no states to run"))
     }
 
@@ -982,21 +1029,22 @@ impl Model {
     }
 
     /// The last of the states `x` of a sequence after every layer, at the next positions or at others; `None` if it is
-    /// not `wanted`.
-    fn last(&self, x: Tensor, at: Option<&[[usize; 3]]>, s: &mut Session, wanted: bool) -> Option<Tensor> {
+    /// not `wanted`. The sequence will have `end` positions once it has read all that it was given.
+    fn last(&self, x: Tensor, at: Option<&[[usize; 3]]>, s: &mut Session, end: usize, wanted: bool) -> Option<Tensor> {
         let t = x.shape()[0];
         let rows = [t as u32 - 1];
-        self.layers(x, None, &mut [(t, s)], at, if wanted { &rows } else { &[] })
+        self.layers(x, None, &mut [(t, s)], end, at, if wanted { &rows } else { &[] })
     }
 
     /// The rows `wanted` of the states `x` after every layer, or `None` without any. The first rows of `x` are the next
     /// position of each of these sequences of a pool, and then come as many as it says of each sequence of `own`.
-    /// `at` gives other positions.
+    /// These are going to have at least `end` positions. `at` gives other positions.
     fn layers(
         &self,
         mut x: Tensor,
         next: Option<(&mut KvPool, &[usize])>,
         own: &mut [(usize, &mut Session)],
+        end: usize,
         at: Option<&[[usize; 3]]>,
         wanted: &[u32],
     ) -> Option<Tensor> {
@@ -1006,9 +1054,11 @@ impl Model {
             positions.extend(step.positions());
             (pool, step)
         });
+        let mut lengths: Vec<_> = positions.iter().map(|p| (1, p + 1)).collect();
         for (rows, s) in own.iter() {
             assert!(*rows > 0, "a sequence without tokens");
             positions.extend(s.len()..s.len() + rows);
+            lengths.push((*rows, end.max(s.len() + rows)));
         }
         let positions = match at {
             Some(at) => at.to_vec(),
@@ -1018,14 +1068,16 @@ impl Model {
         // tokens before.
         let first = positions[0][0];
         let text = positions.iter().zip(first..).all(|(p, i)| *p == [i; 3]);
+        let stretched = self.config.dynamic.is_some() && lengths.iter().any(|l| l.1 > self.config.context);
         let mut places = None;
         for (i, layer) in self.layers.iter().enumerate() {
             let device = layer.device();
             if places.is_none() || x.device() != device {
                 x = x.to_device(device);
-                let make = || Arc::new(self.config.places_at(&positions, device));
+                let make = || Arc::new(self.config.places_in(&positions, &lengths, device));
                 places = Some(match (&pool, &mut *own) {
-                    (None, [(t, s)]) if text && first + *t <= KEPT => {
+                    // Those of a text that is stretched are of no use to others.
+                    (None, [(t, s)]) if text && first + *t <= KEPT && !stretched => {
                         s.places.entry([first, *t, i]).or_insert_with(make).clone()
                     }
                     _ => make(),

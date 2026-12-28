@@ -4,6 +4,8 @@
 
 mod spm;
 
+pub(crate) use spm::byte_of;
+
 use crate::source::Metadata;
 use forja::io::gguf::{Gguf, Value};
 use std::cmp::Reverse;
@@ -67,9 +69,21 @@ enum Kind {
     },
     Spm {
         scores: Vec<f32>,
-        /// Puts a space before the text and after every special token.
-        prefix: bool,
+        prefix: Prefix,
     },
+}
+
+/// Where SentencePiece puts a space that the text does not have: `add_space_prefix` and
+/// `metaspace_prepend_scheme` of GGUF.
+#[derive(Clone, Copy, PartialEq)]
+enum Prefix {
+    Never,
+    /// Before the text and after every special token.
+    Each,
+    /// The same, if there is not one already.
+    Missing,
+    /// Before the text only, if it does not start with one or with a special token.
+    First,
 }
 
 pub struct Tokenizer {
@@ -192,7 +206,16 @@ impl Tokenizer {
                 if scores.len() < tokens.len() {
                     return Err(err("fewer scores than tokens"));
                 }
-                let prefix = flag("tokenizer.ggml.add_space_prefix").unwrap_or(true);
+                let scheme = g.get("tokenizer.ggml.metaspace_prepend_scheme").and_then(Value::as_str);
+                let prefix = match (flag("tokenizer.ggml.add_space_prefix"), scheme) {
+                    (Some(false), _) => Prefix::Never,
+                    (_, None | Some("never")) => Prefix::Each,
+                    (_, Some("always")) => Prefix::Missing,
+                    (_, Some("first")) => Prefix::First,
+                    (_, Some(other)) => {
+                        return Err(err(format!("metaspace_prepend_scheme {other:?} is not supported")));
+                    }
+                };
                 (Kind::Spm { scores, prefix }, Some(1), Some(2), true)
             }
             other => {
@@ -269,8 +292,7 @@ impl Tokenizer {
     /// [`Tokenizer::encode`] without the BOS token, for text that continues other text.
     pub fn encode_raw(&self, text: &str, parse_special: bool) -> Vec<u32> {
         let mut out = Vec::new();
-        let mut after_special = true;
-        for piece in self.pieces(text, parse_special) {
+        for (i, piece) in self.pieces(text, parse_special).into_iter().enumerate() {
             match (piece, &self.kind) {
                 (Piece::Token(id), _) => out.push(id),
                 (Piece::Text(text), Kind::Bpe { split, .. }) => {
@@ -280,7 +302,14 @@ impl Tokenizer {
                 }
                 (Piece::Text(text), Kind::Spm { scores, prefix }) => {
                     let mut spaced = text.replace(' ', spm::SPACE);
-                    if *prefix && after_special {
+                    // Between two stretches of text there is always a special token.
+                    let add = match prefix {
+                        Prefix::Never => false,
+                        Prefix::Each => true,
+                        Prefix::Missing => !spaced.starts_with(spm::SPACE),
+                        Prefix::First => i == 0 && !spaced.starts_with(spm::SPACE),
+                    };
+                    if add {
                         spaced.insert_str(0, spm::SPACE);
                     }
                     let byte = |b: u8| {
@@ -290,7 +319,6 @@ impl Tokenizer {
                     spm::encode(&spaced, &self.ids, scores, byte, &mut out);
                 }
             }
-            after_special = matches!(piece, Piece::Token(_));
         }
         out
     }

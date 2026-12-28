@@ -182,7 +182,7 @@ fn calibrated_models_are_written_and_read_back() {
                 w
             };
             plain.insert(
-                hugging_face_name(name).unwrap(),
+                hugging_face_name("qwen2", name).unwrap(),
                 w.to_device(&Device::cpu()),
             );
         }

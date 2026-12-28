@@ -1,6 +1,9 @@
-"""Token ids of `inferllm-rs tokenize` against `llama-tokenize`, which only read the vocabulary.
+"""Token ids of `inferllm-rs tokenize` against `llama-tokenize`, which only read the vocabulary, or,
+for a directory of Hugging Face, against its tokenizer in transformers.
 
-Usage: python scripts/compare_tokens.py LLAMA_DIR INFERLLM MODEL.gguf [...] [--fuzz 20] [--file TEXT ...]
+Usage: python scripts/compare_tokens.py LLAMA_DIR INFERLLM MODEL.gguf|DIR [...] [--fuzz 20] [--file TEXT ...]
+
+LLAMA_DIR is not used if all are directories.
 
 Texts: the prompts of prompts.py, more with odd spaces, bytes and markup, `--fuzz` random mixtures
 of all of them and of characters of many scripts, and the files given. Exits with 1 on a difference.
@@ -11,6 +14,7 @@ import random
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from prompts import PROMPTS
@@ -57,8 +61,6 @@ def mixture():
 texts = PROMPTS + EXTRA + [mixture() for _ in range(args.fuzz)] + [f.read_text() for f in args.file]
 failed = 0
 with tempfile.TemporaryDirectory() as d:
-    file = Path(d) / "text"
-
     def run(cmd):
         r = subprocess.run([str(c) for c in cmd], capture_output=True)
         if r.returncode != 0:
@@ -66,19 +68,35 @@ with tempfile.TemporaryDirectory() as d:
         return r.stdout.decode(errors="replace")
 
     for model in args.models:
-        same = count = 0
-        for text in texts:
-            file.write_bytes(text.encode())
-            want = run([args.llama_dir / "llama-tokenize", "-m", model, "-f", file, "--ids", "--no-escape", "--log-disable"])
-            want = [int(x) for x in want.strip().strip("[]").split(",") if x.strip()]
+        same = count = signs = 0
+        if model.is_dir():
+            from transformers import AutoTokenizer
+
+            theirs = AutoTokenizer.from_pretrained(model, mistral_format=False)
+
+
+        def both(i):
+            file = Path(d) / str(i)
+            file.write_bytes(texts[i].encode())
+            if model.is_dir():
+                want = theirs(texts[i])["input_ids"]
+            else:
+                want = run([args.llama_dir / "llama-tokenize", "-m", model, "-f", file, "--ids", "--no-escape", "--log-disable"])
+                want = [int(x) for x in want.strip().strip("[]").split(",") if x.strip()]
             got = run([args.forja, "tokenize", "-m", model, "-f", file])
-            got = [int(l.split("->")[0]) for l in got.split("\n") if l.strip()]
+            return want, [int(l.split("->")[0]) for l in got.split("\n") if l.strip()]
+
+        with ThreadPoolExecutor(8) as pool:
+            results = list(pool.map(both, range(len(texts))))
+        for text, (want, got) in zip(texts, results):
             count += len(want)
             if got == want:
                 same += 1
                 continue
             failed += 1
+            # transformers does not take it for a space inside added tokens; llama.cpp does.
+            signs += "\u2581" in text
             i = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
             print(f"  DIFF {model.name} at token {i} of {len(want)}: want {want[i:i + 6]} got {got[i:i + 6]} in {text[:60]!r}")
-        print(f"{model.name}: {same} of {len(texts)} texts, {count} tokens")
+        print(f"{model.name}: {same} of {len(texts)} texts, {count} tokens" + f"; {signs} of the others have a \u2581" * (signs > 0))
 sys.exit(failed > 0)

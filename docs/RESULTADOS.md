@@ -77,6 +77,25 @@ Qwen2.5-0.5B no sirve para esta prueba: su GGUF `fp16` oficial no lleva los peso
 - **Dispositivos.** Qwen3-0.6B sin cuantizar, su GPTQ, su NF4 y el AWQ de Llama 3.2 dan los mismos 24 tokens en CPU, CUDA, Vulkan y OpenCL (RTX 5060 Ti), HIP (Radeon 880M) y XDNA.
 - **Sin comparar con transformers:** mgoin/Qwen3-0.6B-NVFP4 y vllm/Qwen3-0.6B-MXFP8 dan texto correcto en CUDA, pero transformers cuantiza además las activaciones.
 
+### Mistral, Gemma y YaRN desde su directorio
+
+`scripts/compare_transformers.py` contra transformers 5.27, los dos en `f32`. Prompts cortos: los 12 de `scripts/prompts.py`.
+
+| Modelo | Dispositivo | Tokens | Textos iguales | Diferencia media | Máxima |
+|---|---|---|---|---|---|
+| TinyMistral 248M | CUDA | 64 | **12 de 12** | 4,6e-6 | 3,6e-5 |
+| TinyLlama 1.1B | CUDA | 64 | **12 de 12** | 5,5e-6 | 5,7e-5 |
+| Gemma 1 2B | CUDA | 64 | **12 de 12** | 6,4e-6 | 7,3e-5 |
+| Gemma 2 2B | CUDA | 64 | **12 de 12** | 5,2e-6 | 3,6e-5 |
+| Gemma 3 270M | CUDA | 64 | **12 de 12** | 1,5e-5 | 2,7e-4 |
+| Gemma 3 1B | CUDA | 64 | **12 de 12** | 1,6e-5 | 3,5e-4 |
+| Ministral 3 3B (YaRN) | CPU | 24 | **12 de 12** | 4,8e-6 | 8,2e-5 |
+| TinyMistral 248M, prompt de 8954 | CUDA | 32 | **1 de 1** | 1,3e-4 | 2,7e-3 |
+| Gemma 3 270M, prompt de 8953 | CUDA | 32 | **1 de 1** | 2,2e-3 | 2,3e-2 |
+| Ministral 3 3B (YaRN), prompt de 8570 | CPU | 16 | **1 de 1** | 2,3e-4 | 5,4e-3 |
+
+Sin comprobar: Mistral 7B, que en `f32` ocupa 29 GB, y un texto con NTK dinámico.
+
 ## Mistral, Gemma y contextos largos
 
 24 de diciembre de 2026. Greedy con pesos y caché en `f32` en los dos programas; llama.cpp en CPU, con flash attention desactivada. Los pesos son los `Q8_0` publicados, pasados a `f32` con `examples/widen.rs`.

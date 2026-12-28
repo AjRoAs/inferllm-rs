@@ -58,7 +58,7 @@ pub fn quantize(
                 Method::Awq(groups) => awq_layer(model, &mut layer, states, groups, &mut out)?,
             };
             for l in layer.linears() {
-                out.extend(tensors(l, method.checkpoint())?);
+                out.extend(tensors(&model.config.arch, l, method.checkpoint())?);
             }
             model.layers[i] = layer;
             each(i);
@@ -68,7 +68,7 @@ pub fn quantize(
 }
 
 /// The tensors of a quantized layer.
-fn tensors(l: &Linear, checkpoint: Checkpoint) -> Result<BTreeMap<String, Tensor>> {
+fn tensors(arch: &str, l: &Linear, checkpoint: Checkpoint) -> Result<BTreeMap<String, Tensor>> {
     let Weight::Blocks(weight) = &l.weight else {
         unreachable!("{} was quantized", l.name);
     };
@@ -76,7 +76,7 @@ fn tensors(l: &Linear, checkpoint: Checkpoint) -> Result<BTreeMap<String, Tensor
         weight: weight.clone(),
         bias: l.bias.as_ref().map(Param::new),
     };
-    let name = hugging_face_name(&l.name).expect("the layers have names");
+    let name = hugging_face_name(arch, &l.name).expect("the layers have names");
     layer.save(name.strip_suffix(".weight").unwrap(), checkpoint)
 }
 
@@ -249,8 +249,11 @@ fn awq_layer(
         ("ffn_norm", &layer.ffn_norm),
     ] {
         let prefix = wanted[0].strip_suffix("attn_q.weight").unwrap();
-        let name = hugging_face_name(&format!("{prefix}{name}.weight")).unwrap();
-        out.insert(name, norm.to_device(&forja::Device::cpu()));
+        let arch = &model.config.arch;
+        let name = hugging_face_name(arch, &format!("{prefix}{name}.weight")).unwrap();
+        let norm = norm.to_device(&forja::Device::cpu());
+        // Gemma's files have what is added to 1.
+        out.insert(name, if arch.starts_with("gemma") { &norm - 1.0 } else { norm });
     }
 
     let factors = [Some(&query), output.as_ref(), Some(&feed), Some(&down)];

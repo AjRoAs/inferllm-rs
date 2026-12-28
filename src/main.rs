@@ -25,6 +25,10 @@
 //!
 //! `inferllm-rs tokenize -m MODEL -p TEXT`
 //!
+//! `inferllm-rs margin|logprobs -m MODEL -p PROMPT --ref TEXT|--ref-ids "ID ID..."`: where the greedy
+//! choice leaves a text that another program wrote and by how much, or the most likely tokens at each
+//! position of it.
+//!
 //! `inferllm-rs bench -m MODEL [-p 512] [-n 128] [-r 3] [--parallel 16] [--cache f16|f32]`: tokens
 //! per second reading a prompt of `-p` tokens and generating `-n`, as `llama-bench` measures them.
 //! `--parallel` also generates that many texts at once.
@@ -73,9 +77,8 @@ fn margin(
     session: &mut inferllm_rs::Session,
     tokenizer: &Tokenizer,
     prompt: &[u32],
-    text: &str,
+    reference: &[u32],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let reference = tokenizer.encode_raw(text, false);
     let piece = |id: u32| format!("{:?}", String::from_utf8_lossy(&tokenizer.bytes(id, true)));
     forja::no_grad(|| {
         let mut logits = model.forward(prompt, session).to_vec();
@@ -111,12 +114,10 @@ fn margin(
 fn logprobs(
     model: &Model,
     session: &mut inferllm_rs::Session,
-    tokenizer: &Tokenizer,
     prompt: &[u32],
-    text: &str,
+    reference: &[u32],
     k: usize,
 ) {
-    let reference = tokenizer.encode_raw(text, false);
     forja::no_grad(|| {
         let mut logits = model.forward(prompt, session);
         for i in 0..=reference.len() {
@@ -279,6 +280,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let chunks = text::chunks(&source.tokenizer()?, &text, size, most)?;
         let (start, count) = (Instant::now(), chunks.len());
         eprintln!("{}, {count} chunks of {size} tokens", setup.describe());
+        if calibrates {
+            source.calibrates()?;
+        }
         let source = source.place(&setup, size, None)?;
         let mut model = source.load()?;
         let progress = |i: usize, of: usize| {
@@ -391,8 +395,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         num(&["--seed"], 1.0)? as u64,
     );
 
-    let reference = flag(&["--ref"]);
-    let after = reference.as_ref().map_or(n, |text| tokenizer.encode_raw(text, false).len());
+    let reference: Option<Vec<u32>> = match flag(&["--ref-ids"]) {
+        Some(ids) => Some(ids.split_whitespace().map(str::parse).collect::<Result<_, _>>()?),
+        None => flag(&["--ref"]).map(|text| tokenizer.encode_raw(&text, false)),
+    };
+    let after = reference.as_ref().map_or(n, Vec::len);
     let context = num(&["-c"], 0.0)? as usize;
     let t0 = Instant::now();
     let source = source.place(&setup, context.max(ids.len() + after), cache)?;
@@ -422,13 +429,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let model = model;
     let mut session = model.session(cache);
     if command == "margin" {
-        let text = reference.ok_or("margin needs --ref TEXT, the reference continuation")?;
-        return setup.run(|| margin(&model, &mut session, &tokenizer, &ids, &text));
+        let ids_after = reference.ok_or("margin needs --ref TEXT or --ref-ids \"ID ID\", the reference continuation")?;
+        return setup.run(|| margin(&model, &mut session, &tokenizer, &ids, &ids_after));
     }
     if command == "logprobs" {
-        let text = reference.unwrap_or_default();
         let k = num(&["-k"], 10.0)? as usize;
-        setup.run(|| logprobs(&model, &mut session, &tokenizer, &ids, &text, k));
+        setup.run(|| logprobs(&model, &mut session, &ids, &reference.unwrap_or_default(), k));
         return Ok(());
     }
     if command == "chat" {

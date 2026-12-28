@@ -29,7 +29,7 @@ cargo run --release -- generate -m model.gguf -f largo.txt --rope-scaling yarn -
 - **Calibrar GPTQ y AWQ:** `gptq` y `awq` leen un directorio de Hugging Face y escriben otro que transformers carga. Por defecto, 4 bits en grupos de 128 y 128 fragmentos de 512 tokens.
 - **Opciones comunes de forja** (`forja::Setup`): `--device`, `--dtype f32|f16|bf16`, `--imatrix` y `--quant FORMATOS`, que cuantiza al cargar cualquier matriz, con reglas por nombre. `convert` guarda el resultado en GGUF, también desde un directorio de Hugging Face; los formatos que GGUF no tiene (`mxfp8`, `nvfp4`, `nf4`) solo se usan al cargar.
 - **Repartir el modelo:** `--device cuda:0+cpu` deja en la CPU las capas que no caben en la GPU, `--device 20@cuda:0+cpu` fija cuántas van a la GPU (`-ngl 21` en llama.cpp) y `--device auto` lo decide midiendo. Funciona con cualquier combinación de dispositivos, en todas las órdenes salvo `convert`, y da el mismo texto que un solo dispositivo ([resultados](docs/RESULTADOS.md#modelo-repartido-entre-dispositivos)). En `chat`, `-c N` guarda sitio para una conversación de N tokens.
-- **Tokenizador:** BPE a nivel de byte (`tokenizer.ggml.model = gpt2`, o `tokenizer.json`) con los pre-tokenizadores `qwen2`, `qwen35`, `llama3`, `hunyuan-dense` y, en GGUF, `tekken`. SentencePiece (`tokenizer.ggml.model = llama`: LLaMA 2, Mistral, Gemma), solo desde GGUF. Tokens especiales y de usuario como llama.cpp.
+- **Tokenizador:** BPE a nivel de byte (`tokenizer.ggml.model = gpt2`, o `tokenizer.json`) con los pre-tokenizadores `qwen2`, `qwen35`, `llama3`, `hunyuan-dense` y `tekken`. SentencePiece (LLaMA 2, Mistral, Gemma) desde GGUF (`tokenizer.ggml.model = llama`) o `tokenizer.json`, con las puntuaciones de `tokenizer.model` si está. Tokens especiales y de usuario como llama.cpp.
 - **Plantillas de chat** (`src/jinja.rs`, `src/template.rs`): la de `tokenizer.chat_template`, con el resultado de `apply_chat_template` de transformers. Admite herramientas, razonamiento y contenido por partes.
 - **Conversación** (`chat`): cada mensaje lee solo lo nuevo; el resto sigue en la caché.
 - **Varios textos a la vez** (`src/batch.rs`): secuencias de distinta longitud que entran y salen entre un paso y el siguiente, cada una con su caché. Un prompt largo se lee por partes y no para a los demás. Un prompt que empieza como algo ya leído sigue desde ahí. Si falta memoria en el dispositivo, los textos se turnan. Cada uno sale igual que solo ([resultados](docs/RESULTADOS.md#varias-peticiones-a-la-vez)).
@@ -73,7 +73,6 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 ## Límites
 
 - **Tokenizadores que faltan:** WordPiece, Unigram y otros pre-tokenizadores de BPE.
-- **Desde directorios de Hugging Face** faltan Mistral, Gemma, SentencePiece, tekken y YaRN: por ahora, solo con su GGUF.
 - **Sin mezcla de expertos** (Mixtral) ni imágenes (Gemma 3, Ministral 3, Qwen3.5): solo texto.
 - **Qwen3.5 no puede volver atrás:** su atención lineal guarda un resumen, no cada posición. `Session::truncate` a un punto anterior olvida todo, y `chat` vuelve a leer la conversación. Sus capas que adivinan varios tokens (`mtp`) no se usan, y GPTQ y AWQ no lo admiten.
 - **Gemma 2 y 3 27B** tienen otra escala de atención, puesta según llama.cpp, pero no se han probado.
