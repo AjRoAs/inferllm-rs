@@ -2,7 +2,7 @@
 //! depends on the model: which layers share an input and what comes before them.
 
 use crate::Model;
-use crate::model::{Attention, Layer, Linear, Mixer, observe};
+use crate::model::{Attention, Feed, Layer, Linear, Mixer, observe};
 use crate::source::{hugging_face_name, without_head};
 use forja::calibrate::{Gptq, Gram, Groups, awq_clip, awq_scales};
 use forja::io::Weight;
@@ -44,8 +44,8 @@ pub fn quantize(
     method: Method,
     mut each: impl FnMut(usize),
 ) -> Result<BTreeMap<String, Tensor>> {
-    if model.config.delta.is_some() {
-        let why = "GPTQ and AWQ of a model with linear attention are not supported";
+    if model.config.delta.is_some() || model.config.mamba.is_some() || model.config.moe.is_some() {
+        let why = "GPTQ and AWQ of a model with linear attention, Mamba or MoE are not supported";
         return Err(Error::Format(why.into()));
     }
     no_grad(|| {
@@ -159,7 +159,7 @@ fn distance(inputs: &[Tensor], exact: &[Tensor], run: impl Fn(&Tensor) -> Tensor
 fn attention(layer: &mut Layer) -> &mut Attention {
     match &mut layer.mixer {
         Mixer::Attention(a) => a,
-        Mixer::Delta(_) => unreachable!("refused before"),
+        Mixer::Delta(_) | Mixer::Mamba(_) => unreachable!("refused before"),
     }
 }
 
@@ -221,7 +221,10 @@ fn awq_layer(
     let feed = search(&["ffn_gate", "ffn_up"], &inputs[2], &|l, h| {
         model.config.feed(l, h)
     })?;
-    let down = search(&["ffn_down"], &inputs[3], &|l, x| l.down.forward(x))?;
+    let down = search(&["ffn_down"], &inputs[3], &|l, x| match &l.feed {
+        Feed::Dense { down, .. } => down.forward(x),
+        _ => unreachable!("refused before"),
+    })?;
 
     // Each factor goes into a weight, and out of what makes its input.
     let into = |l: &mut Linear, s: &Tensor| l.weight = (&l.weight.tensor() * s).into();
@@ -230,7 +233,8 @@ fn awq_layer(
         l.bias = l.bias.as_ref().map(|b| b / s);
     };
     layer.attn_norm = &layer.attn_norm / &query;
-    layer.ffn_norm = &layer.ffn_norm / &feed;
+    let ffn_norm = layer.ffn_norm.as_mut().expect("dense layer has ffn_norm");
+    *ffn_norm = &*ffn_norm / &feed;
     let mixer = attention(layer);
     for l in [&mut mixer.q, &mut mixer.k, &mut mixer.v] {
         into(l, &query);
@@ -239,14 +243,17 @@ fn awq_layer(
         out_of(&mut mixer.v, s);
         into(&mut mixer.out, s);
     }
-    for l in [&mut layer.gate, &mut layer.up] {
+    let Feed::Dense { gate, up, down: ffn_down } = &mut layer.feed else {
+        unreachable!("refused before");
+    };
+    for l in [&mut *gate, &mut *up] {
         into(l, &feed);
     }
-    out_of(&mut layer.up, &down);
-    into(&mut layer.down, &down);
+    out_of(up, &down);
+    into(ffn_down, &down);
     for (name, norm) in [
         ("attn_norm", &layer.attn_norm),
-        ("ffn_norm", &layer.ffn_norm),
+        ("ffn_norm", layer.ffn_norm.as_ref().expect("dense layer has ffn_norm")),
     ] {
         let prefix = wanted[0].strip_suffix("attn_q.weight").unwrap();
         let arch = &model.config.arch;

@@ -8,6 +8,7 @@ pub mod chat;
 mod delta;
 mod http;
 mod jinja;
+mod mamba;
 pub mod model;
 pub mod quantize;
 pub mod sample;

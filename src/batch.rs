@@ -170,10 +170,10 @@ impl<'a> Batch<'a> {
         }
     }
 
-    /// Whether the model has linear attention, whose state has no positions: it does not fit in a
-    /// pool, so each sequence goes on with its own.
+    /// Whether the model has linear attention or Mamba layers, whose state has no positions: it
+    /// does not fit in a pool, so each sequence goes on with its own.
     fn linear(&self) -> bool {
-        self.model.config.delta.is_some()
+        self.model.config.delta.is_some() || self.model.config.mamba.is_some()
     }
 
     /// Gives slots to the texts that wait, in order.

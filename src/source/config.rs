@@ -90,15 +90,46 @@ fn refuse<T>(what: &str) -> Result<T> {
 pub(super) fn model_metadata(config: &Json) -> Result<Metadata> {
     let config = &complete(config);
     let arch = match config["model_type"].as_str().unwrap_or_default() {
-        arch @ ("llama" | "qwen2" | "qwen3" | "gemma" | "gemma2") => arch,
+        arch @ ("llama" | "qwen2" | "qwen3" | "gemma" | "gemma2" | "mamba") => arch,
         "mistral" if config[WITHIN] == "mistral3" => "mistral3",
-        "mistral" => "llama",
+        "mistral" | "mixtral" => "llama",
+        "qwen2_moe" => "qwen2",
+        "qwen3_moe" => "qwen3",
         "ministral3" => "mistral3",
         "gemma3_text" => "gemma3",
         "qwen3_5_text" => "qwen35",
         "hunyuan_v1_dense" => "hunyuan-dense",
         other => return refuse(&format!("model type {other:?}")),
     };
+    if arch == "mamba" {
+        let int = |key: &str| config[key].as_u64().and_then(|v| u32::try_from(v).ok());
+        let need = |key: &str| int(key).ok_or_else(|| bad(format!("config.json: no {key}")));
+        let embd = need("hidden_size")?;
+        let layers = need("num_hidden_layers")?;
+        let expand = int("expand").unwrap_or(2);
+        let inner = int("intermediate_size").unwrap_or(embd * expand);
+        let state = int("state_size").unwrap_or(16);
+        let conv = int("conv_kernel").unwrap_or(4);
+        let dt_rank = int("time_step_rank").unwrap_or_else(|| embd.div_ceil(16));
+        let context = int("max_position_embeddings").unwrap_or(4096);
+        let eps = config["layer_norm_epsilon"].as_f64().unwrap_or(1e-5);
+        let mut out = Metadata::new();
+        out.insert("general.architecture".into(), Value::String("mamba".into()));
+        let mut put = |key: &str, v: Value| out.insert(format!("mamba.{key}"), v);
+        for (key, v) in [
+            ("block_count", layers),
+            ("embedding_length", embd),
+            ("context_length", context),
+            ("ssm.inner_size", inner),
+            ("ssm.state_size", state),
+            ("ssm.conv_kernel", conv),
+            ("ssm.time_step_rank", dt_rank),
+        ] {
+            put(key, Value::U32(v));
+        }
+        put("attention.layer_norm_rms_epsilon", Value::F32(eps as f32));
+        return Ok(out);
+    }
     // Better no text than a wrong one.
     let gemma = arch.starts_with("gemma");
     for key in ["hidden_act", "hidden_activation"] {
@@ -151,10 +182,12 @@ pub(super) fn model_metadata(config: &Json) -> Result<Metadata> {
     let mut out = Metadata::new();
     out.insert("general.architecture".into(), Value::String(arch.into()));
     let mut put = |key: &str, v: Value| out.insert(format!("{arch}.{key}"), v);
+    let inter = int("moe_intermediate_size").or_else(|| int("intermediate_size"));
+    let inter = inter.ok_or_else(|| bad("config.json: no intermediate_size"))?;
     for (key, v) in [
         ("block_count", layers),
         ("embedding_length", embd),
-        ("feed_forward_length", need("intermediate_size")?),
+        ("feed_forward_length", inter),
         ("attention.head_count", heads),
         ("attention.head_count_kv", int("num_key_value_heads").unwrap_or(heads)),
         ("attention.key_length", head),
@@ -163,6 +196,14 @@ pub(super) fn model_metadata(config: &Json) -> Result<Metadata> {
         ("context_length", context),
     ] {
         put(key, Value::U32(v));
+    }
+    if let Some(experts) = int("num_local_experts").or_else(|| int("num_experts"))
+        && experts > 0
+    {
+        put("expert_count", Value::U32(experts));
+        put("expert_used_count", Value::U32(int("num_experts_per_tok").unwrap_or(2)));
+        let norm = config["norm_topk_prob"].as_bool().unwrap_or(true);
+        put("expert_weights_norm", Value::Bool(norm));
     }
     let eps = config["rms_norm_eps"].as_f64().unwrap_or(1e-6);
     put("attention.layer_norm_rms_epsilon", Value::F32(eps as f32));
@@ -482,7 +523,7 @@ mod tests {
         let c = read(&config).unwrap();
         assert_eq!((c.rope.base, c.rope.scale), (20000.0, 1.0));
         for (key, value) in [
-            ("model_type", json!("mamba")),
+            ("model_type", json!("bert")),
             ("hidden_act", json!("gelu")),
             ("use_sliding_window", json!(true)),
             ("use_bidirectional_attention", json!(true)),

@@ -11,10 +11,11 @@
 //! [`crate::Source::place`].
 
 use crate::delta::{DeltaNet, DeltaShape, DeltaState};
+use crate::mamba::{MambaLayer, MambaShape, MambaState};
 use crate::source::{Metadata, ROPE_FACTORS};
 use forja::io::gguf::{Gguf, Value};
 use forja::io::{Weight, Weights};
-use forja::nn::{AttentionOptions, KvCache, KvPool, PoolStep, Projected, Rope, Yarn};
+use forja::nn::{AttentionOptions, KvCache, KvPool, PoolStep, Projected, Rope, Yarn, route};
 use forja::{DType, Device, Error, Result, Tensor};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -47,6 +48,14 @@ pub enum RopeScaling {
 /// up to the positions of the file nothing changes.
 pub(crate) const DYNAMIC_FACTOR: &str = "rope.scaling.dynamic_factor";
 
+/// Mixture of Experts settings shared by the layers of a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoeConfig {
+    pub experts: usize,
+    pub top_k: usize,
+    pub normalize: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub arch: String,
@@ -75,6 +84,10 @@ pub struct Config {
     pub rotate_first: bool,
     /// The linear attention of Qwen3.5, and which layers have it.
     pub delta: Option<(DeltaShape, Vec<bool>)>,
+    /// Mamba-1 selective state space layers, if the architecture is `mamba`.
+    pub mamba: Option<MambaShape>,
+    /// Mixture of Experts feed-forward settings, if `expert_count > 0`.
+    pub moe: Option<MoeConfig>,
     pub context: usize,
     /// For models that see images: how many pairs of each head turn with each axis of a position
     /// (time, row and column). They add up to half of the head.
@@ -104,7 +117,7 @@ impl Config {
         // Interleaved is ggml's normal mode: the converter reorders the query and key rows for it.
         let (interleaved, gemma) = match arch.as_str() {
             "llama" | "mistral3" => (true, false),
-            "qwen2" | "qwen3" | "qwen35" | "hunyuan-dense" => (false, false),
+            "qwen2" | "qwen3" | "qwen35" | "hunyuan-dense" | "mamba" => (false, false),
             "gemma" | "gemma2" | "gemma3" => (false, true),
             other => {
                 return Err(Error::Format(format!(
@@ -119,11 +132,68 @@ impl Config {
                 .map(|v| v as usize)
                 .ok_or_else(|| Error::Format(format!("missing {}", key(k))))
         };
-        if num("expert_count").is_some_and(|n| n > 0.0) {
-            return Err(Error::Format(
-                "mixtures of experts are not supported".into(),
-            ));
+        if arch == "mamba" {
+            let embd = int("embedding_length")?;
+            let layers = int("block_count")?;
+            let inner = num("ssm.inner_size").map_or(embd * 2, |v| v as usize);
+            let state = num("ssm.state_size").map_or(16, |v| v as usize);
+            let conv = num("ssm.conv_kernel").map_or(4, |v| v as usize);
+            let dt_rank = num("ssm.time_step_rank").map_or(embd.div_ceil(16), |v| v as usize);
+            let context = int("context_length").unwrap_or(4096);
+            let eps = num("attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32;
+            return Ok(Config {
+                arch,
+                layers,
+                embd,
+                heads: 0,
+                kv_heads: 0,
+                head_dim: 0,
+                eps,
+                rope: Rope::new(0, 10000.0),
+                local_rope: None,
+                windows: vec![None; layers],
+                score_scale: None,
+                score_cap: None,
+                logit_cap: None,
+                embd_scale: None,
+                gelu: false,
+                query_growth: None,
+                rotate_first: false,
+                delta: None,
+                mamba: Some(MambaShape {
+                    inner,
+                    state,
+                    conv,
+                    dt_rank,
+                }),
+                moe: None,
+                context,
+                axes: None,
+                dynamic: None,
+                yarn: Yarn::new(context, 1.0),
+                yarn_weight: 0.0,
+            });
         }
+        let moe = match num("expert_count").map(|n| n as usize) {
+            Some(experts) if experts > 0 => {
+                let top_k = num("expert_used_count").map_or(2, |n| n as usize);
+                if top_k == 0 || top_k > experts {
+                    return Err(Error::Format(format!(
+                        "expert_used_count {top_k} out of range for {experts} experts"
+                    )));
+                }
+                let normalize = g
+                    .get(&key("expert_weights_norm"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                Some(MoeConfig {
+                    experts,
+                    top_k,
+                    normalize,
+                })
+            }
+            _ => None,
+        };
         // Better no text than a wrong one.
         let exact = g.get(&key("rope.scaling.yarn_truncate")).and_then(Value::as_bool);
         if exact == Some(false) || num("rope.scaling.attn_factor").is_some_and(|f| f != 1.0) {
@@ -226,6 +296,8 @@ impl Config {
             query_growth: growth.map(|b| (b as f32, yarn.trained)),
             rotate_first: arch == "hunyuan-dense",
             delta,
+            mamba: None,
+            moe,
             layers,
             embd,
             heads,
@@ -386,6 +458,154 @@ pub(crate) struct Attention {
 pub(crate) enum Mixer {
     Attention(Attention),
     Delta(DeltaNet),
+    Mamba(MambaLayer),
+}
+
+#[derive(Clone)]
+pub(crate) struct MoeLayer {
+    pub gate: Linear,
+    pub experts: Vec<[Linear; 3]>,
+    pub shared: Option<([Linear; 3], Option<Linear>)>,
+    pub top_k: usize,
+    pub normalize: bool,
+}
+
+impl MoeLayer {
+    fn load(w: &Weights, i: usize, c: MoeConfig) -> Result<MoeLayer> {
+        let p = |s: &str| format!("blk.{i}.{s}");
+        let gate = Linear::load(w, i, "ffn_gate_inp")?;
+        let mk = |name: String, t: Tensor| Linear {
+            name,
+            weight: Weight::Tensor(t),
+            bias: None,
+        };
+        let experts = if w.contains(&p("ffn_gate_up_exps.weight")) {
+            let gu = w.tensor(&p("ffn_gate_up_exps.weight"))?;
+            let dn = w.tensor(&p("ffn_down_exps.weight"))?;
+            let inter = gu.shape()[1] / 2;
+            (0..c.experts)
+                .map(|e| {
+                    let ge = gu.index_axis(0, e as isize);
+                    [
+                        mk(p(&format!("ffn_gate.{e}.weight")), ge.narrow(0, 0, inter)),
+                        mk(p(&format!("ffn_up.{e}.weight")), ge.narrow(0, inter, inter)),
+                        mk(p(&format!("ffn_down.{e}.weight")), dn.index_axis(0, e as isize)),
+                    ]
+                })
+                .collect()
+        } else if w.contains(&p("ffn_gate_exps.weight")) {
+            let g = w.tensor(&p("ffn_gate_exps.weight"))?;
+            let u = w.tensor(&p("ffn_up_exps.weight"))?;
+            let d = w.tensor(&p("ffn_down_exps.weight"))?;
+            (0..c.experts)
+                .map(|e| {
+                    [
+                        mk(p(&format!("ffn_gate.{e}.weight")), g.index_axis(0, e as isize)),
+                        mk(p(&format!("ffn_up.{e}.weight")), u.index_axis(0, e as isize)),
+                        mk(p(&format!("ffn_down.{e}.weight")), d.index_axis(0, e as isize)),
+                    ]
+                })
+                .collect()
+        } else {
+            (0..c.experts)
+                .map(|e| {
+                    Ok([
+                        Linear::load(w, i, &format!("ffn_gate.{e}"))?,
+                        Linear::load(w, i, &format!("ffn_up.{e}"))?,
+                        Linear::load(w, i, &format!("ffn_down.{e}"))?,
+                    ])
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        let shared = if w.contains(&p("ffn_gate_shexp.weight")) {
+            let ex = [
+                Linear::load(w, i, "ffn_gate_shexp")?,
+                Linear::load(w, i, "ffn_up_shexp")?,
+                Linear::load(w, i, "ffn_down_shexp")?,
+            ];
+            let sgate = if w.contains(&p("ffn_gate_inp_shexp.weight")) {
+                Some(Linear::load(w, i, "ffn_gate_inp_shexp")?)
+            } else {
+                None
+            };
+            Some((ex, sgate))
+        } else {
+            None
+        };
+        Ok(MoeLayer {
+            gate,
+            experts,
+            shared,
+            top_k: c.top_k,
+            normalize: c.normalize,
+        })
+    }
+
+    fn run_expert(ex: &[Linear; 3], h: &Tensor, gelu: bool) -> Tensor {
+        let [gate, up, down] = ex;
+        let both = [gate, up];
+        if !gelu && both.iter().all(|l| l.bias.is_none()) {
+            both.iter().for_each(|l| seen(&l.name, h));
+            return down.forward(&Weight::swiglu(&gate.weight, &up.weight, h));
+        }
+        let [g, u] = Linear::products(both, h);
+        let (g, u) = (gate.biased(g), up.biased(u));
+        let f = if gelu { &g.gelu() * &u } else { g.swiglu(&u) };
+        down.forward(&f)
+    }
+
+    fn forward(&self, h: &Tensor, gelu: bool) -> Tensor {
+        let &[tokens, embd] = h.shape() else {
+            panic!("MoE expects [tokens, embd], got {:?}", h.shape());
+        };
+        let logits = self.gate.forward(h).to_dtype(DType::F32);
+        let routing = route(&logits, self.top_k, self.normalize);
+        let assigned = routing.indices.to_vec_i32();
+        let k = self.top_k;
+        let mut buckets: Vec<(Vec<u32>, Vec<u32>)> = vec![(Vec::new(), Vec::new()); self.experts.len()];
+        for (slot, &expert) in assigned.iter().enumerate() {
+            buckets[expert as usize].0.push((slot / k) as u32);
+            buckets[expert as usize].1.push(slot as u32);
+        }
+        let flat_weights = routing.weights.reshape(&[tokens * k]);
+        let mut out = Tensor::zeros(&[tokens, embd], h.device());
+        for (e, (toks, slots)) in buckets.into_iter().enumerate() {
+            if toks.is_empty() {
+                continue;
+            }
+            let x_e = h.select(&toks);
+            let y_e = MoeLayer::run_expert(&self.experts[e], &x_e, gelu).to_dtype(DType::F32);
+            let w_e = flat_weights.index_select(0, &slots).unsqueeze(-1);
+            let weighted = &y_e * &w_e;
+            let idx = Tensor::from_i32(
+                toks.iter().map(|&t| t as i32).collect(),
+                &[toks.len(), 1],
+                h.device(),
+            )
+            .expand(&[toks.len(), embd]);
+            out = out.scatter_along_axis(0, &idx, &weighted, true);
+        }
+        if let Some((shared, sgate)) = &self.shared {
+            let mut s = MoeLayer::run_expert(shared, h, gelu).to_dtype(DType::F32);
+            if let Some(sg) = sgate {
+                s = &s * &sg.forward(h).to_dtype(DType::F32).sigmoid();
+            }
+            out = &out + &s;
+        }
+        out
+    }
+}
+
+#[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Feed {
+    Dense {
+        gate: Linear,
+        up: Linear,
+        down: Linear,
+    },
+    Moe(Box<MoeLayer>),
+    None,
 }
 
 #[derive(Clone)]
@@ -393,10 +613,8 @@ pub(crate) struct Layer {
     pub attn_norm: Tensor,
     pub mixer: Mixer,
     pub attn_post_norm: Option<Tensor>,
-    pub ffn_norm: Tensor,
-    pub gate: Linear,
-    pub up: Linear,
-    pub down: Linear,
+    pub ffn_norm: Option<Tensor>,
+    pub feed: Feed,
     pub ffn_post_norm: Option<Tensor>,
     /// How far back it sees: see [`Config::windows`].
     pub window: Option<usize>,
@@ -439,8 +657,11 @@ impl Layer {
         let find = |s: &str| w.find(&p(s)).map(|t| t.map(|t| t.to_dtype(DType::F32)));
         let norm = |s: &str| w.tensor(&p(s)).map(|t| t.to_dtype(DType::F32));
         let linear = |s: &str| Linear::load(w, i, s);
-        let mixer = match &c.delta {
-            Some((shape, linear)) if linear[like] => Mixer::Delta(DeltaNet::load(w, i, shape)?),
+        let mixer = match (&c.delta, &c.mamba) {
+            (_, Some(shape)) => Mixer::Mamba(MambaLayer::load(w, i, shape)?),
+            (Some((shape, linear)), None) if linear[like] => {
+                Mixer::Delta(DeltaNet::load(w, i, shape)?)
+            }
             _ => Mixer::Attention(Attention {
                 q: linear("attn_q")?,
                 k: linear("attn_k")?,
@@ -451,34 +672,55 @@ impl Layer {
                 gated: c.delta.is_some(),
             }),
         };
+        if matches!(mixer, Mixer::Mamba(_)) {
+            return Ok(Layer {
+                attn_norm: norm("attn_norm.weight")?,
+                mixer,
+                attn_post_norm: None,
+                ffn_norm: None,
+                feed: Feed::None,
+                ffn_post_norm: None,
+                window: None,
+            });
+        }
         // Files of Qwen3.5 call the norm before the feed-forward layer by the place it has.
         let (after, before) = match c.delta {
-            Some(_) => (None, norm("post_attention_norm.weight")?),
-            None => (find("post_attention_norm.weight")?, norm("ffn_norm.weight")?),
+            Some(_) => (None, Some(norm("post_attention_norm.weight")?)),
+            None => (
+                find("post_attention_norm.weight")?,
+                Some(norm("ffn_norm.weight")?),
+            ),
         };
-        let both = p("ffn_gate_up.weight");
-        let [gate, up] = if w.contains(&both) {
-            let weight = w.weight(&both)?;
-            let half = weight.shape()[0] / 2;
-            let part = |s: &str, at| -> Result<Linear> {
-                Ok(Linear {
-                    name: p(&format!("{s}.weight")),
-                    weight: weight.rows(at, half)?,
-                    bias: None,
-                })
-            };
-            [part("ffn_gate", 0)?, part("ffn_up", half)?]
+        let feed = if let Some(moe) = c.moe {
+            Feed::Moe(Box::new(MoeLayer::load(w, i, moe)?))
         } else {
-            [linear("ffn_gate")?, linear("ffn_up")?]
+            let both = p("ffn_gate_up.weight");
+            let [gate, up] = if w.contains(&both) {
+                let weight = w.weight(&both)?;
+                let half = weight.shape()[0] / 2;
+                let part = |s: &str, at| -> Result<Linear> {
+                    Ok(Linear {
+                        name: p(&format!("{s}.weight")),
+                        weight: weight.rows(at, half)?,
+                        bias: None,
+                    })
+                };
+                [part("ffn_gate", 0)?, part("ffn_up", half)?]
+            } else {
+                [linear("ffn_gate")?, linear("ffn_up")?]
+            };
+            Feed::Dense {
+                gate,
+                up,
+                down: linear("ffn_down")?,
+            }
         };
         Ok(Layer {
             attn_norm: norm("attn_norm.weight")?,
             mixer,
             attn_post_norm: after,
             ffn_norm: before,
-            gate,
-            up,
-            down: linear("ffn_down")?,
+            feed,
             ffn_post_norm: find("post_ffw_norm.weight")?,
             window: c.windows[like],
         })
@@ -491,8 +733,24 @@ impl Layer {
         let mut all = match &self.mixer {
             Mixer::Attention(a) => vec![&a.q, &a.k, &a.v, &a.out],
             Mixer::Delta(d) => vec![&d.qkv, &d.gate, &d.alpha, &d.beta, &d.out],
+            Mixer::Mamba(m) => vec![&m.in_proj, &m.x_proj, &m.dt_proj, &m.out_proj],
         };
-        all.extend([&self.gate, &self.up, &self.down]);
+        match &self.feed {
+            Feed::Dense { gate, up, down } => all.extend([gate, up, down]),
+            Feed::Moe(m) => {
+                all.push(&m.gate);
+                for ex in &m.experts {
+                    all.extend(ex.iter());
+                }
+                if let Some((sh, sg)) = &m.shared {
+                    all.extend(sh.iter());
+                    if let Some(sg) = sg {
+                        all.push(sg);
+                    }
+                }
+            }
+            Feed::None => {}
+        }
         all
     }
     pub fn linears_mut(&mut self) -> Vec<&mut Linear> {
@@ -501,8 +759,26 @@ impl Layer {
             Mixer::Delta(d) => {
                 vec![&mut d.qkv, &mut d.gate, &mut d.alpha, &mut d.beta, &mut d.out]
             }
+            Mixer::Mamba(m) => {
+                vec![&mut m.in_proj, &mut m.x_proj, &mut m.dt_proj, &mut m.out_proj]
+            }
         };
-        all.extend([&mut self.gate, &mut self.up, &mut self.down]);
+        match &mut self.feed {
+            Feed::Dense { gate, up, down } => all.extend([gate, up, down]),
+            Feed::Moe(m) => {
+                all.push(&mut m.gate);
+                for ex in &mut m.experts {
+                    all.extend(ex.iter_mut());
+                }
+                if let Some((sh, sg)) = &mut m.shared {
+                    all.extend(sh.iter_mut());
+                    if let Some(sg) = sg {
+                        all.push(sg);
+                    }
+                }
+            }
+            Feed::None => {}
+        }
         all
     }
     /// By its name in GGUF, such as `attn_q`.
@@ -532,18 +808,34 @@ pub struct Session {
     places: HashMap<[usize; 3], Arc<Places>>,
     /// Of the layers with linear attention.
     deltas: Vec<DeltaState>,
+    /// Of the layers with Mamba.
+    mambas: Vec<MambaState>,
+    /// Tokens read so far (for architectures without `KvCache` layers, such as pure Mamba).
+    pos: usize,
 }
 
 /// Positions whose tables a [`Session`] keeps.
 const KEPT: usize = 32;
 
 impl Session {
-    /// Of a model without linear attention.
+    /// Of a model without linear attention or Mamba.
     pub(crate) fn of(caches: Vec<KvCache>) -> Session {
-        Session { caches, places: HashMap::new(), deltas: Vec::new() }
+        let pos = caches.iter().map(KvCache::len).max().unwrap_or(0);
+        Session {
+            caches,
+            places: HashMap::new(),
+            deltas: Vec::new(),
+            mambas: Vec::new(),
+            pos,
+        }
     }
     pub fn len(&self) -> usize {
-        self.caches.iter().map(KvCache::len).max().unwrap_or(0)
+        self.caches
+            .iter()
+            .map(KvCache::len)
+            .max()
+            .unwrap_or(0)
+            .max(self.pos)
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -557,17 +849,23 @@ impl Session {
     pub fn caches(&self) -> &[KvCache] {
         &self.caches
     }
+    /// Whether this session can rewind to an earlier position without resetting.
+    pub fn can_rewind(&self) -> bool {
+        self.deltas.is_empty() && self.mambas.is_empty()
+    }
     /// Forgets everything after the first `len` positions and returns how many are left: none if
-    /// the model has linear attention, which cannot go back.
+    /// the model has linear attention or Mamba, which cannot go back.
     pub fn truncate(&mut self, len: usize) -> usize {
-        let len = match self.deltas.is_empty() || len >= self.len() {
+        let len = match self.can_rewind() || len >= self.len() {
             true => len.min(self.len()),
             false => 0,
         };
         if len == 0 {
             self.deltas.fill(DeltaState::default());
+            self.mambas.fill(MambaState::default());
         }
         self.caches.iter_mut().for_each(|c| c.truncate(len));
+        self.pos = len;
         len
     }
 }
@@ -601,11 +899,25 @@ struct Own<'a> {
     rows: usize,
     cache: &'a mut KvCache,
     delta: Option<&'a mut DeltaState>,
+    mamba: Option<&'a mut MambaState>,
 }
 
 impl<'a> Shares<'a> {
-    pub fn one(rows: usize, cache: &'a mut KvCache, delta: Option<&'a mut DeltaState>) -> Shares<'a> {
-        Shares { pool: None, own: vec![Own { rows, cache, delta }] }
+    pub fn one(
+        rows: usize,
+        cache: &'a mut KvCache,
+        delta: Option<&'a mut DeltaState>,
+        mamba: Option<&'a mut MambaState>,
+    ) -> Shares<'a> {
+        Shares {
+            pool: None,
+            own: vec![Own {
+                rows,
+                cache,
+                delta,
+                mamba,
+            }],
+        }
     }
 }
 
@@ -707,12 +1019,12 @@ impl Config {
             None => x,
         };
         let h = self.norm(x, &layer.attn_norm);
-        let a = match (&layer.mixer, &self.delta) {
-            (Mixer::Attention(a), _) => {
+        let a = match (&layer.mixer, &self.delta, &self.mamba) {
+            (Mixer::Attention(a), _, _) => {
                 let seen = self.heads(a, layer.window, &h, places, shares);
                 (!wanted.is_empty()).then(|| a.out.forward(&pick(&seen)))
             }
-            (Mixer::Delta(d), Some((shape, _))) => {
+            (Mixer::Delta(d), Some((shape, _)), _) => {
                 assert!(shares.pool.is_none(), "a pool has no state for linear attention");
                 let mut at = 0;
                 let each = shares.own.iter_mut().map(|own| {
@@ -723,10 +1035,24 @@ impl Config {
                 let y = joined(each.collect(), 0);
                 (!wanted.is_empty()).then(|| pick(&y))
             }
-            _ => unreachable!("linear attention has a shape"),
+            (Mixer::Mamba(m), _, Some(shape)) => {
+                assert!(shares.pool.is_none(), "a pool has no state for Mamba");
+                let mut at = 0;
+                let each = shares.own.iter_mut().map(|own| {
+                    let state = own.mamba.as_mut().expect("Mamba layer has a state");
+                    at += own.rows;
+                    m.forward(&h.narrow(0, at - own.rows, own.rows), shape, state)
+                });
+                let y = joined(each.collect(), 0);
+                (!wanted.is_empty()).then(|| pick(&y))
+            }
+            _ => unreachable!("mixer matches config"),
         }?;
         let x = &pick(x) + &after(a, &layer.attn_post_norm);
-        let f = self.feed(layer, &self.norm(&x, &layer.ffn_norm));
+        let Some(ffn_norm) = &layer.ffn_norm else {
+            return Some(x);
+        };
+        let f = self.feed(layer, &self.norm(&x, ffn_norm));
         Some(&x + &after(f, &layer.ffn_post_norm))
     }
 
@@ -847,19 +1173,25 @@ impl Config {
     }
 
     pub(crate) fn feed(&self, layer: &Layer, h: &Tensor) -> Tensor {
-        let both = [&layer.gate, &layer.up];
-        if !self.gelu && both.iter().all(|l| l.bias.is_none()) {
-            both.iter().for_each(|l| seen(&l.name, h));
-            return layer.down.forward(&Weight::swiglu(&layer.gate.weight, &layer.up.weight, h));
+        match &layer.feed {
+            Feed::Dense { gate, up, down } => {
+                let both = [gate, up];
+                if !self.gelu && both.iter().all(|l| l.bias.is_none()) {
+                    both.iter().for_each(|l| seen(&l.name, h));
+                    return down.forward(&Weight::swiglu(&gate.weight, &up.weight, h));
+                }
+                let [g, u] = Linear::products(both, h);
+                let (g, u) = (gate.biased(g), up.biased(u));
+                let f = if self.gelu {
+                    &g.gelu() * &u
+                } else {
+                    g.swiglu(&u)
+                };
+                down.forward(&f)
+            }
+            Feed::Moe(moe) => moe.forward(h, self.gelu),
+            Feed::None => h.clone(),
         }
-        let [gate, up] = Linear::products(both, h);
-        let (gate, up) = (layer.gate.biased(gate), layer.up.biased(up));
-        let f = if self.gelu {
-            &gate.gelu() * &up
-        } else {
-            gate.swiglu(&up)
-        };
-        layer.down.forward(&f)
     }
 }
 
@@ -912,7 +1244,18 @@ impl Model {
         Session {
             caches: vec![c; self.layers.len()],
             places: HashMap::new(),
-            deltas: self.config.delta.iter().flat_map(|(_, on)| on.iter().map(|_| DeltaState::default())).collect(),
+            deltas: self
+                .config
+                .delta
+                .iter()
+                .flat_map(|(_, on)| on.iter().map(|_| DeltaState::default()))
+                .collect(),
+            mambas: if self.config.mamba.is_some() {
+                vec![MambaState::default(); self.layers.len()]
+            } else {
+                Vec::new()
+            },
+            pos: 0,
         }
     }
 
@@ -926,6 +1269,22 @@ impl Model {
         let last = parts.map(|(i, part)| self.last(self.embed(part), None, s, end, i + 1 == count)).last();
         let last = last.flatten().expect("no tokens to run");
         self.head(&last).reshape(&[self.vocabulary()])
+    }
+
+    /// Runs `tokens` after the ones already in `s` and returns the logits `[tokens.len(), vocab]`
+    /// after every token (for speculative decoding verification).
+    pub fn forward_all(&self, tokens: &[u32], s: &mut Session) -> Tensor {
+        assert!(!tokens.is_empty(), "no tokens to run");
+        let end = s.len() + tokens.len();
+        let mut out = Vec::new();
+        for part in tokens.chunks(BATCH) {
+            let wanted: Vec<u32> = (0..part.len() as u32).collect();
+            let x = self
+                .layers(self.embed(part), None, &mut [(part.len(), s)], end, None, &wanted)
+                .expect("wanted rows");
+            out.push(self.head(&x));
+        }
+        joined(out, 0)
     }
 
     /// Runs the tokens of several sequences at once, each after the ones already in its cache, and
@@ -1015,8 +1374,17 @@ impl Model {
         let x = x.to_device(layer.device());
         let rows = x.shape()[0];
         let places = self.config.places(&Vec::from_iter(0..rows), x.device());
-        let (cache, delta) = (&mut KvCache::new(), &mut DeltaState::default());
-        self.config.step(layer, &x, &places, &mut Shares::one(rows, cache, Some(delta)))
+        let (cache, delta, mamba) = (
+            &mut KvCache::new(),
+            &mut DeltaState::default(),
+            &mut MambaState::default(),
+        );
+        self.config.step(
+            layer,
+            &x,
+            &places,
+            &mut Shares::one(rows, cache, Some(delta), Some(mamba)),
+        )
     }
 
     /// Attention over a text of its own.
@@ -1024,7 +1392,9 @@ impl Model {
         let rows = h.shape()[0];
         let places = self.config.places(&Vec::from_iter(0..rows), h.device());
         let mut cache = KvCache::new();
-        let seen = self.config.heads(layer, window, h, &places, &mut Shares::one(rows, &mut cache, None));
+        let seen = self
+            .config
+            .heads(layer, window, h, &places, &mut Shares::one(rows, &mut cache, None, None));
         layer.out.forward(&seen)
     }
 
@@ -1084,15 +1454,20 @@ impl Model {
                 });
             }
             let pool = pool.as_mut().map(|(pool, step)| (&mut **pool, step, i));
-            let own = own.iter_mut().map(|(rows, s)| Own {
+            let own_shares = own.iter_mut().map(|(rows, s)| Own {
                 rows: *rows,
                 cache: &mut s.caches[i],
                 delta: s.deltas.get_mut(i),
+                mamba: s.mambas.get_mut(i),
             });
-            let mut shares = Shares { pool, own: own.collect() };
+            let mut shares = Shares { pool, own: own_shares.collect() };
             let places = places.as_ref().expect("just made");
             if i + 1 == self.layers.len() {
-                return self.config.step_for(layer, &x, places, &mut shares, wanted);
+                let y = self.config.step_for(layer, &x, places, &mut shares, wanted);
+                for (rows, s) in own.iter_mut() {
+                    s.pos += *rows;
+                }
+                return y;
             }
             x = self.config.step(layer, &x, places, &mut shares);
         }

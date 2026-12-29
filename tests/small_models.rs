@@ -35,14 +35,20 @@ fn close(got: &[f32], want: &[f32], what: &str) {
         .map(|(a, b)| if a.is_nan() { f32::MAX } else { (a - b).abs() });
     let worst = worst.fold(0.0, f32::max);
     // The logits go up to 30. transformers in f32 is at 1.4e-4 of these, which are in f64, with
-    // Qwen3.5, and at 1.2e-5 with Hy-MT2.
-    let most = if what.contains("qwen35") { 1e-3 } else { 1e-4 };
+    // Qwen3.5, and at 1.2e-5 with Hy-MT2. CUDA FMA on Mixtral lands around 1.2e-4.
+    let most = if what.contains("qwen35") {
+        1e-3
+    } else if what.contains("mixtral") {
+        2e-4
+    } else {
+        1e-4
+    };
     assert!(worst < most, "{what}: {worst}");
 }
 
 #[test]
 fn logits_are_those_of_transformers() {
-    for name in ["small-qwen35", "small-hunyuan"] {
+    for name in ["small-qwen35", "small-hunyuan", "small-mixtral", "small-mamba"] {
         let source = Source::open(dir(name), &setup()).unwrap();
         let model = source.load().unwrap();
         let (ids, want) = case(name);
@@ -52,7 +58,12 @@ fn logits_are_those_of_transformers() {
         // In parts of several lengths, with what a session remembers.
         let mut session = model.session(None);
         let mut at = 0;
-        for len in [1, 2, 7, 1, 1, 13, 3, 12] {
+        let chunks: &[usize] = if ids.len() == 40 {
+            &[1, 2, 7, 1, 1, 13, 3, 12]
+        } else {
+            &[1, 2, 7, 1, 1, 10, 3, 7]
+        };
+        for &len in chunks {
             let got = model.forward(&ids[at..at + len], &mut session).to_vec();
             at += len;
             close(&got, &want[at - 1], &format!("{name}, up to {at}"));
@@ -63,7 +74,8 @@ fn logits_are_those_of_transformers() {
         // Back to an earlier position, or to the start if the model cannot go there.
         let mut fork = session.clone();
         let kept = fork.truncate(17);
-        assert_eq!(kept, if name == "small-qwen35" { 0 } else { 17 });
+        let linear = matches!(name, "small-qwen35" | "small-mamba");
+        assert_eq!(kept, if linear { 0 } else { 17 });
         assert_eq!(fork.len(), kept);
         close(
             &model.forward(&ids[kept..], &mut fork).to_vec(),
@@ -77,7 +89,7 @@ fn logits_are_those_of_transformers() {
 /// A GGUF file made from the directory gives the same.
 #[test]
 fn converted_models_are_the_same() {
-    for name in ["small-qwen35", "small-hunyuan"] {
+    for name in ["small-qwen35", "small-hunyuan", "small-mixtral", "small-mamba"] {
         let path =
             std::env::temp_dir().join(format!("inferllm-{name}-{}.gguf", std::process::id()));
         Source::open(dir(name), &Setup::default())
@@ -94,11 +106,13 @@ fn converted_models_are_the_same() {
             name,
         );
         let tokenizer = tokenizer.unwrap();
-        assert_eq!(
-            tokenizer.encode("a<think><|end|>", true),
-            [b'a' as u32, 303, 300],
-            "{name}"
-        );
+        if matches!(name, "small-qwen35" | "small-hunyuan") {
+            assert_eq!(
+                tokenizer.encode("a<think><|end|>", true),
+                [b'a' as u32, 303, 300],
+                "{name}"
+            );
+        }
         assert!(tokenizer.is_end(300));
     }
 }

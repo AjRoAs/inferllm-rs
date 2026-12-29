@@ -8,6 +8,7 @@ mod config;
 mod vocabulary;
 
 use crate::delta::DeltaState;
+use crate::mamba::MambaState;
 use crate::model::{HEAD, Layer, Shares, TABLE};
 use crate::{Config, Model, Template, Tokenizer};
 use forja::io::gguf::{self, Value};
@@ -38,7 +39,7 @@ pub struct Source {
 }
 
 /// Names in a layer: Hugging Face's, after `model.layers.N.`, and GGUF's, after `blk.N.`.
-const IN_LAYER: [(&str, &str); 22] = [
+const IN_LAYER: [(&str, &str); 28] = [
     ("self_attn.q_proj", "attn_q"),
     ("self_attn.k_proj", "attn_k"),
     ("self_attn.v_proj", "attn_v"),
@@ -49,6 +50,13 @@ const IN_LAYER: [(&str, &str); 22] = [
     ("mlp.up_proj", "ffn_up"),
     ("mlp.down_proj", "ffn_down"),
     ("input_layernorm", "attn_norm"),
+    // MoE (Mixtral, Qwen2-MoE, Qwen3-MoE).
+    ("block_sparse_moe.gate", "ffn_gate_inp"),
+    ("mlp.gate", "ffn_gate_inp"),
+    ("mlp.shared_expert.gate_proj", "ffn_gate_shexp"),
+    ("mlp.shared_expert.up_proj", "ffn_up_shexp"),
+    ("mlp.shared_expert.down_proj", "ffn_down_shexp"),
+    ("mlp.shared_expert_gate", "ffn_gate_inp_shexp"),
     // Hy-MT2.
     ("self_attn.query_layernorm", "attn_q_norm"),
     ("self_attn.key_layernorm", "attn_k_norm"),
@@ -67,10 +75,23 @@ const IN_LAYER: [(&str, &str); 22] = [
     ("mlp.gate_up_proj", "ffn_gate_up"),
 ];
 
+/// Names in a Mamba layer: Hugging Face's, after `backbone.layers.N.`, and GGUF's, after `blk.N.`.
+const MAMBA_LAYER: [(&str, &str); 6] = [
+    ("norm", "attn_norm"),
+    ("mixer.in_proj", "ssm_in"),
+    ("mixer.conv1d", "ssm_conv1d"),
+    ("mixer.x_proj", "ssm_x"),
+    ("mixer.dt_proj", "ssm_dt"),
+    ("mixer.out_proj", "ssm_out"),
+];
+
 /// The names in a layer of `arch`. `post_attention_layernorm` is what comes after attention in all
 /// of them, but only Gemma 2 and 3 normalize there the output of attention: in the others it is the
 /// input of the feed-forward layer.
-fn in_layer(arch: &str) -> impl Iterator<Item = (&'static str, &'static str)> {
+fn in_layer(arch: &str) -> Vec<(&'static str, &'static str)> {
+    if arch == "mamba" {
+        return MAMBA_LAYER.to_vec();
+    }
     let norms: &[(&str, &str)] = match arch {
         "gemma2" | "gemma3" => &[
             ("post_attention_layernorm", "post_attention_norm"),
@@ -80,14 +101,17 @@ fn in_layer(arch: &str) -> impl Iterator<Item = (&'static str, &'static str)> {
         "qwen35" => &[("post_attention_layernorm", "post_attention_norm")],
         _ => &[("post_attention_layernorm", "ffn_norm")],
     };
-    IN_LAYER.iter().chain(norms).copied()
+    IN_LAYER.iter().chain(norms).copied().collect()
 }
 
 /// The same for tensors that are not the weight or the bias of a module.
 const ALONE: [(&str, &str); 2] = [("linear_attn.A_log", "ssm_a"), ("linear_attn.dt_bias", "ssm_dt.bias")];
-const OUTSIDE: [(&str, &str); 3] = [
+const MAMBA_ALONE: [(&str, &str); 2] = [("mixer.A_log", "ssm_a"), ("mixer.D", "ssm_d")];
+const OUTSIDE: [(&str, &str); 5] = [
     ("model.embed_tokens", "token_embd"),
     ("model.norm", "output_norm"),
+    ("backbone.embeddings", "token_embd"),
+    ("backbone.norm_f", "output_norm"),
     ("lm_head", "output"),
 ];
 
@@ -103,6 +127,14 @@ const GPTQMODEL: [(&str, &str); 4] = [
 /// `model.layers.0.self_attn.q_proj.weight`. `arch` is GGUF's name of the architecture. `None` if it
 /// is not one of these models.
 pub fn hugging_face_name(arch: &str, gguf: &str) -> Option<String> {
+    if arch == "mamba" {
+        for (theirs, ours) in MAMBA_ALONE {
+            let layer = gguf.strip_suffix(ours).and_then(|g| g.strip_prefix("blk."));
+            if let Some(layer) = layer.and_then(|l| l.strip_suffix('.')) {
+                return layer.parse::<usize>().ok().map(|i| format!("backbone.layers.{i}.{theirs}"));
+            }
+        }
+    }
     for (theirs, ours) in ALONE {
         let layer = gguf.strip_suffix(ours).and_then(|g| g.strip_prefix("blk."));
         if let Some(layer) = layer.and_then(|l| l.strip_suffix('.')) {
@@ -111,34 +143,62 @@ pub fn hugging_face_name(arch: &str, gguf: &str) -> Option<String> {
     }
     let (module, end) = gguf.rsplit_once('.')?;
     let Some(rest) = module.strip_prefix("blk.") else {
-        let (theirs, _) = OUTSIDE.iter().find(|(_, ours)| *ours == module)?;
-        return Some(format!("{theirs}.{end}"));
+        let prefix = if arch == "mamba" { "backbone." } else { "model." };
+        let found = OUTSIDE
+            .iter()
+            .find(|(theirs, ours)| *ours == module && (theirs.starts_with(prefix) || *theirs == "lm_head"))
+            .or_else(|| OUTSIDE.iter().find(|(_, ours)| *ours == module));
+        return found.map(|(theirs, _)| format!("{theirs}.{end}"));
     };
     let (layer, module) = rest.split_once('.')?;
     layer.parse::<usize>().ok()?;
-    let (theirs, _) = in_layer(arch).find(|(_, ours)| *ours == module)?;
-    Some(format!("model.layers.{layer}.{theirs}.{end}"))
+    // Stacked or per-expert MoE weights.
+    if matches!(
+        module,
+        "ffn_gate_up_exps" | "ffn_gate_exps" | "ffn_up_exps" | "ffn_down_exps"
+    ) {
+        return Some(format!("model.layers.{layer}.mlp.experts.{module}.{end}"));
+    }
+    if let Some((kind, expert)) = module.split_once('.')
+        && expert.parse::<usize>().is_ok()
+        && matches!(kind, "ffn_gate" | "ffn_up" | "ffn_down")
+    {
+        let proj = match kind {
+            "ffn_gate" => "gate_proj",
+            "ffn_up" => "up_proj",
+            _ => "down_proj",
+        };
+        return Some(format!("model.layers.{layer}.mlp.experts.{expert}.{proj}.{end}"));
+    }
+    let (theirs, _) = in_layer(arch).into_iter().find(|(_, ours)| *ours == module)?;
+    let root = if arch == "mamba" { "backbone" } else { "model" };
+    Some(format!("{root}.layers.{layer}.{theirs}.{end}"))
 }
 
 /// From the names of Hugging Face to those of GGUF, and what GGUF stores in another way. If `tied`,
 /// the output matrix is left out.
-fn names(tied: bool, arch: &str) -> Result<Remap> {
-    names_after(Remap::new(), tied, arch)
+fn names(tied: bool, arch: &str, moe: bool) -> Result<Remap> {
+    names_after(Remap::new(), tied, arch, moe)
 }
 
 /// Adds to `remap` the changes from the names of Hugging Face, `model.layers.0.mlp.up_proj.weight`,
 /// to those that [`Model::with_config`] reads. For a language model inside a larger network: rename
 /// its part to these names first.
 pub fn gguf_names(remap: Remap, tied: bool) -> Result<Remap> {
-    names_after(remap, tied, "")
+    names_after(remap, tied, "", false)
 }
 
-fn names_after(mut remap: Remap, tied: bool, arch: &str) -> Result<Remap> {
+fn names_after(mut remap: Remap, tied: bool, arch: &str, moe: bool) -> Result<Remap> {
     let escape = |s: &str| s.replace('.', "\\.");
     for (from, to) in GPTQMODEL {
-        remap = remap.rename(from, to)?;
+        if moe && from == r"\.mlp\.(gate|up|down)\." {
+            remap = remap.rename(r"\.mlp\.(up|down)\.", ".mlp.${1}_proj.")?;
+        } else {
+            remap = remap.rename(from, to)?;
+        }
     }
     let qwen35 = arch == "qwen35";
+    let mamba = arch == "mamba";
     if matches!(arch, "qwen35" | "gemma3" | "mistral3") {
         remap = remap
             // Only the text: without what reads images or guesses several tokens at once.
@@ -152,8 +212,51 @@ fn names_after(mut remap: Remap, tied: bool, arch: &str) -> Result<Remap> {
             remap = remap.rename(&from, &format!("blk.$1.{ours}"))?;
         }
     }
+    if mamba {
+        for (theirs, ours) in MAMBA_ALONE {
+            let from = format!("^backbone\\.layers\\.(\\d+)\\.{}$", escape(theirs));
+            remap = remap.rename(&from, &format!("blk.$1.{ours}"))?;
+        }
+    }
+    let root = if mamba { "backbone" } else { "model" };
+    if !mamba {
+        // MoE experts: stacked (transformers 5.x) and per-expert (Mixtral, Qwen2/3-MoE).
+        remap = remap
+            .rename(
+                "^model\\.layers\\.(\\d+)\\.(mlp|block_sparse_moe)\\.experts\\.gate_up_proj$",
+                "blk.$1.ffn_gate_up_exps.weight",
+            )?
+            .rename(
+                "^model\\.layers\\.(\\d+)\\.(mlp|block_sparse_moe)\\.experts\\.down_proj$",
+                "blk.$1.ffn_down_exps.weight",
+            )?
+            .rename(
+                "^model\\.layers\\.(\\d+)\\.block_sparse_moe\\.experts\\.(\\d+)\\.w1\\.",
+                "blk.$1.ffn_gate.$2.",
+            )?
+            .rename(
+                "^model\\.layers\\.(\\d+)\\.block_sparse_moe\\.experts\\.(\\d+)\\.w3\\.",
+                "blk.$1.ffn_up.$2.",
+            )?
+            .rename(
+                "^model\\.layers\\.(\\d+)\\.block_sparse_moe\\.experts\\.(\\d+)\\.w2\\.",
+                "blk.$1.ffn_down.$2.",
+            )?
+            .rename(
+                "^model\\.layers\\.(\\d+)\\.mlp\\.experts\\.(\\d+)\\.gate_proj\\.",
+                "blk.$1.ffn_gate.$2.",
+            )?
+            .rename(
+                "^model\\.layers\\.(\\d+)\\.mlp\\.experts\\.(\\d+)\\.up_proj\\.",
+                "blk.$1.ffn_up.$2.",
+            )?
+            .rename(
+                "^model\\.layers\\.(\\d+)\\.mlp\\.experts\\.(\\d+)\\.down_proj\\.",
+                "blk.$1.ffn_down.$2.",
+            )?;
+    }
     for (theirs, ours) in in_layer(arch) {
-        let from = format!("^model\\.layers\\.(\\d+)\\.{}\\.", escape(theirs));
+        let from = format!("^{root}\\.layers\\.(\\d+)\\.{}\\.", escape(theirs));
         remap = remap.rename(&from, &format!("blk.$1.{ours}."))?;
     }
     for (theirs, ours) in OUTSIDE {
@@ -171,6 +274,14 @@ fn names_after(mut remap: Remap, tied: bool, arch: &str) -> Result<Remap> {
     if qwen35 {
         remap = remap
             .map("(^output|_q|_k|attn|attention)_norm\\.weight$", move |t| &whole(t) + 1.0)?
+            .map("\\.ssm_a$", move |t| whole(t).exp().neg())?
+            .map("\\.ssm_conv1d\\.weight$", |t| {
+                let shape = [t.shape()[0], t.len() / t.shape()[0].max(1)];
+                t.reshape(&shape)
+            })?;
+    }
+    if mamba {
+        remap = remap
             .map("\\.ssm_a$", move |t| whole(t).exp().neg())?
             .map("\\.ssm_conv1d\\.weight$", |t| {
                 let shape = [t.shape()[0], t.len() / t.shape()[0].max(1)];
@@ -196,7 +307,10 @@ fn check(weights: &Weights, config: &Json, arch: &str) -> Result<()> {
         ),
     };
     for name in weights.names() {
-        let known = (name.ends_with(".weight") || name.ends_with(".bias") || name.ends_with(".ssm_a"))
+        let known = (name.ends_with(".weight")
+            || name.ends_with(".bias")
+            || name.ends_with(".ssm_a")
+            || name.ends_with(".ssm_d"))
             && hugging_face_name(arch, name).is_some();
         if !known {
             return Err(bad(format!("tensor {name} is not supported{method}")));
@@ -217,7 +331,7 @@ fn check(weights: &Weights, config: &Json, arch: &str) -> Result<()> {
 /// Whether the output matrix is a copy of the table of embeddings. If a file says that they are
 /// the same but has two that differ, transformers uses both.
 fn repeats_the_table(path: &Path, arch: &str) -> Result<bool> {
-    let w = Weights::open(path)?.remap(names(false, arch)?)?;
+    let w = Weights::open(path)?.remap(names(false, arch, false)?)?;
     if !w.contains(HEAD) || w.info(TABLE) != w.info(HEAD) {
         return Ok(false);
     }
@@ -269,8 +383,9 @@ impl Source {
         let config = config::complete(&config::text_config(whole));
         let mut metadata = config::model_metadata(&config)?;
         let arch = metadata["general.architecture"].as_str().unwrap_or_default().to_string();
+        let moe = metadata.contains_key(&format!("{arch}.expert_count"));
         let tied = config["tie_word_embeddings"] == true && repeats_the_table(path, &arch)?;
-        let weights = weights.remap(names(tied, &arch)?)?;
+        let weights = weights.remap(names(tied, &arch, moe)?)?;
         check(&weights, &config, &arch)?;
         let optional = |name: &str| {
             let path = dir.join(name);
@@ -325,10 +440,16 @@ impl Source {
             let (layer, config) = (Layer::load(w, 0, &config, 0)?, config.clone());
             let mut cache = cache.map_or_else(KvCache::new, KvCache::with_dtype);
             let mut delta = DeltaState::default();
+            let mut mamba = MambaState::default();
             Ok(Box::new(move |x| {
                 let at = cache.len();
                 let places = config.places(&[at], x.device());
-                config.step(&layer, x, &places, &mut Shares::one(1, &mut cache, Some(&mut delta)))
+                config.step(
+                    &layer,
+                    x,
+                    &places,
+                    &mut Shares::one(1, &mut cache, Some(&mut delta), Some(&mut mamba)),
+                )
             }))
         })?;
         for m in placement.measured() {
@@ -365,7 +486,7 @@ impl Source {
             return Err(bad("a model of Hugging Face converts only to .gguf"));
         }
         let config = Config::from_metadata(&self.metadata)?;
-        let mut remap = names(self.tied, &config.arch)?;
+        let mut remap = names(self.tied, &config.arch, config.moe.is_some())?;
         if config.rope.interleaved {
             let (heads, kv_heads) = (config.heads, config.kv_heads);
             remap = remap
@@ -602,7 +723,7 @@ mod tests {
         forja::io::save(&file, &theirs.map(one).into()).unwrap();
         let w = Weights::open(&file)
             .unwrap()
-            .remap(names(false, "llama").unwrap())
+            .remap(names(false, "llama", false).unwrap())
             .unwrap();
         let ours = [
             "blk.1.attn_k",
