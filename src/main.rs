@@ -57,7 +57,8 @@ use forja::io::Recipe;
 use forja::{DType, Setup};
 use inferllm_rs::quantize::{Method, quantize};
 use inferllm_rs::{
-    Chat, Model, RopeScaling, Sampler, Source, Template, TextStream, Tokenizer, generate, server, text,
+    Chat, Model, RopeScaling, Sampler, Source, Template, TextStream, Tokenizer, generate,
+    generate_speculative, server, text,
 };
 use std::io::{BufRead, IsTerminal, Write};
 use std::time::Instant;
@@ -454,12 +455,40 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut printer = Printer::default();
     let mut first = None;
     let t1 = Instant::now();
-    let out = setup.run(|| {
-        generate(&model, &mut session, &tokenizer, &mut sampler, &ids, n, |id| {
-            first.get_or_insert_with(|| t1.elapsed());
-            printer.push(&tokenizer.bytes(id, false));
-        })
-    });
+    let (out, spec_stats) = if let Some(draft_path) = flag(&["--draft"]) {
+        let lookahead = num(&["--draft-tokens"], 4.0)?.max(1.0) as usize;
+        let draft_source = Source::open(&draft_path, &setup)?
+            .place(&setup, context.max(ids.len() + n + lookahead), cache)?;
+        let draft = draft_source.load()?;
+        let mut draft_session = draft.session(cache);
+        draft_session.reserve(ids.len() + n + lookahead);
+        let (out, stats) = setup.run(|| {
+            generate_speculative(
+                &model,
+                &mut session,
+                &draft,
+                &mut draft_session,
+                &tokenizer,
+                &mut sampler,
+                &ids,
+                n,
+                lookahead,
+                |id| {
+                    first.get_or_insert_with(|| t1.elapsed());
+                    printer.push(&tokenizer.bytes(id, false));
+                },
+            )
+        })?;
+        (out, Some(stats))
+    } else {
+        let out = setup.run(|| {
+            generate(&model, &mut session, &tokenizer, &mut sampler, &ids, n, |id| {
+                first.get_or_insert_with(|| t1.elapsed());
+                printer.push(&tokenizer.bytes(id, false));
+            })
+        });
+        (out, None)
+    };
     printer.end();
     let total = t1.elapsed();
     let first = first.unwrap_or(total);
@@ -473,6 +502,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         out.len(),
         rest as f64 / (total - first).as_secs_f64().max(1e-9),
     );
+    if let Some(stats) = spec_stats {
+        eprintln!(
+            "speculative: {}/{} accepted ({:.1}%), {} target steps",
+            stats.accepted,
+            stats.drafted,
+            stats.acceptance_rate() * 100.0,
+            stats.target_steps,
+        );
+    }
     if has("--ids") {
         eprintln!("prompt ids: {ids:?}");
         eprintln!("generated ids: {out:?}");
