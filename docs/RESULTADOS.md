@@ -419,6 +419,14 @@ Qwen2.5-0.5B-Instruct, 4 bits, grupos de 128; GPTQ simétrico con amortiguación
 - **GPTQModel 7.15 guarda con nombres propios** (`self_attn.q`, `mlp.down`, `model.token_embedding`). inferllm-rs los lee; escribe siempre los de Hugging Face.
 - **Sin medir:** otros modelos y tamaños, 2 y 8 bits con un modelo real, `--order energy` y la velocidad de calibrar.
 
+## Etapa 5: MoE, Mamba, servidor ampliado y decodificación especulativa
+
+29 de diciembre de 2026 (rama `stage5-pesos-llm`).
+
+- **Arquitecturas (`tests/small_models.rs`, `tests/batch.rs`, `scripts/gen_stage5_models.py`):** modelos pequeños con pesos aleatorios de Mixtral (`mixtral`, 4 expertos, `top_k = 2`, GQA 4/2; el mismo cargador admite `qwen2_moe` y `qwen3_moe`) y Mamba (`mamba`, `d_model = 48`, `d_state = 8`, `d_conv = 4`) comparados contra `transformers` 5.x en `f64` (pasada entera, sesión por tramos, `truncate`, conversión a GGUF y `Batch`). Diferencia máxima `< 1e-4` en CPU y `< 2e-4` en CUDA en ambos.
+- **Servidor (`tests/server.rs`, `src/grammar.rs`):** `logprobs` y `top_logprobs` (en `/v1/completions` y `/v1/chat/completions`, con y sin streaming), `presence_penalty`, `frequency_penalty`, `logit_bias`, salida restringida byte a byte (GBNF, `response_format: json_object` y `json_schema`) y `tools` / `tool_choice` (`none`, `auto`, `required`, función concreta, `role: "tool"` y `finish_reason: "tool_calls"`). 10 de 10 pruebas HTTP reales pasan.
+- **Decodificación especulativa (`tests/speculate.rs`, `inferllm-rs generate --draft MODEL [--draft-tokens 4]`):** a `temperature == 0`, secuencia idéntica token a token a `generate` en CPU y CUDA tanto con borrador propio (100 % de aceptación y menos pasos del modelo objetivo) como con un borrador menor de 1 capa con rechazos frecuentes y rebobinado de caché KV. Rechaza limpiamente modelos cuya sesión no puede rebobinar (Mamba / DeltaNet).
+
 ## Cómo repetirlo
 
 ```sh
