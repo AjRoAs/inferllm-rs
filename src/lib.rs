@@ -6,6 +6,7 @@
 pub mod batch;
 pub mod chat;
 mod delta;
+pub mod grammar;
 mod http;
 mod jinja;
 mod mamba;
@@ -21,8 +22,9 @@ pub mod tokenizer;
 
 pub use batch::Batch;
 pub use chat::Chat;
+pub use grammar::Grammar;
 pub use model::{Config, Model, RopeScaling, Session};
-pub use sample::Sampler;
+pub use sample::{Sampler, TokenLogprob};
 pub use source::{Source, gguf_names};
 pub use stream::TextStream;
 pub use template::Template;

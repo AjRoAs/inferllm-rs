@@ -27,7 +27,7 @@ pub fn tokens(n: usize, seed: u64) -> Vec<u32> {
 }
 
 pub fn greedy(prompt: Vec<u32>, max: usize) -> Request {
-    Request { prompt, max, sampler: Sampler::greedy(), ignore_end: false }
+    Request { prompt, max, sampler: Sampler::greedy(), ignore_end: false, grammar: None }
 }
 
 pub fn alone(model: &Model, tokenizer: &Tokenizer, prompt: &[u32], max: usize, mut s: Sampler) -> Vec<u32> {
@@ -49,6 +49,7 @@ pub fn step(batch: &mut Batch, all: &mut All) {
         assert!(got.last.is_none(), "{event:?} after the end");
         match event {
             Event::Start { cached } => got.cached = cached,
+            Event::Logprob(_) => {}
             Event::Token(token) => got.tokens.push(token),
             last => got.last = Some(last),
         }

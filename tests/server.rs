@@ -238,15 +238,21 @@ fn wrong_requests_are_refused() {
         ("/v1/completions", json!({"prompt": "a", "stop": [1]})),
         ("/v1/completions", json!({"prompt": "a", "stream": 1})),
         ("/v1/completions", json!({"prompt": "a", "n": 1000})),
-        ("/v1/completions", json!({"prompt": "a", "logprobs": 3})),
+        ("/v1/completions", json!({"prompt": "a", "logprobs": 6})),
         ("/v1/completions", json!({"prompt": "a", "echo": true})),
-        ("/v1/completions", json!({"prompt": "a", "logit_bias": {"5": 1}})),
+        ("/v1/completions", json!({"prompt": "a", "logit_bias": {"9999": 1}})),
+        ("/v1/completions", json!({"prompt": "a", "logit_bias": {"5": 200}})),
+        ("/v1/completions", json!({"prompt": "a", "presence_penalty": 3.0})),
+        ("/v1/completions", json!({"prompt": "a", "frequency_penalty": -2.5})),
+        ("/v1/completions", json!({"prompt": "a", "grammar": "root ::= missing"})),
         (chat, json!({"messages": []})),
         (chat, json!({"messages": ["x"]})),
         (chat, json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}]})),
+        (chat, json!({"messages": user, "top_logprobs": 3})),
         (chat, json!({"messages": user, "tools": [{"type": "function"}]})),
-        (chat, json!({"messages": user, "response_format": {"type": "json_object"}})),
-        (chat, json!({"messages": user, "presence_penalty": 0.5})),
+        (chat, json!({"messages": user, "tool_choice": "required"})),
+        (chat, json!({"messages": user, "response_format": {"type": "json_schema"}})),
+        (chat, json!({"messages": user, "presence_penalty": 2.5})),
     ] {
         let answer = post(address, path, body.clone());
         assert_eq!(answer.status, 400, "{body}: {}", answer.body);
@@ -360,4 +366,308 @@ fn who_leaves_frees_its_place() {
         let waited = start.elapsed();
         assert!(waited < one * 20 + Duration::from_millis(600), "{waited:?}, and a text takes {one:?}");
     }
+}
+
+#[test]
+fn logprobs_penalties_and_logit_bias() {
+    let (address, _) = start("lp-bias", 2, None);
+
+    // 1. /v1/completions logprobs (non-streaming and streaming).
+    for stream in [false, true] {
+        let body = json!({
+            "prompt": "hello",
+            "max_tokens": 6,
+            "temperature": 0,
+            "logprobs": 3,
+            "ignore_eos": true,
+            "stream": stream
+        });
+        let ans = post(address, "/v1/completions", body);
+        assert_eq!(ans.status, 200, "{}", ans.body);
+        if !stream {
+            let v = ans.json();
+            let lp = &v["choices"][0]["logprobs"];
+            let tokens = lp["tokens"].as_array().unwrap();
+            let lps = lp["token_logprobs"].as_array().unwrap();
+            let tops = lp["top_logprobs"].as_array().unwrap();
+            let offsets = lp["text_offset"].as_array().unwrap();
+            assert_eq!(tokens.len(), 6);
+            assert_eq!((lps.len(), tops.len(), offsets.len()), (6, 6, 6));
+            for i in 0..6 {
+                let p = lps[i].as_f64().unwrap();
+                assert!(p <= 1e-6, "logprob must be <= 0, got {p}");
+                let top = tops[i].as_object().unwrap();
+                // Multiple raw non-UTF8 byte tokens can map to U+FFFD in the JSON object key.
+                assert!((1..=3).contains(&top.len()), "{top:?}");
+                let best = top.values().map(|x| x.as_f64().unwrap()).fold(f64::NEG_INFINITY, f64::max);
+                assert!((p - best).abs() < 1e-4, "greedy token should match top logprob");
+            }
+        } else {
+            let events = ans.events();
+            let lp_chunks: Vec<_> = events
+                .iter()
+                .filter(|e| !e["choices"][0]["logprobs"].is_null())
+                .collect();
+            assert_eq!(lp_chunks.len(), 6);
+        }
+    }
+
+    // 2. /v1/chat/completions logprobs + top_logprobs (non-streaming and streaming).
+    let messages = json!([{"role": "user", "content": "hi"}]);
+    for stream in [false, true] {
+        let body = json!({
+            "messages": messages,
+            "max_completion_tokens": 5,
+            "temperature": 0,
+            "logprobs": true,
+            "top_logprobs": 4,
+            "ignore_eos": true,
+            "stream": stream
+        });
+        let ans = post(address, "/v1/chat/completions", body);
+        assert_eq!(ans.status, 200, "{}", ans.body);
+        if !stream {
+            let content = ans.json()["choices"][0]["logprobs"]["content"].as_array().unwrap().clone();
+            assert_eq!(content.len(), 5);
+            for item in &content {
+                assert!(item["token"].is_string());
+                assert!(item["logprob"].as_f64().unwrap() <= 1e-6);
+                assert!(item["bytes"].is_array());
+                assert_eq!(item["top_logprobs"].as_array().unwrap().len(), 4);
+            }
+        } else {
+            let events = ans.events();
+            let n: usize = events
+                .iter()
+                .filter_map(|e| e["choices"][0]["logprobs"]["content"].as_array())
+                .map(Vec::len)
+                .sum();
+            assert_eq!(n, 5);
+        }
+    }
+
+    // 3. logit_bias forces a specific token ('Z' = id 90).
+    let biased = post(
+        address,
+        "/v1/completions",
+        json!({
+            "prompt": "hello",
+            "max_tokens": 5,
+            "temperature": 0,
+            "ignore_eos": true,
+            "logit_bias": {"90": 100.0}
+        }),
+    );
+    assert_eq!(biased.status, 200, "{}", biased.body);
+    assert_eq!(biased.json()["choices"][0]["text"], "ZZZZZ");
+
+    // 4. presence_penalty / frequency_penalty push away from a repeated biased token.
+    let rep = post(
+        address,
+        "/v1/completions",
+        json!({
+            "prompt": "hello",
+            "max_tokens": 6,
+            "temperature": 0,
+            "ignore_eos": true,
+            "logit_bias": {"90": 1.0, "89": 0.5},
+            "presence_penalty": 2.0,
+            "frequency_penalty": 2.0
+        }),
+    );
+    assert_eq!(rep.status, 200, "{}", rep.body);
+    let text = rep.json()["choices"][0]["text"].as_str().unwrap().to_string();
+    assert_ne!(text, "ZZZZZZ", "penalties should discourage repeating the same token");
+}
+
+#[test]
+fn constrained_json_schema_and_grammar() {
+    let (address, _) = start("grammar", 2, None);
+    let messages = json!([{"role": "user", "content": "hi"}]);
+
+    // 1. response_format: json_object (slight bias toward closing quotes/braces for random weights)
+    let obj_ans = post(
+        address,
+        "/v1/chat/completions",
+        json!({
+            "messages": messages,
+            "max_completion_tokens": 64,
+            "temperature": 0,
+            "logit_bias": {"34": 3.0, "125": 3.0},
+            "response_format": {"type": "json_object"}
+        }),
+    );
+    assert_eq!(obj_ans.status, 200, "{}", obj_ans.body);
+    let content = obj_ans.json()["choices"][0]["message"]["content"].as_str().unwrap().to_string();
+    let parsed: Json = serde_json::from_str(&content)
+        .unwrap_or_else(|e| panic!("not valid JSON ({e}): {content:?}"));
+    assert!(parsed.is_object(), "{parsed}");
+
+    // 2. response_format: json_schema
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "ok": {"type": "boolean"},
+            "kind": {"type": "string", "enum": ["a", "b"]},
+            "count": {"type": "integer"}
+        },
+        "required": ["ok", "kind", "count"],
+        "additionalProperties": false
+    });
+    let schema_ans = post(
+        address,
+        "/v1/chat/completions",
+        json!({
+            "messages": messages,
+            "max_completion_tokens": 64,
+            "temperature": 0,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "reply", "schema": schema, "strict": true}
+            }
+        }),
+    );
+    assert_eq!(schema_ans.status, 200, "{}", schema_ans.body);
+    let content = schema_ans.json()["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let parsed: Json = serde_json::from_str(&content)
+        .unwrap_or_else(|e| panic!("not valid JSON ({e}): {content:?}"));
+    let map = parsed.as_object().unwrap();
+    assert_eq!(map.len(), 3, "{parsed}");
+    assert!(map["ok"].is_boolean(), "{parsed}");
+    assert!(matches!(map["kind"].as_str(), Some("a" | "b")), "{parsed}");
+    assert!(map["count"].is_i64(), "{parsed}");
+
+    // 3. Custom GBNF grammar on /v1/completions
+    let gbnf_ans = post(
+        address,
+        "/v1/completions",
+        json!({
+            "prompt": "answer:",
+            "max_tokens": 16,
+            "temperature": 0,
+            "grammar": "root ::= (\"yes\" | \"no\") \"-\" [0-9] [0-9]"
+        }),
+    );
+    assert_eq!(gbnf_ans.status, 200, "{}", gbnf_ans.body);
+    let out = gbnf_ans.json()["choices"][0]["text"].as_str().unwrap().to_string();
+    let (head, tail) = out.split_once('-').unwrap_or_else(|| panic!("bad grammar output: {out:?}"));
+    assert!(matches!(head, "yes" | "no"), "{out:?}");
+    assert_eq!(tail.len(), 2, "{out:?}");
+    assert!(tail.bytes().all(|b| b.is_ascii_digit()), "{out:?}");
+}
+
+#[test]
+fn tools_and_tool_choice() {
+    let (address, _) = start("tools", 2, None);
+    let tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "unit": {"type": "string", "enum": ["c", "f"]}
+                    },
+                    "required": ["unit"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_time",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "utc": {"type": "boolean"}
+                    },
+                    "required": ["utc"],
+                    "additionalProperties": false
+                }
+            }
+        }
+    ]);
+    let messages = json!([{"role": "user", "content": "weather"}]);
+
+    // 1. Named tool_choice (non-streaming and streaming).
+    for stream in [false, true] {
+        let ans = post(
+            address,
+            "/v1/chat/completions",
+            json!({
+                "messages": messages,
+                "max_completion_tokens": 64,
+                "temperature": 0,
+                "tools": tools,
+                "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+                "stream": stream
+            }),
+        );
+        assert_eq!(ans.status, 200, "{}", ans.body);
+        if !stream {
+            let v = ans.json();
+            let choice = &v["choices"][0];
+            assert_eq!(choice["finish_reason"], "tool_calls", "{v}");
+            let calls = choice["message"]["tool_calls"].as_array().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["type"], "function");
+            assert_eq!(calls[0]["function"]["name"], "get_weather");
+            let args: Json = serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+            assert!(matches!(args["unit"].as_str(), Some("c" | "f")), "{args}");
+        } else {
+            let events = ans.events();
+            let tc_event = events
+                .iter()
+                .find(|e| e["choices"][0]["delta"]["tool_calls"].is_array())
+                .unwrap_or_else(|| panic!("no tool_calls delta in {events:?}"));
+            let call = &tc_event["choices"][0]["delta"]["tool_calls"][0];
+            assert_eq!(call["function"]["name"], "get_weather");
+            let args: Json = serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+            assert!(matches!(args["unit"].as_str(), Some("c" | "f")), "{args}");
+            assert_eq!(events.last().unwrap()["choices"][0]["finish_reason"], "tool_calls");
+        }
+    }
+
+    // 2. tool_choice: "required" chooses one of the declared tools.
+    let req = post(
+        address,
+        "/v1/chat/completions",
+        json!({
+            "messages": messages,
+            "max_completion_tokens": 64,
+            "temperature": 0,
+            "tools": tools,
+            "tool_choice": "required"
+        }),
+    );
+    assert_eq!(req.status, 200, "{}", req.body);
+    let v = req.json();
+    assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{v}");
+    let name = v["choices"][0]["message"]["tool_calls"][0]["function"]["name"].as_str().unwrap();
+    assert!(matches!(name, "get_weather" | "get_time"), "{name}");
+
+    // 3. Follow-up turn with role: "tool" and tool_choice: "none".
+    let followup = post(
+        address,
+        "/v1/chat/completions",
+        json!({
+            "messages": [
+                {"role": "user", "content": "weather"},
+                {"role": "assistant", "content": null, "tool_calls": v["choices"][0]["message"]["tool_calls"]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "{\"temp\": 22}"}
+            ],
+            "max_completion_tokens": 8,
+            "temperature": 0,
+            "tools": tools,
+            "tool_choice": "none"
+        }),
+    );
+    assert_eq!(followup.status, 200, "{}", followup.body);
+    assert!(followup.json()["choices"][0]["message"].get("tool_calls").is_none());
 }

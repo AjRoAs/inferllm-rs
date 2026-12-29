@@ -7,8 +7,9 @@
 //! of one. The caches stay after a text ends: a prompt that starts like something already read
 //! continues from there.
 
+use crate::grammar::{Grammar, GrammarState};
 use crate::model::{BATCH, Next, Part};
-use crate::{Model, Sampler, Session, Tokenizer};
+use crate::{Model, Sampler, Session, TokenLogprob, Tokenizer};
 use forja::nn::KvPool;
 use forja::{DType, Error, Result};
 use std::collections::VecDeque;
@@ -26,12 +27,16 @@ pub struct Request {
     pub sampler: Sampler,
     /// Goes on after the tokens that end a text.
     pub ignore_end: bool,
+    /// Optional byte-level grammar constraining generated tokens.
+    pub grammar: Option<Grammar>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// The prompt starts to be read; its first `cached` tokens already were.
     Start { cached: usize },
+    /// Log-probabilities for the immediately following [`Event::Token`].
+    Logprob(TokenLogprob),
     Token(u32),
     /// Nothing more comes after these three.
     End,
@@ -44,10 +49,13 @@ struct Job {
     id: u64,
     /// The prompt and what has been generated.
     tokens: Vec<u32>,
+    /// Number of prompt tokens at the start of `tokens`.
+    prompt_len: usize,
     /// How long `tokens` can get.
     limit: usize,
     sampler: Sampler,
     ignore_end: bool,
+    grammar: Option<GrammarState>,
     started: bool,
 }
 
@@ -91,6 +99,8 @@ fn common(a: &[u32], b: &[u32]) -> usize {
 pub struct Batch<'a> {
     model: &'a Model,
     tokenizer: &'a Tokenizer,
+    /// Decoded bytes for each token id, built lazily on the first grammar-constrained request.
+    vocab: Option<Vec<Vec<u8>>>,
     pool: KvPool,
     /// A cache without anything.
     empty: Session,
@@ -118,6 +128,7 @@ impl<'a> Batch<'a> {
         Batch {
             model,
             tokenizer,
+            vocab: None,
             pool: KvPool::new(),
             slots: (0..slots).map(slot).collect(),
             empty,
@@ -151,12 +162,15 @@ impl<'a> Batch<'a> {
             return Err(Error::Format(format!("the model has no token {id}")));
         }
         self.clock += 1;
+        let prompt_len = r.prompt.len();
         self.waiting.push_back(Job {
             id: self.clock,
-            limit: self.context.min(r.prompt.len().saturating_add(r.max)),
+            limit: self.context.min(prompt_len.saturating_add(r.max)),
+            prompt_len,
             tokens: r.prompt,
             sampler: r.sampler,
             ignore_end: r.ignore_end,
+            grammar: r.grammar.map(|g| g.state()),
             started: false,
         });
         Ok(self.clock)
@@ -276,16 +290,49 @@ impl<'a> Batch<'a> {
             }
         };
 
+        let needs_vocab = ready
+            .iter()
+            .any(|&i| self.slots[i].job.as_ref().is_some_and(|j| j.grammar.is_some()));
+        if needs_vocab && self.vocab.is_none() {
+            let n = self.model.vocabulary();
+            let vocab = (0..n as u32)
+                .map(|id| {
+                    if (id as usize) < self.tokenizer.vocab_size() {
+                        self.tokenizer.bytes(id, false)
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+            self.vocab = Some(vocab);
+        }
+
         for (i, row) in ready.into_iter().zip(logits.chunks_exact(self.model.vocabulary())) {
             let slot = &mut self.slots[i];
             let job = slot.job.as_mut().expect("it has run");
-            let id = job.sampler.sample(row);
+            let mask = job.grammar.as_ref().map(|st| {
+                let vocab = self.vocab.as_ref().expect("built above");
+                st.allowed_tokens(vocab, |id| !job.ignore_end && self.tokenizer.is_end(id))
+            });
+            let generated = &job.tokens[job.prompt_len..];
+            let (id, logprob) = job.sampler.sample_with(row, generated, mask.as_deref());
             let last = if self.tokenizer.is_end(id) && !job.ignore_end {
                 Some(Event::End)
             } else {
+                if let Some(st) = &mut job.grammar {
+                    let bytes = &self.vocab.as_ref().expect("built above")[id as usize];
+                    st.advance(bytes);
+                }
                 job.tokens.push(id);
+                if let Some(lp) = logprob {
+                    events.push((job.id, Event::Logprob(lp)));
+                }
                 events.push((job.id, Event::Token(id)));
-                (job.tokens.len() >= job.limit).then_some(Event::Length)
+                if job.grammar.as_ref().is_some_and(|st| st.can_finish() && st.first_bytes().is_empty()) {
+                    Some(Event::End)
+                } else {
+                    (job.tokens.len() >= job.limit).then_some(Event::Length)
+                }
             };
             if let Some(last) = last {
                 events.push((job.id, last));

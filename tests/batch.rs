@@ -91,7 +91,11 @@ fn every_text_is_the_one_it_gives_alone() {
         let (mut all, mut ids) = (All::new(), Vec::new());
         for (prompt, max, sampler) in &texts {
             let (prompt, sampler) = (prompt.clone(), sampler.clone());
-            ids.push(batch.submit(Request { prompt, max: *max, sampler, ignore_end: false }).unwrap());
+            ids.push(
+                batch
+                    .submit(Request { prompt, max: *max, sampler, ignore_end: false, grammar: None })
+                    .unwrap(),
+            );
             (0..2).for_each(|_| step(&mut batch, &mut all));
         }
         finish(&mut batch, &mut all);

@@ -10,8 +10,9 @@
 //! page of outside pretends to be local.
 
 use crate::batch::{Batch, Event, Request as Text};
+use crate::grammar::Grammar;
 use crate::http::{Bad, Connection, Request};
-use crate::{Model, Sampler, Template, TextStream, Tokenizer};
+use crate::{Model, Sampler, Template, TextStream, TokenLogprob, Tokenizer};
 use forja::DType;
 use serde_json::{Map, Value as Json, json};
 use std::collections::HashMap;
@@ -191,7 +192,10 @@ fn run(mut batch: Batch, tickets: Receiver<Ticket>) {
             stays
         });
         for (id, event) in batch.step() {
-            let last = !matches!(event, Event::Start { .. } | Event::Token(_));
+            let last = !matches!(
+                event,
+                Event::Start { .. } | Event::Logprob(_) | Event::Token(_)
+            );
             if let Some(client) = clients.get(&id) {
                 let _ = client.events.send((client.index, event));
             }
@@ -200,6 +204,20 @@ fn run(mut batch: Batch, tickets: Receiver<Ticket>) {
             }
         }
     }
+}
+
+#[derive(Clone, Debug)]
+struct ToolDef {
+    name: String,
+    parameters: Json,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ToolChoice {
+    None,
+    Auto,
+    Required,
+    Named(String),
 }
 
 /// What a request to generate asks for.
@@ -211,6 +229,14 @@ struct Ask {
     max: usize,
     sampler: [f32; 3],
     top_k: usize,
+    presence_penalty: f32,
+    frequency_penalty: f32,
+    logit_bias: HashMap<u32, f32>,
+    /// `Some(k)` when logprobs are requested (`k` top alternatives per token).
+    logprobs: Option<usize>,
+    grammar: Option<Grammar>,
+    tools: Vec<ToolDef>,
+    tool_choice: ToolChoice,
     seed: u64,
     stops: Vec<String>,
     ignore_end: bool,
@@ -227,6 +253,10 @@ struct Choice {
     tokens: usize,
     finish: Option<&'static str>,
     quit: Arc<AtomicBool>,
+    logprobs: Vec<TokenLogprob>,
+    offsets: Vec<usize>,
+    pending_lp: Option<TokenLogprob>,
+    last_lp: Option<(TokenLogprob, usize)>,
 }
 
 /// However an answer ends, its texts stop.
@@ -241,18 +271,32 @@ impl Drop for Choices {
 impl Choice {
     /// What the event adds to the text.
     fn take(&mut self, event: Event, tokenizer: &Tokenizer) -> Result<String, Refusal> {
+        self.last_lp = None;
         if self.finish.is_some() {
             // Came after the text was cut.
             return Ok(String::new());
         }
+        let offset = self.text.len();
         let mut new = match event {
             Event::Start { cached } => {
                 self.cached = cached;
                 String::new()
             }
+            Event::Logprob(lp) => {
+                self.pending_lp = Some(lp);
+                return Ok(String::new());
+            }
             Event::Token(id) => {
                 self.tokens += 1;
-                self.stream.push(&tokenizer.bytes(id, false))
+                let added = self.stream.push(&tokenizer.bytes(id, false));
+                if let Some(lp) = self.pending_lp.take()
+                    && (!self.stream.stopped() || !added.is_empty())
+                {
+                    self.logprobs.push(lp.clone());
+                    self.offsets.push(offset);
+                    self.last_lp = Some((lp, offset));
+                }
+                added
             }
             Event::End => {
                 self.finish = Some("stop");
@@ -400,11 +444,11 @@ impl Server<'_> {
                 _ => bad(format!("{name} must be a whole number from {least} on")),
             },
         };
-        let number = |name: &str, default: f32, most: f64| match given(name) {
+        let range = |name: &str, default: f32, lo: f64, hi: f64| match given(name) {
             None => Ok(default),
             Some(v) => match v.as_f64() {
-                Some(n) if (0.0..=most).contains(&n) => Ok(n as f32),
-                _ => bad(format!("{name} must be a number from 0 to {most}")),
+                Some(n) if (lo..=hi).contains(&n) => Ok(n as f32),
+                _ => bad(format!("{name} must be a number from {lo} to {hi}")),
             },
         };
         let flag = |v: Option<&Json>, name: &str| match v {
@@ -431,7 +475,34 @@ impl Server<'_> {
                 None => return bad("seed must be a whole number"),
             },
         };
-        let prompts = if chat { vec![self.conversation(body)?] } else { self.prompts(given("prompt"))? };
+
+        let presence_penalty = range("presence_penalty", 0.0, -2.0, 2.0)?;
+        let frequency_penalty = range("frequency_penalty", 0.0, -2.0, 2.0)?;
+        let logit_bias = self.parse_logit_bias(given("logit_bias"))?;
+        let logprobs = parse_logprobs(body, chat)?;
+
+        let (raw_tools, tools, tool_choice) = if chat {
+            parse_tools(body)?
+        } else {
+            if given("tools").is_some() || given("tool_choice").is_some() {
+                return bad("tools are only supported on /v1/chat/completions");
+            }
+            (Vec::new(), Vec::new(), ToolChoice::None)
+        };
+
+        let explicit_grammar = parse_grammar(body)?;
+        let grammar = match explicit_grammar {
+            Some(g) => Some(g),
+            None => tool_call_grammar(&tools, &tool_choice)?,
+        };
+
+        let prompts = if chat {
+            let pass_tools = (!raw_tools.is_empty() && tool_choice != ToolChoice::None)
+                .then_some(raw_tools.as_slice());
+            vec![self.conversation(body, pass_tools)?]
+        } else {
+            self.prompts(given("prompt"))?
+        };
         for prompt in &prompts {
             if prompt.is_empty() {
                 return bad("the prompt is empty");
@@ -451,17 +522,47 @@ impl Server<'_> {
             n,
             max,
             sampler: [
-                number("temperature", 0.8, 100.0)?,
-                number("top_p", 0.95, 1.0)?,
-                number("min_p", 0.05, 1.0)?,
+                range("temperature", 0.8, 0.0, 100.0)?,
+                range("top_p", 0.95, 0.0, 1.0)?,
+                range("min_p", 0.05, 0.0, 1.0)?,
             ],
             top_k: whole("top_k", 40, 0)?,
+            presence_penalty,
+            frequency_penalty,
+            logit_bias,
+            logprobs,
+            grammar,
+            tools,
+            tool_choice,
             seed,
             stops,
             ignore_end: flag(given("ignore_eos"), "ignore_eos")?,
             stream: flag(given("stream"), "stream")?,
             usage: flag(given("stream_options").and_then(|o| o.get("include_usage")), "include_usage")?,
         })
+    }
+
+    fn parse_logit_bias(&self, raw: Option<&Json>) -> Result<HashMap<u32, f32>, Refusal> {
+        let Some(raw) = raw else {
+            return Ok(HashMap::new());
+        };
+        let Some(map) = raw.as_object() else {
+            return bad("logit_bias must be an object mapping token ids to biases");
+        };
+        let mut out = HashMap::with_capacity(map.len());
+        for (k, v) in map {
+            let Ok(id) = k.parse::<u32>() else {
+                return bad(format!("logit_bias key {k:?} is not a token id"));
+            };
+            if id as usize >= self.vocabulary {
+                return bad(format!("logit_bias token id {id} is out of vocabulary"));
+            }
+            let Some(bias) = v.as_f64().filter(|b| (-100.0..=100.0).contains(b)) else {
+                return bad(format!("logit_bias for {k} must be a number from -100 to 100"));
+            };
+            out.insert(id, bias as f32);
+        }
+        Ok(out)
     }
 
     fn fits(&self, tokens: usize) -> Result<(), Refusal> {
@@ -478,7 +579,7 @@ impl Server<'_> {
         self.fits(text.len() / self.longest)
     }
 
-    fn conversation(&self, body: &Map<String, Json>) -> Result<Vec<u32>, Refusal> {
+    fn conversation(&self, body: &Map<String, Json>, tools: Option<&[Json]>) -> Result<Vec<u32>, Refusal> {
         let Some(template) = self.template else {
             return bad("the model has no chat template: use /v1/completions");
         };
@@ -487,11 +588,14 @@ impl Server<'_> {
             _ => return bad("messages must be a list with something in it"),
         };
         let messages = messages.iter().map(message).collect::<Result<Vec<_>, _>>()?;
-        let vars = match body.get("chat_template_kwargs") {
+        let mut vars = match body.get("chat_template_kwargs") {
             None | Some(Json::Null) => Map::new(),
             Some(Json::Object(vars)) => vars.clone(),
             Some(_) => return bad("chat_template_kwargs must be an object"),
         };
+        if let Some(tools) = tools {
+            vars.entry("tools".to_string()).or_insert_with(|| Json::Array(tools.to_vec()));
+        }
         let text = template.render(&Json::Array(messages), &vars, true);
         let text = text.map_err(|e| Refusal(400, e.to_string(), None))?;
         self.measure(&text)?;
@@ -539,11 +643,17 @@ impl Server<'_> {
             for k in 0..ask.n {
                 let (index, quit) = (p * ask.n + k, Arc::new(AtomicBool::new(false)));
                 let seed = ask.seed.wrapping_add(k as u64);
+                let mut sampler = Sampler::new(temperature, ask.top_k, top_p, min_p, seed);
+                sampler.presence_penalty = ask.presence_penalty;
+                sampler.frequency_penalty = ask.frequency_penalty;
+                sampler.logit_bias = ask.logit_bias.clone();
+                sampler.top_logprobs = ask.logprobs;
                 let text = Text {
                     prompt: prompt.clone(),
                     max: ask.max,
-                    sampler: Sampler::new(temperature, ask.top_k, top_p, min_p, seed),
+                    sampler,
                     ignore_end: ask.ignore_end,
+                    grammar: ask.grammar.clone(),
                 };
                 choices.0.push(Choice {
                     stream: TextStream::new(ask.stops.clone()),
@@ -552,6 +662,10 @@ impl Server<'_> {
                     tokens: 0,
                     finish: None,
                     quit: quit.clone(),
+                    logprobs: Vec::new(),
+                    offsets: Vec::new(),
+                    pending_lp: None,
+                    last_lp: None,
                 });
                 let client = Client { index, events: sender.clone(), quit };
                 // It fails only when the program is ending, and then nothing comes back either.
@@ -596,6 +710,9 @@ impl Server<'_> {
             }
         };
 
+        let tools_active = ask.chat && !ask.tools.is_empty() && ask.tool_choice != ToolChoice::None;
+        let forced_tools = matches!(ask.tool_choice, ToolChoice::Required | ToolChoice::Named(_));
+
         if !ask.stream {
             let mut failed = None;
             while let Some((index, event)) = next(&choices.0, &|| c.gone())? {
@@ -608,13 +725,45 @@ impl Server<'_> {
                 return self.refuse(c, &refusal, headers, r.keep);
             }
             let choice = |(i, c): (usize, &Choice)| {
-                let mut out = json!({"index": i, "logprobs": null, "finish_reason": c.finish});
+                let logprobs = match ask.logprobs {
+                    None => Json::Null,
+                    Some(_) if ask.chat => chat_logprobs(&c.logprobs, self.tokenizer),
+                    Some(k) => completion_logprobs(&c.logprobs, &c.offsets, k, self.tokenizer),
+                };
                 if ask.chat {
-                    out["message"] = json!({"role": "assistant", "content": c.text});
+                    let (content, calls) = if tools_active {
+                        parse_tool_calls(&c.text, &ask.tools, forced_tools)
+                    } else {
+                        (Some(c.text.clone()), Vec::new())
+                    };
+                    if !calls.is_empty() {
+                        let tool_calls = format_tool_calls(&id, i, &calls);
+                        let msg = json!({
+                            "role": "assistant",
+                            "content": content,
+                            "tool_calls": tool_calls,
+                        });
+                        return json!({
+                            "index": i,
+                            "message": msg,
+                            "logprobs": logprobs,
+                            "finish_reason": "tool_calls",
+                        });
+                    }
+                    json!({
+                        "index": i,
+                        "message": {"role": "assistant", "content": c.text},
+                        "logprobs": logprobs,
+                        "finish_reason": c.finish,
+                    })
                 } else {
-                    out["text"] = json!(c.text);
+                    json!({
+                        "index": i,
+                        "text": c.text,
+                        "logprobs": logprobs,
+                        "finish_reason": c.finish,
+                    })
                 }
-                out
             };
             let mut body = frame(object, choices.0.iter().enumerate().map(choice).collect());
             body["usage"] = usage(&choices.0);
@@ -632,8 +781,12 @@ impl Server<'_> {
             }
             format!("data: {body}\n\n")
         };
-        let piece = |index: usize, text: Option<&str>, first: bool, finish: Option<&str>| {
-            let mut one = json!({"index": index, "logprobs": null, "finish_reason": finish});
+        let piece = |index: usize,
+                     text: Option<&str>,
+                     first: bool,
+                     finish: Option<&str>,
+                     lp: Json| {
+            let mut one = json!({"index": index, "logprobs": lp, "finish_reason": finish});
             if ask.chat {
                 let mut delta = Map::new();
                 if first {
@@ -649,7 +802,9 @@ impl Server<'_> {
             line(json!([one]), Json::Null)
         };
         if ask.chat {
-            let all: String = (0..choices.0.len()).map(|i| piece(i, Some(""), true, None)).collect();
+            let all: String = (0..choices.0.len())
+                .map(|i| piece(i, Some(""), true, None, Json::Null))
+                .collect();
             out.send(&all)?;
         }
         while let Some((index, event)) = next(&choices.0, &|| out.gone())? {
@@ -662,14 +817,64 @@ impl Server<'_> {
                     return out.end();
                 }
             };
+            if tools_active {
+                // Emit buffered tool calls or plain content once this choice completes.
+                if before.is_none() && choice.finish.is_some() {
+                    let (content, calls) = parse_tool_calls(&choice.text, &ask.tools, forced_tools);
+                    let mut lines = String::new();
+                    if let Some(text) = content.filter(|t| !t.is_empty()) {
+                        let lp = ask
+                            .logprobs
+                            .map_or(Json::Null, |_| chat_logprobs(&choice.logprobs, self.tokenizer));
+                        lines += &piece(index, Some(&text), false, None, lp);
+                    }
+                    if !calls.is_empty() {
+                        let tc: Vec<Json> = calls
+                            .iter()
+                            .enumerate()
+                            .map(|(j, (name, args))| {
+                                json!({
+                                    "index": j,
+                                    "id": format!("call_{id}_{index}_{j}"),
+                                    "type": "function",
+                                    "function": {"name": name, "arguments": args},
+                                })
+                            })
+                            .collect();
+                        let one = json!({
+                            "index": index,
+                            "delta": {"tool_calls": tc},
+                            "logprobs": Json::Null,
+                            "finish_reason": Json::Null,
+                        });
+                        lines += &line(json!([one]), Json::Null);
+                        lines += &piece(index, None, false, Some("tool_calls"), Json::Null);
+                    } else {
+                        lines += &piece(index, None, false, choice.finish, Json::Null);
+                    }
+                    out.send(&lines)?;
+                }
+                continue;
+            }
             let mut lines = String::new();
-            if !text.is_empty() {
-                lines += &piece(index, Some(&text), false, None);
+            let lp_json = match (&choice.last_lp, ask.logprobs) {
+                (Some((lp, _)), Some(_)) if ask.chat => {
+                    chat_logprobs(std::slice::from_ref(lp), self.tokenizer)
+                }
+                (Some((lp, offset)), Some(k)) => {
+                    completion_logprobs(std::slice::from_ref(lp), &[*offset], k, self.tokenizer)
+                }
+                _ => Json::Null,
+            };
+            if !text.is_empty() || !lp_json.is_null() {
+                lines += &piece(index, Some(&text), false, None, lp_json);
             }
             if before.is_none() && choice.finish.is_some() {
-                lines += &piece(index, None, false, choice.finish);
+                lines += &piece(index, None, false, choice.finish, Json::Null);
             }
-            out.send(&lines)?;
+            if !lines.is_empty() {
+                out.send(&lines)?;
+            }
         }
         if ask.usage {
             out.send(&line(json!([]), usage(&choices.0)))?;
@@ -677,6 +882,325 @@ impl Server<'_> {
         out.send("data: [DONE]\n\n")?;
         out.end()
     }
+}
+
+fn chat_logprobs(lps: &[TokenLogprob], tokenizer: &Tokenizer) -> Json {
+    let entry = |id: u32, logprob: f32| {
+        let bytes = tokenizer.bytes(id, false);
+        let token = String::from_utf8_lossy(&bytes).into_owned();
+        json!({"token": token, "logprob": logprob, "bytes": bytes})
+    };
+    let content: Vec<Json> = lps
+        .iter()
+        .map(|lp| {
+            let mut item = entry(lp.id, lp.logprob);
+            let top: Vec<Json> = lp.top.iter().map(|&(id, p)| entry(id, p)).collect();
+            item["top_logprobs"] = Json::Array(top);
+            item
+        })
+        .collect();
+    json!({"content": content})
+}
+
+fn completion_logprobs(
+    lps: &[TokenLogprob],
+    offsets: &[usize],
+    top_k: usize,
+    tokenizer: &Tokenizer,
+) -> Json {
+    let tok = |id: u32| String::from_utf8_lossy(&tokenizer.bytes(id, false)).into_owned();
+    let tokens: Vec<Json> = lps.iter().map(|lp| Json::String(tok(lp.id))).collect();
+    let token_logprobs: Vec<Json> = lps.iter().map(|lp| json!(lp.logprob)).collect();
+    let top_logprobs: Vec<Json> = lps
+        .iter()
+        .map(|lp| {
+            if top_k == 0 {
+                Json::Null
+            } else {
+                let mut m = Map::new();
+                for &(id, p) in &lp.top {
+                    m.entry(tok(id)).or_insert_with(|| json!(p));
+                }
+                Json::Object(m)
+            }
+        })
+        .collect();
+    let text_offset: Vec<Json> = offsets.iter().map(|&o| json!(o)).collect();
+    json!({
+        "tokens": tokens,
+        "token_logprobs": token_logprobs,
+        "top_logprobs": top_logprobs,
+        "text_offset": text_offset,
+    })
+}
+
+fn format_tool_calls(req_id: &str, choice_idx: usize, calls: &[(String, String)]) -> Vec<Json> {
+    calls
+        .iter()
+        .enumerate()
+        .map(|(j, (name, args))| {
+            json!({
+                "id": format!("call_{req_id}_{choice_idx}_{j}"),
+                "type": "function",
+                "function": {"name": name, "arguments": args},
+            })
+        })
+        .collect()
+}
+
+fn parse_logprobs(body: &Map<String, Json>, chat: bool) -> Result<Option<usize>, Refusal> {
+    let given = |name: &str| body.get(name).filter(|v| !v.is_null());
+    if chat {
+        let enabled = match given("logprobs") {
+            None => false,
+            Some(Json::Bool(b)) => *b,
+            Some(_) => return bad("logprobs must be true or false on /v1/chat/completions"),
+        };
+        let top = match given("top_logprobs") {
+            None => None,
+            Some(v) => match v.as_u64() {
+                Some(n) if n <= 20 => Some(n as usize),
+                _ => return bad("top_logprobs must be a whole number from 0 to 20"),
+            },
+        };
+        if top.is_some() && !enabled {
+            return bad("top_logprobs requires logprobs to be true");
+        }
+        Ok(enabled.then_some(top.unwrap_or(0)))
+    } else {
+        match given("logprobs") {
+            None => Ok(None),
+            Some(v) => match v.as_u64() {
+                Some(n) if n <= 5 => Ok(Some(n as usize)),
+                _ => bad("logprobs must be a whole number from 0 to 5 on /v1/completions"),
+            },
+        }
+    }
+}
+
+fn parse_grammar(body: &Map<String, Json>) -> Result<Option<Grammar>, Refusal> {
+    let given = |name: &str| body.get(name).filter(|v| !v.is_null());
+    let gbnf = match given("grammar") {
+        None => None,
+        Some(Json::String(src)) if !src.trim().is_empty() => {
+            Some(Grammar::gbnf(src).map_err(|e| Refusal(400, e.to_string(), None))?)
+        }
+        Some(_) => return bad("grammar must be a non-empty GBNF string"),
+    };
+    let fmt = match given("response_format") {
+        None => None,
+        Some(Json::Object(obj)) => match obj.get("type").and_then(Json::as_str) {
+            Some("text") => None,
+            Some("json_object") => Some(Grammar::json_object()),
+            Some("json_schema") => {
+                let Some(js) = obj.get("json_schema").and_then(Json::as_object) else {
+                    return bad("response_format.json_schema must be an object");
+                };
+                let Some(schema) = js.get("schema") else {
+                    return bad("response_format.json_schema.schema is required");
+                };
+                Some(Grammar::json_schema(schema).map_err(|e| Refusal(400, e.to_string(), None))?)
+            }
+            Some(other) => return bad(format!("response_format type {other:?} is not supported")),
+            None => return bad("response_format must have a string type"),
+        },
+        Some(_) => return bad("response_format must be an object"),
+    };
+    match (gbnf, fmt) {
+        (Some(_), Some(_)) => bad("cannot combine grammar and response_format"),
+        (Some(g), None) | (None, Some(g)) => Ok(Some(g)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn parse_tools(body: &Map<String, Json>) -> Result<(Vec<Json>, Vec<ToolDef>, ToolChoice), Refusal> {
+    let given = |name: &str| body.get(name).filter(|v| !v.is_null());
+    let raw = match given("tools") {
+        None => Vec::new(),
+        Some(Json::Array(arr)) => arr.clone(),
+        Some(_) => return bad("tools must be a list"),
+    };
+    let mut defs = Vec::with_capacity(raw.len());
+    for item in &raw {
+        let Some(obj) = item.as_object() else {
+            return bad("every tool must be an object");
+        };
+        if obj.get("type").and_then(Json::as_str) != Some("function") {
+            return bad("every tool must have type \"function\"");
+        }
+        let Some(func) = obj.get("function").and_then(Json::as_object) else {
+            return bad("every tool must have a function object");
+        };
+        let Some(name) = func.get("name").and_then(Json::as_str).filter(|s| !s.is_empty()) else {
+            return bad("every tool function must have a non-empty name");
+        };
+        let parameters = match func.get("parameters") {
+            None | Some(Json::Null) => json!({"type": "object"}),
+            Some(p @ Json::Object(_)) => p.clone(),
+            Some(_) => return bad("tool function parameters must be a JSON Schema object"),
+        };
+        defs.push(ToolDef {
+            name: name.to_string(),
+            parameters,
+        });
+    }
+    let choice = match given("tool_choice") {
+        None => {
+            if defs.is_empty() {
+                ToolChoice::None
+            } else {
+                ToolChoice::Auto
+            }
+        }
+        Some(Json::String(s)) => match s.as_str() {
+            "none" => ToolChoice::None,
+            "auto" => {
+                if defs.is_empty() {
+                    ToolChoice::None
+                } else {
+                    ToolChoice::Auto
+                }
+            }
+            "required" => {
+                if defs.is_empty() {
+                    return bad("tool_choice \"required\" needs at least one tool");
+                }
+                ToolChoice::Required
+            }
+            other => return bad(format!("tool_choice {other:?} is not supported")),
+        },
+        Some(Json::Object(obj)) => {
+            if obj.get("type").and_then(Json::as_str) != Some("function") {
+                return bad("tool_choice object must have type \"function\"");
+            }
+            let Some(name) = obj
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Json::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return bad("tool_choice function must specify a name");
+            };
+            if !defs.iter().any(|t| t.name == name) {
+                return bad(format!("tool_choice refers to unknown tool {name:?}"));
+            }
+            ToolChoice::Named(name.to_string())
+        }
+        Some(_) => return bad("tool_choice must be a string or function selector"),
+    };
+    Ok((raw, defs, choice))
+}
+
+fn tool_call_grammar(defs: &[ToolDef], choice: &ToolChoice) -> Result<Option<Grammar>, Refusal> {
+    let one = |t: &ToolDef| {
+        json!({
+            "type": "object",
+            "properties": {
+                "name": {"const": t.name},
+                "arguments": t.parameters,
+            },
+            "required": ["name", "arguments"],
+            "additionalProperties": false,
+        })
+    };
+    let schema = match choice {
+        ToolChoice::None | ToolChoice::Auto => return Ok(None),
+        ToolChoice::Named(name) => {
+            let def = defs.iter().find(|t| &t.name == name).expect("validated");
+            one(def)
+        }
+        ToolChoice::Required => {
+            if defs.len() == 1 {
+                one(&defs[0])
+            } else {
+                json!({"anyOf": defs.iter().map(one).collect::<Vec<_>>()})
+            }
+        }
+    };
+    Grammar::json_schema(&schema)
+        .map(Some)
+        .map_err(|e| Refusal(400, e.to_string(), None))
+}
+
+fn extract_call(v: &Json, defs: &[ToolDef]) -> Option<(String, String)> {
+    let obj = v.as_object()?;
+    let name = obj.get("name")?.as_str()?;
+    if !defs.is_empty() && !defs.iter().any(|t| t.name == name) {
+        return None;
+    }
+    let args = match obj.get("arguments") {
+        None | Some(Json::Null) => "{}".to_string(),
+        Some(Json::String(s)) => s.clone(),
+        Some(other) => serde_json::to_string(other).ok()?,
+    };
+    Some((name.to_string(), args))
+}
+
+fn extract_calls_value(v: &Json, defs: &[ToolDef]) -> Vec<(String, String)> {
+    match v {
+        Json::Object(_) => extract_call(v, defs).into_iter().collect(),
+        Json::Array(arr) => arr.iter().filter_map(|x| extract_call(x, defs)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Extracts tool calls from assistant output (`<tool_call>...</tool_call>`, `[TOOL_CALLS]...`,
+/// or a JSON call object/array). Returns `(remaining_content, calls)`.
+fn parse_tool_calls(
+    text: &str,
+    defs: &[ToolDef],
+    _forced: bool,
+) -> (Option<String>, Vec<(String, String)>) {
+    // 1. <tool_call>...</tool_call> blocks (Qwen / Hermes).
+    if text.contains("<tool_call>") {
+        let mut calls = Vec::new();
+        let mut outside = String::new();
+        let mut rest = text;
+        while let Some(start) = rest.find("<tool_call>") {
+            outside.push_str(&rest[..start]);
+            let after = &rest[start + "<tool_call>".len()..];
+            if let Some(end) = after.find("</tool_call>") {
+                let inner = after[..end].trim();
+                if let Ok(v) = serde_json::from_str::<Json>(inner) {
+                    calls.extend(extract_calls_value(&v, defs));
+                }
+                rest = &after[end + "</tool_call>".len()..];
+            } else {
+                outside.push_str(&rest[start..]);
+                rest = "";
+                break;
+            }
+        }
+        outside.push_str(rest);
+        if !calls.is_empty() {
+            let trimmed = outside.trim();
+            let content = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            return (content, calls);
+        }
+    }
+    // 2. [TOOL_CALLS]... (Mistral).
+    if let Some(idx) = text.find("[TOOL_CALLS]") {
+        let before = text[..idx].trim();
+        let after = text[idx + "[TOOL_CALLS]".len()..].trim();
+        if let Ok(v) = serde_json::from_str::<Json>(after) {
+            let calls = extract_calls_value(&v, defs);
+            if !calls.is_empty() {
+                let content = (!before.is_empty()).then(|| before.to_string());
+                return (content, calls);
+            }
+        }
+    }
+    // 3. Raw JSON object or array (also produced by `tool_choice: required` / named grammar).
+    let trimmed = text.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(v) = serde_json::from_str::<Json>(trimmed)
+    {
+        let calls = extract_calls_value(&v, defs);
+        if !calls.is_empty() {
+            return (None, calls);
+        }
+    }
+    (Some(text.to_string()), Vec::new())
 }
 
 /// Whether a host, with a port or without, is this machine.
@@ -696,14 +1220,11 @@ fn unsupported(body: &Map<String, Json>, chat: bool) -> Result<(), Refusal> {
         Json::Object(all) => all.is_empty(),
         other => other.as_f64() == Some(0.0) || *other == false,
     };
-    let names = ["logit_bias", "presence_penalty", "frequency_penalty", "functions", "echo", "suffix"];
-    // `logprobs` is a number for a plain text, and 0 asks for the ones of the tokens chosen.
-    let asked = given("logprobs").is_some_and(|v| *v != false).then_some("logprobs");
-    let tools = given("tools").filter(|v| !empty(v) && given("tool_choice").is_none_or(|c| c != "none"));
-    let format = given("response_format").filter(|f| f["type"] != "text");
-    let best = given("best_of").filter(|_| !chat).filter(|v| v.as_u64() > given("n").map_or(Some(1), Json::as_u64));
-    let found = names.into_iter().find(|n| given(n).is_some_and(|v| !empty(v))).or(asked);
-    let found = found.or(tools.map(|_| "tools")).or(format.map(|_| "response_format"));
+    let names = ["functions", "echo", "suffix"];
+    let best = given("best_of")
+        .filter(|_| !chat)
+        .filter(|v| v.as_u64() > given("n").map_or(Some(1), Json::as_u64));
+    let found = names.into_iter().find(|n| given(n).is_some_and(|v| !empty(v)));
     match found.or(best.map(|_| "best_of")) {
         Some(name) => bad(format!("{name} is not supported")),
         None => Ok(()),
@@ -748,5 +1269,36 @@ mod tests {
         for other in ["", "example.com", "localhost.example.com:80", "127.0.0.1.example.com", "10.0.0.1:80", "null"] {
             assert!(!is_here(other), "{other}");
         }
+    }
+
+    #[test]
+    fn tool_call_extraction_formats() {
+        let defs = vec![ToolDef {
+            name: "get_weather".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        let (c, calls) = parse_tool_calls(
+            "Checking...\n<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Madrid\"}}</tool_call>",
+            &defs,
+            false,
+        );
+        assert_eq!(c.as_deref(), Some("Checking..."));
+        assert_eq!(calls, vec![("get_weather".into(), r#"{"city":"Madrid"}"#.into())]);
+
+        let (c, calls) = parse_tool_calls(
+            r#"[TOOL_CALLS][{"name": "get_weather", "arguments": {"city": "Lima"}}]"#,
+            &defs,
+            false,
+        );
+        assert_eq!(c, None);
+        assert_eq!(calls, vec![("get_weather".into(), r#"{"city":"Lima"}"#.into())]);
+
+        let (c, calls) = parse_tool_calls(
+            r#"{"name":"get_weather","arguments":{"city":"Quito"}}"#,
+            &defs,
+            true,
+        );
+        assert_eq!(c, None);
+        assert_eq!(calls, vec![("get_weather".into(), r#"{"city":"Quito"}"#.into())]);
     }
 }

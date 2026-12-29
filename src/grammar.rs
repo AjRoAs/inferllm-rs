@@ -1,0 +1,1274 @@
+//! Constrained decoding over byte-level grammars: GBNF, JSON objects, and JSON Schema.
+//!
+//! A [`Grammar`] compiles to right-recursive rules over byte sets (`[u64; 4]`) and nonterminals.
+//! [`GrammarState`] tracks the active call stacks incrementally byte by byte, using a 256-bit
+//! first-byte bitset to filter out almost all vocabulary tokens in O(1) before advancing.
+
+use forja::{Error, Result};
+use serde_json::{Map, Value as Json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Maximum active call stacks kept at a single byte position to bound pathological grammars.
+const MAX_STACKS: usize = 512;
+
+/// 256-bit set of allowed byte values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ByteSet([u64; 4]);
+
+impl ByteSet {
+    pub const fn empty() -> ByteSet {
+        ByteSet([0; 4])
+    }
+
+    pub const fn singleton(b: u8) -> ByteSet {
+        let mut s = [0u64; 4];
+        s[(b >> 6) as usize] |= 1u64 << (b & 63);
+        ByteSet(s)
+    }
+
+    pub fn insert(&mut self, b: u8) {
+        self.0[(b >> 6) as usize] |= 1u64 << (b & 63);
+    }
+
+    pub fn insert_range(&mut self, lo: u8, hi: u8) {
+        for b in lo..=hi {
+            self.insert(b);
+        }
+    }
+
+    pub fn contains(&self, b: u8) -> bool {
+        (self.0[(b >> 6) as usize] >> (b & 63)) & 1 != 0
+    }
+
+    pub fn union_with(&mut self, other: ByteSet) {
+        for i in 0..4 {
+            self.0[i] |= other.0[i];
+        }
+    }
+
+    pub fn invert(&self) -> ByteSet {
+        ByteSet([!self.0[0], !self.0[1], !self.0[2], !self.0[3]])
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0 == [0; 4]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Elem {
+    Byte(ByteSet),
+    Rule(usize),
+}
+
+type Alt = Vec<Elem>;
+type Rule = Vec<Alt>;
+
+/// A compiled byte-level context-free grammar with `rules[0]` as its root.
+#[derive(Clone, Debug)]
+pub struct Grammar {
+    rules: Vec<Rule>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Pos {
+    rule: usize,
+    alt: usize,
+    elem: usize,
+}
+
+/// Incremental parsing state for a [`Grammar`].
+#[derive(Clone, Debug)]
+pub struct GrammarState {
+    grammar: Grammar,
+    /// Active call stacks, each either empty (accepting) or ending at an [`Elem::Byte`].
+    stacks: Vec<Vec<Pos>>,
+}
+
+fn err(msg: impl Into<String>) -> Error {
+    Error::Format(format!("grammar: {}", msg.into()))
+}
+
+impl Grammar {
+    /// Parses a GBNF grammar (llama.cpp syntax) with `root` as the starting rule.
+    pub fn gbnf(src: &str) -> Result<Grammar> {
+        GbnfParser::new(src).parse()
+    }
+
+    /// A grammar matching any JSON object (`{ ... }`).
+    pub fn json_object() -> Grammar {
+        let mut b = Builder::new();
+        let root = b.reserve("root");
+        let obj = b.json_object_rule();
+        b.set(root, vec![vec![Elem::Rule(obj)]]);
+        b.finish()
+    }
+
+    /// A grammar matching any JSON value.
+    pub fn json_value() -> Grammar {
+        let mut b = Builder::new();
+        let root = b.reserve("root");
+        let val = b.json_value_rule();
+        b.set(root, vec![vec![Elem::Rule(val)]]);
+        b.finish()
+    }
+
+    /// Compiles a JSON Schema subset (`object`, `array`, `string`, `integer`, `number`, `boolean`,
+    /// `null`, `enum`, `const`, `anyOf`, `oneOf`, `$ref`, `required`, `properties`,
+    /// `additionalProperties`) into a byte-level grammar.
+    pub fn json_schema(schema: &Json) -> Result<Grammar> {
+        let mut b = Builder::new();
+        let root = b.reserve("root");
+        let mut refs = HashMap::new();
+        let body = b.compile_schema(schema, schema, &mut refs)?;
+        b.set(root, vec![vec![Elem::Rule(body)]]);
+        Ok(b.finish())
+    }
+
+    /// Initial state at the beginning of generation.
+    pub fn state(&self) -> GrammarState {
+        let mut state = GrammarState {
+            grammar: self.clone(),
+            stacks: Vec::new(),
+        };
+        if self.rules.is_empty() {
+            state.stacks.push(Vec::new());
+            return state;
+        }
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for alt in 0..self.rules[0].len() {
+            state.expand(vec![Pos { rule: 0, alt, elem: 0 }], &mut out, &mut seen);
+        }
+        state.stacks = out;
+        state
+    }
+}
+
+impl GrammarState {
+    /// Whether the current prefix is a complete, valid sentence of the grammar.
+    pub fn can_finish(&self) -> bool {
+        self.stacks.iter().any(Vec::is_empty)
+    }
+
+    /// Whether no continuation is possible.
+    pub fn is_dead(&self) -> bool {
+        self.stacks.is_empty()
+    }
+
+    /// Bitset of every byte accepted as the next byte.
+    pub fn first_bytes(&self) -> ByteSet {
+        let mut set = ByteSet::empty();
+        for stack in &self.stacks {
+            if let Some(&top) = stack.last()
+                && let Elem::Byte(bs) = self.grammar.rules[top.rule][top.alt][top.elem]
+            {
+                set.union_with(bs);
+            }
+        }
+        set
+    }
+
+    /// Advances the state by one byte.
+    pub fn advance_byte(&self, byte: u8) -> GrammarState {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for stack in &self.stacks {
+            let Some(&top) = stack.last() else {
+                continue;
+            };
+            if let Elem::Byte(bs) = self.grammar.rules[top.rule][top.alt][top.elem]
+                && bs.contains(byte)
+            {
+                let mut next = stack.clone();
+                next.last_mut().unwrap().elem += 1;
+                self.expand(next, &mut out, &mut seen);
+            }
+        }
+        GrammarState {
+            grammar: self.grammar.clone(),
+            stacks: out,
+        }
+    }
+
+    /// Advances the state by a sequence of bytes in place.
+    pub fn advance(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            *self = self.advance_byte(b);
+            if self.stacks.is_empty() {
+                break;
+            }
+        }
+    }
+
+    /// Whether `bytes` is a valid continuation from the current state.
+    pub fn accepts(&self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        if !self.first_bytes().contains(bytes[0]) {
+            return false;
+        }
+        if bytes.len() == 1 {
+            return true;
+        }
+        let mut cur = self.advance_byte(bytes[0]);
+        for &b in &bytes[1..] {
+            if !cur.first_bytes().contains(b) {
+                return false;
+            }
+            cur = cur.advance_byte(b);
+            if cur.stacks.is_empty() {
+                return false;
+            }
+        }
+        !cur.stacks.is_empty()
+    }
+
+    /// Builds a token mask over the vocabulary. End tokens are allowed iff [`Self::can_finish`].
+    pub fn allowed_tokens(&self, vocab: &[Vec<u8>], is_end: impl Fn(u32) -> bool) -> Vec<bool> {
+        let first = self.first_bytes();
+        let finish = self.can_finish();
+        let mut mask = vec![false; vocab.len()];
+        for (id, bytes) in vocab.iter().enumerate() {
+            if is_end(id as u32) {
+                mask[id] = finish;
+                continue;
+            }
+            if bytes.is_empty() || !first.contains(bytes[0]) {
+                continue;
+            }
+            mask[id] = bytes.len() == 1 || self.accepts(bytes);
+        }
+        mask
+    }
+
+    /// Expands completed frames and nonterminal references until every stack is either empty or
+    /// pointing at an [`Elem::Byte`].
+    fn expand(&self, stack: Vec<Pos>, out: &mut Vec<Vec<Pos>>, seen: &mut HashSet<Vec<Pos>>) {
+        let mut work = vec![stack];
+        while let Some(mut s) = work.pop() {
+            if out.len() >= MAX_STACKS {
+                break;
+            }
+            // Pop completed rules.
+            while let Some(&top) = s.last() {
+                if top.elem < self.grammar.rules[top.rule][top.alt].len() {
+                    break;
+                }
+                s.pop();
+                if let Some(parent) = s.last_mut() {
+                    parent.elem += 1;
+                }
+            }
+            let Some(&top) = s.last() else {
+                if seen.insert(Vec::new()) {
+                    out.push(Vec::new());
+                }
+                continue;
+            };
+            match self.grammar.rules[top.rule][top.alt][top.elem] {
+                Elem::Byte(_) => {
+                    if seen.insert(s.clone()) {
+                        out.push(s);
+                    }
+                }
+                Elem::Rule(target) => {
+                    // Guard against zero-width left recursion (only frames with elem == 0 since
+                    // the last consumed byte) and pathological nesting depth.
+                    if s.len() >= 128
+                        || s.iter().rev().take_while(|p| p.elem == 0).any(|p| p.rule == target)
+                    {
+                        continue;
+                    }
+                    for alt in (0..self.grammar.rules[target].len()).rev() {
+                        let mut child = s.clone();
+                        child.push(Pos { rule: target, alt, elem: 0 });
+                        work.push(child);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Grammar builder + JSON / JSON Schema compiler
+// ---------------------------------------------------------------------------
+
+struct Builder {
+    rules: Vec<Rule>,
+    names: HashMap<String, usize>,
+    next_id: usize,
+}
+
+impl Builder {
+    fn new() -> Builder {
+        Builder {
+            rules: Vec::new(),
+            names: HashMap::new(),
+            next_id: 0,
+        }
+    }
+
+    fn reserve(&mut self, name: &str) -> usize {
+        if let Some(&id) = self.names.get(name) {
+            return id;
+        }
+        let id = self.rules.len();
+        self.rules.push(Vec::new());
+        self.names.insert(name.to_string(), id);
+        id
+    }
+
+    fn fresh(&mut self, prefix: &str) -> usize {
+        self.next_id += 1;
+        let name = format!("__{prefix}_{}", self.next_id);
+        self.reserve(&name)
+    }
+
+    fn set(&mut self, id: usize, rule: Rule) {
+        self.rules[id] = rule;
+    }
+
+    fn finish(self) -> Grammar {
+        Grammar { rules: self.rules }
+    }
+
+    fn literal(&self, s: &str) -> Alt {
+        s.as_bytes().iter().map(|&b| Elem::Byte(ByteSet::singleton(b))).collect()
+    }
+
+    fn ws_rule(&mut self) -> usize {
+        if let Some(&id) = self.names.get("__ws") {
+            return id;
+        }
+        let id = self.reserve("__ws");
+        // Optional single space, matching llama.cpp's structured JSON grammar so models cannot
+        // get trapped emitting unbounded whitespace.
+        self.set(id, vec![vec![Elem::Byte(ByteSet::singleton(b' '))], vec![]]);
+        id
+    }
+
+    fn digit_set() -> ByteSet {
+        let mut s = ByteSet::empty();
+        s.insert_range(b'0', b'9');
+        s
+    }
+
+    fn hex_set() -> ByteSet {
+        let mut s = Self::digit_set();
+        s.insert_range(b'a', b'f');
+        s.insert_range(b'A', b'F');
+        s
+    }
+
+    fn json_string_rule(&mut self) -> usize {
+        if let Some(&id) = self.names.get("__json_string") {
+            return id;
+        }
+        let id = self.reserve("__json_string");
+        let chars = self.reserve("__json_chars");
+        let char_rule = self.reserve("__json_char");
+
+        let mut plain = ByteSet::empty();
+        plain.insert_range(0x20, 0x7E);
+        // Remove '"' and '\\'
+        let mut excluded = ByteSet::empty();
+        excluded.insert(b'"');
+        excluded.insert(b'\\');
+        let mut ascii = ByteSet::empty();
+        for b in 0x20u8..=0x7E {
+            if !excluded.contains(b) {
+                ascii.insert(b);
+            }
+        }
+        let mut esc = ByteSet::empty();
+        for b in *b"\"\\/bfnrt" {
+            esc.insert(b);
+        }
+        let hex = Self::hex_set();
+        // Multi-byte UTF-8 sequences (valid UTF-8 outside ASCII).
+        let mut c2 = ByteSet::empty();
+        c2.insert_range(0xC2, 0xDF);
+        let mut c3 = ByteSet::empty();
+        c3.insert_range(0xE0, 0xEF);
+        let mut c4 = ByteSet::empty();
+        c4.insert_range(0xF0, 0xF4);
+        let mut cont = ByteSet::empty();
+        cont.insert_range(0x80, 0xBF);
+
+        self.set(
+            char_rule,
+            vec![
+                vec![Elem::Byte(ascii)],
+                vec![Elem::Byte(ByteSet::singleton(b'\\')), Elem::Byte(esc)],
+                vec![
+                    Elem::Byte(ByteSet::singleton(b'\\')),
+                    Elem::Byte(ByteSet::singleton(b'u')),
+                    Elem::Byte(hex),
+                    Elem::Byte(hex),
+                    Elem::Byte(hex),
+                    Elem::Byte(hex),
+                ],
+                vec![Elem::Byte(c2), Elem::Byte(cont)],
+                vec![Elem::Byte(c3), Elem::Byte(cont), Elem::Byte(cont)],
+                vec![Elem::Byte(c4), Elem::Byte(cont), Elem::Byte(cont), Elem::Byte(cont)],
+            ],
+        );
+        self.set(chars, vec![vec![Elem::Rule(char_rule), Elem::Rule(chars)], vec![]]);
+        self.set(
+            id,
+            vec![vec![
+                Elem::Byte(ByteSet::singleton(b'"')),
+                Elem::Rule(chars),
+                Elem::Byte(ByteSet::singleton(b'"')),
+            ]],
+        );
+        id
+    }
+
+    fn json_integer_rule(&mut self) -> usize {
+        if let Some(&id) = self.names.get("__json_int") {
+            return id;
+        }
+        let id = self.reserve("__json_int");
+        let digits = self.reserve("__digits");
+        let d = Self::digit_set();
+        let mut nz = ByteSet::empty();
+        nz.insert_range(b'1', b'9');
+        self.set(digits, vec![vec![Elem::Byte(d), Elem::Rule(digits)], vec![]]);
+        let uint = self.reserve("__json_uint");
+        self.set(
+            uint,
+            vec![
+                vec![Elem::Byte(ByteSet::singleton(b'0'))],
+                vec![Elem::Byte(nz), Elem::Rule(digits)],
+            ],
+        );
+        self.set(
+            id,
+            vec![
+                vec![Elem::Rule(uint)],
+                vec![Elem::Byte(ByteSet::singleton(b'-')), Elem::Rule(uint)],
+            ],
+        );
+        id
+    }
+
+    fn json_number_rule(&mut self) -> usize {
+        if let Some(&id) = self.names.get("__json_num") {
+            return id;
+        }
+        let id = self.reserve("__json_num");
+        let int = self.json_integer_rule();
+        let digits = self.names["__digits"];
+        let d = Self::digit_set();
+        let frac = self.reserve("__json_frac");
+        self.set(
+            frac,
+            vec![
+                vec![Elem::Byte(ByteSet::singleton(b'.')), Elem::Byte(d), Elem::Rule(digits)],
+                vec![],
+            ],
+        );
+        let mut ee = ByteSet::empty();
+        ee.insert(b'e');
+        ee.insert(b'E');
+        let mut sign = ByteSet::empty();
+        sign.insert(b'+');
+        sign.insert(b'-');
+        let exp = self.reserve("__json_exp");
+        self.set(
+            exp,
+            vec![
+                vec![Elem::Byte(ee), Elem::Byte(sign), Elem::Byte(d), Elem::Rule(digits)],
+                vec![Elem::Byte(ee), Elem::Byte(d), Elem::Rule(digits)],
+                vec![],
+            ],
+        );
+        self.set(id, vec![vec![Elem::Rule(int), Elem::Rule(frac), Elem::Rule(exp)]]);
+        id
+    }
+
+    fn json_bool_rule(&mut self) -> usize {
+        if let Some(&id) = self.names.get("__json_bool") {
+            return id;
+        }
+        let id = self.reserve("__json_bool");
+        let t = self.literal("true");
+        let f = self.literal("false");
+        self.set(id, vec![t, f]);
+        id
+    }
+
+    fn json_null_rule(&mut self) -> usize {
+        if let Some(&id) = self.names.get("__json_null") {
+            return id;
+        }
+        let id = self.reserve("__json_null");
+        let n = self.literal("null");
+        self.set(id, vec![n]);
+        id
+    }
+
+    fn json_value_rule(&mut self) -> usize {
+        if let Some(&id) = self.names.get("__json_val") {
+            return id;
+        }
+        let id = self.reserve("__json_val");
+        let obj = self.json_object_rule();
+        let arr = self.json_array_rule(id);
+        let s = self.json_string_rule();
+        let n = self.json_number_rule();
+        let b = self.json_bool_rule();
+        let null = self.json_null_rule();
+        self.set(
+            id,
+            vec![
+                vec![Elem::Rule(obj)],
+                vec![Elem::Rule(arr)],
+                vec![Elem::Rule(s)],
+                vec![Elem::Rule(n)],
+                vec![Elem::Rule(b)],
+                vec![Elem::Rule(null)],
+            ],
+        );
+        id
+    }
+
+    fn json_array_rule(&mut self, item: usize) -> usize {
+        let id = self.fresh("arr");
+        let tail = self.fresh("arr_tail");
+        let ws = self.ws_rule();
+        self.set(
+            tail,
+            vec![
+                vec![
+                    Elem::Rule(ws),
+                    Elem::Byte(ByteSet::singleton(b',')),
+                    Elem::Rule(ws),
+                    Elem::Rule(item),
+                    Elem::Rule(tail),
+                ],
+                vec![],
+            ],
+        );
+        self.set(
+            id,
+            vec![
+                vec![
+                    Elem::Byte(ByteSet::singleton(b'[')),
+                    Elem::Rule(ws),
+                    Elem::Byte(ByteSet::singleton(b']')),
+                ],
+                vec![
+                    Elem::Byte(ByteSet::singleton(b'[')),
+                    Elem::Rule(ws),
+                    Elem::Rule(item),
+                    Elem::Rule(tail),
+                    Elem::Rule(ws),
+                    Elem::Byte(ByteSet::singleton(b']')),
+                ],
+            ],
+        );
+        id
+    }
+
+    fn json_object_rule(&mut self) -> usize {
+        if let Some(&id) = self.names.get("__json_obj") {
+            return id;
+        }
+        let id = self.reserve("__json_obj");
+        let val = self.json_value_rule();
+        self.build_free_object(id, val);
+        id
+    }
+
+    fn build_free_object(&mut self, id: usize, val: usize) {
+        let pair = self.fresh("pair");
+        let tail = self.fresh("obj_tail");
+        let ws = self.ws_rule();
+        let key = self.json_string_rule();
+        self.set(
+            pair,
+            vec![vec![
+                Elem::Rule(key),
+                Elem::Rule(ws),
+                Elem::Byte(ByteSet::singleton(b':')),
+                Elem::Rule(ws),
+                Elem::Rule(val),
+            ]],
+        );
+        self.set(
+            tail,
+            vec![
+                vec![
+                    Elem::Rule(ws),
+                    Elem::Byte(ByteSet::singleton(b',')),
+                    Elem::Rule(ws),
+                    Elem::Rule(pair),
+                    Elem::Rule(tail),
+                ],
+                vec![],
+            ],
+        );
+        self.set(
+            id,
+            vec![
+                vec![
+                    Elem::Byte(ByteSet::singleton(b'{')),
+                    Elem::Rule(ws),
+                    Elem::Byte(ByteSet::singleton(b'}')),
+                ],
+                vec![
+                    Elem::Byte(ByteSet::singleton(b'{')),
+                    Elem::Rule(ws),
+                    Elem::Rule(pair),
+                    Elem::Rule(tail),
+                    Elem::Rule(ws),
+                    Elem::Byte(ByteSet::singleton(b'}')),
+                ],
+            ],
+        );
+    }
+
+    fn literal_json_rule(&mut self, value: &Json) -> usize {
+        let id = self.fresh("const");
+        let encoded = serde_json::to_string(value).unwrap_or_else(|_| "null".into());
+        let alt = self.literal(&encoded);
+        self.set(id, vec![alt]);
+        id
+    }
+
+    fn compile_schema(
+        &mut self,
+        root: &Json,
+        schema: &Json,
+        refs: &mut HashMap<String, usize>,
+    ) -> Result<usize> {
+        let Some(obj) = schema.as_object() else {
+            return match schema {
+                Json::Bool(true) => Ok(self.json_value_rule()),
+                _ => Err(err("schema must be an object")),
+            };
+        };
+        if let Some(r) = obj.get("$ref").and_then(Json::as_str) {
+            if let Some(&id) = refs.get(r) {
+                return Ok(id);
+            }
+            let target = resolve_ref(root, r)
+                .ok_or_else(|| err(format!("unresolved $ref {r:?}")))?;
+            let id = self.fresh("ref");
+            refs.insert(r.to_string(), id);
+            let inner = self.compile_schema(root, target, refs)?;
+            self.set(id, vec![vec![Elem::Rule(inner)]]);
+            return Ok(id);
+        }
+        if let Some(c) = obj.get("const") {
+            return Ok(self.literal_json_rule(c));
+        }
+        if let Some(Json::Array(items)) = obj.get("enum") {
+            if items.is_empty() {
+                return Err(err("enum must not be empty"));
+            }
+            let id = self.fresh("enum");
+            let alts = items
+                .iter()
+                .map(|v| {
+                    let encoded = serde_json::to_string(v).unwrap_or_else(|_| "null".into());
+                    self.literal(&encoded)
+                })
+                .collect();
+            self.set(id, alts);
+            return Ok(id);
+        }
+        for key in ["anyOf", "oneOf"] {
+            if let Some(Json::Array(items)) = obj.get(key) {
+                if items.is_empty() {
+                    return Err(err(format!("{key} must not be empty")));
+                }
+                let id = self.fresh(key);
+                let mut alts = Vec::with_capacity(items.len());
+                for sub in items {
+                    let sub_id = self.compile_schema(root, sub, refs)?;
+                    alts.push(vec![Elem::Rule(sub_id)]);
+                }
+                self.set(id, alts);
+                return Ok(id);
+            }
+        }
+        match obj.get("type") {
+            Some(Json::Array(types)) => {
+                if types.is_empty() {
+                    return Err(err("type list must not be empty"));
+                }
+                let id = self.fresh("union");
+                let mut alts = Vec::with_capacity(types.len());
+                for t in types {
+                    let Some(name) = t.as_str() else {
+                        return Err(err("type entries must be strings"));
+                    };
+                    let mut sub = obj.clone();
+                    sub.insert("type".into(), Json::String(name.into()));
+                    let sub_id = self.compile_schema(root, &Json::Object(sub), refs)?;
+                    alts.push(vec![Elem::Rule(sub_id)]);
+                }
+                self.set(id, alts);
+                Ok(id)
+            }
+            Some(Json::String(kind)) => self.compile_typed(kind, root, obj, refs),
+            None => {
+                if obj.contains_key("properties") {
+                    self.compile_object(root, obj, refs)
+                } else if obj.contains_key("items") {
+                    self.compile_array(root, obj, refs)
+                } else {
+                    Ok(self.json_value_rule())
+                }
+            }
+            Some(_) => Err(err("schema type must be a string or list of strings")),
+        }
+    }
+
+    fn compile_typed(
+        &mut self,
+        kind: &str,
+        root: &Json,
+        obj: &Map<String, Json>,
+        refs: &mut HashMap<String, usize>,
+    ) -> Result<usize> {
+        match kind {
+            "string" => Ok(self.json_string_rule()),
+            "integer" => Ok(self.json_integer_rule()),
+            "number" => Ok(self.json_number_rule()),
+            "boolean" => Ok(self.json_bool_rule()),
+            "null" => Ok(self.json_null_rule()),
+            "array" => self.compile_array(root, obj, refs),
+            "object" => self.compile_object(root, obj, refs),
+            other => Err(err(format!("unsupported schema type {other:?}"))),
+        }
+    }
+
+    fn compile_array(
+        &mut self,
+        root: &Json,
+        obj: &Map<String, Json>,
+        refs: &mut HashMap<String, usize>,
+    ) -> Result<usize> {
+        let item = match obj.get("items") {
+            Some(sub) => self.compile_schema(root, sub, refs)?,
+            None => self.json_value_rule(),
+        };
+        Ok(self.json_array_rule(item))
+    }
+
+    fn compile_object(
+        &mut self,
+        root: &Json,
+        obj: &Map<String, Json>,
+        refs: &mut HashMap<String, usize>,
+    ) -> Result<usize> {
+        let Some(Json::Object(props)) = obj.get("properties") else {
+            let val = match obj.get("additionalProperties") {
+                Some(sub @ Json::Object(_)) => self.compile_schema(root, sub, refs)?,
+                Some(Json::Bool(false)) => {
+                    let id = self.fresh("empty_obj");
+                    let ws = self.ws_rule();
+                    self.set(
+                        id,
+                        vec![vec![
+                            Elem::Byte(ByteSet::singleton(b'{')),
+                            Elem::Rule(ws),
+                            Elem::Byte(ByteSet::singleton(b'}')),
+                        ]],
+                    );
+                    return Ok(id);
+                }
+                _ => self.json_value_rule(),
+            };
+            let id = self.fresh("free_obj");
+            self.build_free_object(id, val);
+            return Ok(id);
+        };
+        let required: HashSet<&str> = obj
+            .get("required")
+            .and_then(Json::as_array)
+            .map(|a| a.iter().filter_map(Json::as_str).collect())
+            .unwrap_or_default();
+
+        let ws = self.ws_rule();
+        let mut fields = Vec::with_capacity(props.len());
+        for (name, sub) in props {
+            let val_rule = self.compile_schema(root, sub, refs)?;
+            let field_rule = self.fresh("field");
+            let mut alt = self.literal(&serde_json::to_string(name).unwrap());
+            alt.push(Elem::Rule(ws));
+            alt.push(Elem::Byte(ByteSet::singleton(b':')));
+            alt.push(Elem::Rule(ws));
+            alt.push(Elem::Rule(val_rule));
+            self.set(field_rule, vec![alt]);
+            fields.push((field_rule, required.contains(name.as_str())));
+        }
+
+        // Build a right-recursive chain tracking whether a comma is needed before the next field.
+        // State (index, has_prev):
+        //   if fields[index] is required: must emit (comma if has_prev) + field + next(index+1, true)
+        //   if optional: either emit it, or skip to next(index+1, has_prev).
+        let extra = match obj.get("additionalProperties") {
+            Some(Json::Bool(false)) | None => None,
+            Some(Json::Bool(true)) => Some(self.json_value_rule()),
+            Some(sub @ Json::Object(_)) => Some(self.compile_schema(root, sub, refs)?),
+            Some(_) => return Err(err("additionalProperties must be a boolean or schema")),
+        };
+
+        let end_false = self.fresh("obj_end_0");
+        let end_true = self.fresh("obj_end_1");
+        if let Some(extra_val) = extra {
+            let extra_pair = self.fresh("extra_pair");
+            let key = self.json_string_rule();
+            self.set(
+                extra_pair,
+                vec![vec![
+                    Elem::Rule(key),
+                    Elem::Rule(ws),
+                    Elem::Byte(ByteSet::singleton(b':')),
+                    Elem::Rule(ws),
+                    Elem::Rule(extra_val),
+                ]],
+            );
+            let more = self.fresh("extra_more");
+            self.set(
+                more,
+                vec![
+                    vec![
+                        Elem::Rule(ws),
+                        Elem::Byte(ByteSet::singleton(b',')),
+                        Elem::Rule(ws),
+                        Elem::Rule(extra_pair),
+                        Elem::Rule(more),
+                    ],
+                    vec![],
+                ],
+            );
+            self.set(end_false, vec![vec![Elem::Rule(extra_pair), Elem::Rule(more)], vec![]]);
+            self.set(end_true, vec![vec![Elem::Rule(more)]]);
+        } else {
+            self.set(end_false, vec![vec![]]);
+            self.set(end_true, vec![vec![]]);
+        }
+
+        let mut next = (end_false, end_true);
+        for &(field_rule, is_req) in fields.iter().rev() {
+            let s_false = self.fresh("obj_s0");
+            let s_true = self.fresh("obj_s1");
+            let with_no_comma = vec![Elem::Rule(field_rule), Elem::Rule(next.1)];
+            let with_comma = vec![
+                Elem::Rule(ws),
+                Elem::Byte(ByteSet::singleton(b',')),
+                Elem::Rule(ws),
+                Elem::Rule(field_rule),
+                Elem::Rule(next.1),
+            ];
+            if is_req {
+                self.set(s_false, vec![with_no_comma]);
+                self.set(s_true, vec![with_comma]);
+            } else {
+                self.set(s_false, vec![with_no_comma, vec![Elem::Rule(next.0)]]);
+                self.set(s_true, vec![with_comma, vec![Elem::Rule(next.1)]]);
+            }
+            next = (s_false, s_true);
+        }
+
+        let id = self.fresh("obj");
+        self.set(
+            id,
+            vec![vec![
+                Elem::Byte(ByteSet::singleton(b'{')),
+                Elem::Rule(ws),
+                Elem::Rule(next.0),
+                Elem::Rule(ws),
+                Elem::Byte(ByteSet::singleton(b'}')),
+            ]],
+        );
+        Ok(id)
+    }
+}
+
+fn resolve_ref<'a>(root: &'a Json, ptr: &str) -> Option<&'a Json> {
+    let rest = ptr.strip_prefix("#/")?;
+    let mut cur = root;
+    for part in rest.split('/') {
+        let key = part.replace("~1", "/").replace("~0", "~");
+        cur = cur.get(&key)?;
+    }
+    Some(cur)
+}
+
+// ---------------------------------------------------------------------------
+// GBNF parser
+// ---------------------------------------------------------------------------
+
+struct GbnfParser<'a> {
+    src: &'a [u8],
+    pos: usize,
+    builder: Builder,
+}
+
+impl<'a> GbnfParser<'a> {
+    fn new(src: &'a str) -> GbnfParser<'a> {
+        GbnfParser {
+            src: src.as_bytes(),
+            pos: 0,
+            builder: Builder::new(),
+        }
+    }
+
+    fn parse(mut self) -> Result<Grammar> {
+        // Reserve rule 0 for `root`.
+        let root = self.builder.reserve("root");
+        let mut defined = BTreeMap::new();
+        loop {
+            self.skip_ws_and_comments(true);
+            if self.pos >= self.src.len() {
+                break;
+            }
+            let name = self.parse_name()?;
+            self.skip_ws_and_comments(false);
+            if !self.eat(b"::=") {
+                return Err(err(format!("expected '::=' after rule {name:?}")));
+            }
+            let alts = self.parse_alts()?;
+            let id = self.builder.reserve(&name);
+            defined.insert(id, name);
+            self.builder.set(id, alts);
+        }
+        if !defined.contains_key(&root) {
+            return Err(err("missing 'root' rule"));
+        }
+        // Check that every referenced rule was defined.
+        for (name, &id) in &self.builder.names {
+            if self.builder.rules[id].is_empty() && !defined.contains_key(&id) {
+                return Err(err(format!("undefined rule {name:?}")));
+            }
+        }
+        Ok(self.builder.finish())
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.get(self.pos).copied()
+    }
+
+    fn eat(&mut self, lit: &[u8]) -> bool {
+        if self.src[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self, newlines: bool) {
+        while let Some(b) = self.peek() {
+            match b {
+                b' ' | b'\t' | b'\r' => self.pos += 1,
+                b'\n' if newlines => self.pos += 1,
+                b'#' => {
+                    while let Some(c) = self.peek() {
+                        self.pos += 1;
+                        if c == b'\n' {
+                            if !newlines {
+                                self.pos -= 1;
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn is_name_char(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+    }
+
+    fn parse_name(&mut self) -> Result<String> {
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if Self::is_name_char(b) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err(err(format!("expected rule name at byte {}", self.pos)));
+        }
+        Ok(String::from_utf8_lossy(&self.src[start..self.pos]).into_owned())
+    }
+
+    fn looks_like_rule_start(&self) -> bool {
+        let mut p = self.pos;
+        while p < self.src.len() && Self::is_name_char(self.src[p]) {
+            p += 1;
+        }
+        if p == self.pos {
+            return false;
+        }
+        while p < self.src.len() && matches!(self.src[p], b' ' | b'\t') {
+            p += 1;
+        }
+        self.src[p..].starts_with(b"::=")
+    }
+
+    fn parse_alts(&mut self) -> Result<Rule> {
+        let mut alts = Vec::new();
+        loop {
+            alts.push(self.parse_seq()?);
+            self.skip_ws_and_comments(false);
+            if self.peek() == Some(b'|') {
+                self.pos += 1;
+                self.skip_ws_and_comments(true);
+            } else {
+                break;
+            }
+        }
+        Ok(alts)
+    }
+
+    fn parse_seq(&mut self) -> Result<Alt> {
+        let mut seq = Vec::new();
+        loop {
+            self.skip_ws_and_comments(false);
+            match self.peek() {
+                None | Some(b'\n' | b'|' | b')') => break,
+                _ if self.looks_like_rule_start() => break,
+                _ => {}
+            }
+            let atom = self.parse_atom()?;
+            self.skip_ws_and_comments(false);
+            match self.peek() {
+                Some(b'*') => {
+                    self.pos += 1;
+                    let h = self.builder.fresh("star");
+                    let mut rep = atom.clone();
+                    rep.push(Elem::Rule(h));
+                    self.builder.set(h, vec![rep, vec![]]);
+                    seq.push(Elem::Rule(h));
+                }
+                Some(b'+') => {
+                    self.pos += 1;
+                    let h = self.builder.fresh("plus");
+                    let mut rep = atom.clone();
+                    rep.push(Elem::Rule(h));
+                    self.builder.set(h, vec![rep, atom]);
+                    seq.push(Elem::Rule(h));
+                }
+                Some(b'?') => {
+                    self.pos += 1;
+                    let h = self.builder.fresh("opt");
+                    self.builder.set(h, vec![atom, vec![]]);
+                    seq.push(Elem::Rule(h));
+                }
+                _ => seq.extend(atom),
+            }
+        }
+        Ok(seq)
+    }
+
+    fn parse_atom(&mut self) -> Result<Alt> {
+        match self.peek() {
+            Some(b'"') => self.parse_literal(),
+            Some(b'[') => self.parse_char_class(),
+            Some(b'(') => {
+                self.pos += 1;
+                self.skip_ws_and_comments(true);
+                let alts = self.parse_alts()?;
+                self.skip_ws_and_comments(true);
+                if self.peek() != Some(b')') {
+                    return Err(err(format!("expected ')' at byte {}", self.pos)));
+                }
+                self.pos += 1;
+                let h = self.builder.fresh("grp");
+                self.builder.set(h, alts);
+                Ok(vec![Elem::Rule(h)])
+            }
+            Some(b) if Self::is_name_char(b) => {
+                let name = self.parse_name()?;
+                let id = self.builder.reserve(&name);
+                Ok(vec![Elem::Rule(id)])
+            }
+            other => Err(err(format!("unexpected byte {other:?} at {}", self.pos))),
+        }
+    }
+
+    fn parse_escape(&mut self) -> Result<u8> {
+        let Some(c) = self.peek() else {
+            return Err(err("unterminated escape"));
+        };
+        self.pos += 1;
+        match c {
+            b'n' => Ok(b'\n'),
+            b'r' => Ok(b'\r'),
+            b't' => Ok(b'\t'),
+            b'\\' => Ok(b'\\'),
+            b'"' => Ok(b'"'),
+            b']' => Ok(b']'),
+            b'[' => Ok(b'['),
+            b'x' => {
+                if self.pos + 2 > self.src.len() {
+                    return Err(err("short \\x escape"));
+                }
+                let hex = std::str::from_utf8(&self.src[self.pos..self.pos + 2])
+                    .map_err(|_| err("invalid \\x escape"))?;
+                let v = u8::from_str_radix(hex, 16).map_err(|_| err("invalid \\x escape"))?;
+                self.pos += 2;
+                Ok(v)
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn parse_literal(&mut self) -> Result<Alt> {
+        self.pos += 1; // opening '"'
+        let mut out = Vec::new();
+        while let Some(b) = self.peek() {
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => out.push(Elem::Byte(ByteSet::singleton(self.parse_escape()?))),
+                other => out.push(Elem::Byte(ByteSet::singleton(other))),
+            }
+        }
+        Err(err("unterminated string literal"))
+    }
+
+    fn parse_char_class(&mut self) -> Result<Alt> {
+        self.pos += 1; // opening '['
+        let negate = self.peek() == Some(b'^');
+        if negate {
+            self.pos += 1;
+        }
+        let mut set = ByteSet::empty();
+        let mut first = true;
+        while let Some(b) = self.peek() {
+            if b == b']' && !first {
+                self.pos += 1;
+                if negate {
+                    set = set.invert();
+                }
+                return Ok(vec![Elem::Byte(set)]);
+            }
+            first = false;
+            self.pos += 1;
+            let lo = if b == b'\\' { self.parse_escape()? } else { b };
+            if self.peek() == Some(b'-')
+                && self.src.get(self.pos + 1).is_some_and(|&n| n != b']')
+            {
+                self.pos += 1;
+                let hi_raw = self.peek().ok_or_else(|| err("unterminated char class"))?;
+                self.pos += 1;
+                let hi = if hi_raw == b'\\' { self.parse_escape()? } else { hi_raw };
+                if hi < lo {
+                    return Err(err("inverted character range"));
+                }
+                set.insert_range(lo, hi);
+            } else {
+                set.insert(lo);
+            }
+        }
+        Err(err("unterminated character class"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn matches(g: &Grammar, text: &str) -> bool {
+        let mut st = g.state();
+        st.advance(text.as_bytes());
+        st.can_finish()
+    }
+
+    #[test]
+    fn gbnf_basic_and_quantifiers() {
+        let g = Grammar::gbnf(
+            r#"
+            root ::= ("yes" | "no") " " [0-9]+ ("\n")?
+            "#,
+        )
+        .unwrap();
+        assert!(matches(&g, "yes 42"));
+        assert!(matches(&g, "no 0\n"));
+        assert!(!matches(&g, "maybe 1"));
+        assert!(!matches(&g, "yes "));
+        assert!(!matches(&g, "yes 42 extra"));
+        assert!(Grammar::gbnf("a ::= \"x\"").is_err());
+        assert!(Grammar::gbnf("root ::= missing").is_err());
+    }
+
+    #[test]
+    fn json_object_accepts_valid_and_rejects_invalid() {
+        let g = Grammar::json_object();
+        for ok in [
+            "{}",
+            r#"{"a": 1, "b": [true, false, null, -3.14e+2, "hi\n\"ñ\""]}"#,
+            r#"{"nested": {"x": []}}"#,
+        ] {
+            assert!(matches(&g, ok), "{ok}");
+        }
+        for bad in ["[]", "123", r#"{"a": }"#, r#"{"a": 1,}"#, "hello"] {
+            assert!(!matches(&g, bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn json_schema_enforces_types_required_enum_and_refs() {
+        let schema = json!({
+            "type": "object",
+            "$defs": {
+                "tag": {"type": "string", "enum": ["a", "b"]}
+            },
+            "properties": {
+                "name": {"type": "string"},
+                "age": {"type": "integer"},
+                "tags": {"type": "array", "items": {"$ref": "#/$defs/tag"}},
+                "note": {"type": ["string", "null"]}
+            },
+            "required": ["name", "age"],
+            "additionalProperties": false
+        });
+        let g = Grammar::json_schema(&schema).unwrap();
+        assert!(matches(&g, r#"{"name": "Ada", "age": 36}"#));
+        assert!(matches(&g, r#"{"name": "Ada", "age": 36, "tags": ["a", "b"], "note": null}"#));
+        assert!(!matches(&g, r#"{"name": "Ada"}"#));
+        assert!(!matches(&g, r#"{"name": "Ada", "age": 36.5}"#));
+        assert!(!matches(&g, r#"{"name": "Ada", "age": 36, "tags": ["c"]}"#));
+        assert!(!matches(&g, r#"{"name": "Ada", "age": 36, "extra": 1}"#));
+    }
+
+    #[test]
+    fn incremental_token_mask_forces_valid_generation() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": false
+        });
+        let g = Grammar::json_schema(&schema).unwrap();
+        let vocab: Vec<Vec<u8>> = (0u8..=127).map(|b| vec![b]).collect();
+        let mut st = g.state();
+        for ch in r#"{"ok":true}"#.bytes() {
+            let mask = st.allowed_tokens(&vocab, |_| false);
+            assert!(mask[ch as usize], "expected byte {:?}", ch as char);
+            assert!(!mask[b'z' as usize]);
+            st.advance(&[ch]);
+        }
+        assert!(st.can_finish());
+        let mask = st.allowed_tokens(&vocab, |id| id == 0);
+        assert!(mask[0]);
+    }
+}
