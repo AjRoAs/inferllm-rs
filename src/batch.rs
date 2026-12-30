@@ -359,8 +359,7 @@ impl<'a> Batch<'a> {
                 let vocab = self.vocab.as_ref().expect("built above");
                 st.allowed_tokens(vocab, |id| !job.ignore_end && self.tokenizer.is_end(id))
             });
-            let seen = job.sampler.sees(&job.tokens, job.prompt_len);
-            let (id, logprob) = job.sampler.sample_with(row, seen, mask.as_deref());
+            let (id, logprob) = job.sampler.sample_with(row, &job.tokens, job.prompt_len, mask.as_deref());
             let last = if self.tokenizer.is_end(id) && !job.ignore_end {
                 Some(Event::End)
             } else {

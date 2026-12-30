@@ -90,7 +90,7 @@ Entre paréntesis, los otros nombres que valen.
 | `--loops` | las que cargan un modelo para usarlo | Vueltas de las capas que se repiten (`dory2`), de 1 al máximo del modelo. Sin ella, las del archivo. En los demás modelos es un error |
 | `--cache` | `generate` `chat` `serve` `bench` | `f32` o `f16` (también `-ctk` y `-ctv`, juntas) |
 | `--no-display-prompt`, `--ids` | `generate` | No repite el prompt; escribe los ids en la salida de errores |
-| `--draft` (`-md`, `--model-draft`), `--draft-tokens` (`--draft-max`, `--draft-n`) | `generate` | Modelo pequeño que adelanta tokens, y cuántos (4). No va con gramática, `--repeat-penalty` ni `--repeat-last-n` |
+| `--draft` (`-md`, `--model-draft`), `--draft-tokens` (`--draft-max`, `--draft-n`) | `generate` | Modelo pequeño que adelanta tokens, y cuántos (4). No va con gramática, `--repeat-penalty`, `--repeat-last-n`, DRY, XTC ni Mirostat |
 | `--rope-scaling`, `--rope-scale`, `--rope-orig-ctx` (`--yarn-orig-ctx`) | `generate` `chat` `margin` `logprobs` | `none`, `linear`, `yarn` o `ntk`, el factor y el contexto original |
 
 ### Muestreo (`generate`, `chat`, `serve`)
@@ -104,7 +104,15 @@ En `serve` son los valores de las peticiones que no los dan. Uno inválido impid
 | `--seed` (`-s`) | ver arriba. -1: al azar |
 | `--repeat-penalty`, `--repeat-last-n` | 1.0, 64 |
 | `--presence-penalty`, `--frequency-penalty` | 0.0 |
-| `--samplers` | `penalties;top_k;top_p;min_p;temperature`. Se pueden quitar, no cambiar de orden |
+| `--typical` (`--typical-p`), `--top-nsigma` (`--top-n-sigma`), `--min-keep` | 1.0, -1.0, 0 |
+| `--xtc-probability`, `--xtc-threshold` | 0.0, 0.1 |
+| `--dynatemp-range`, `--dynatemp-exp` | 0.0, 1.0 |
+| `--dry-multiplier`, `--dry-base`, `--dry-allowed-length`, `--dry-penalty-last-n` | 0.0, 1.75, 2, 64 |
+| `--dry-sequence-breaker` | `\n`, `:`, `"` y `*`. Se puede repetir, y quita los de por defecto. `none`: ninguno |
+| `--mirostat`, `--mirostat-ent`, `--mirostat-lr` | 0, 5.0, 0.1 |
+| `--samplers` | `penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature`, en cualquier orden |
+
+Qué hace cada uno: [API.md](API.md#opciones-comunes-de-generar). `--min-keep` no existe en llama.cpp, que solo lo tiene en su API.
 
 Solo en `generate` y `chat`:
 

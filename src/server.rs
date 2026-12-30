@@ -71,7 +71,7 @@ pub struct Options {
 
 /// What the thread of the model is told.
 enum Order {
-    Text(Ticket),
+    Text(Box<Ticket>),
     Load(Wish),
     Unload,
 }
@@ -227,7 +227,7 @@ fn run(mut batch: Batch, inbox: &Receiver<Order>, face: &Arc<manage::Face>) -> O
             None
         };
         for order in first.into_iter().chain(inbox.try_iter()) {
-            let Ticket { text, client, .. } = match order {
+            let Ticket { text, client, .. } = *match order {
                 Order::Text(ticket) if Arc::ptr_eq(&ticket.model, face) => ticket,
                 Order::Text(ticket) => {
                     ticket.client.lost();
@@ -914,7 +914,7 @@ impl Server<'_> {
                 });
                 let client = Client { index, events: sender.clone(), quit };
                 // It fails only when the program is ending, and then nothing comes back either.
-                let _ = self.orders.send(Order::Text(Ticket { text, client, model: self.face.clone() }));
+                let _ = self.orders.send(Order::Text(Box::new(Ticket { text, client, model: self.face.clone() })));
             }
         }
         (choices, Events { from, looked: Instant::now() })

@@ -106,7 +106,6 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 | `/metrics` | los tres | Formato de Prometheus, nombres de llama.cpp |
 | Guardar y recuperar huecos en disco | llama.cpp, Strata | El archivo es entrada no fiable: versión, huella del modelo y tamaños comprobados |
 | Reutilizar un trozo del medio del prompt | llama.cpp (`n_cache_reuse`) | No sirve con estados recurrentes |
-| Muestreo: DRY, XTC, `typical_p`, `top_n_sigma`, mirostat, temperatura dinámica, orden de `samplers`, `min_keep` | llama.cpp | Hoy son un error |
 | `t_max_predict_ms`, `n_indent`, `post_sampling_probs`, `grammar_lazy`, `echo`, `suffix` | llama.cpp | Hoy son un error |
 | Expresiones regulares y listas de opciones como formato de salida | vLLM | Se traducen a la gramática que ya hay |
 | Varios modelos cargados, con descarga del menos usado | llama.cpp | Hoy hay uno |

@@ -754,9 +754,11 @@ fn completions_of_llama() {
     let other = ask(json!({"logit_bias": [[first, false]], "return_tokens": true})).json();
     assert!(!other["tokens"].as_array().unwrap().contains(&first));
     for wrong in [
-        json!({"mirostat": 2}),
-        json!({"typical_p": 0.5}),
-        json!({"samplers": ["temperature", "top_k"]}),
+        json!({"mirostat": 0.5}),
+        json!({"adaptive_target": 0.5}),
+        json!({"typical_p": "x"}),
+        json!({"dry_sequence_breakers": "x"}),
+        json!({"samplers": ["infill"]}),
         json!({"lora": [{"id": 0, "scale": 1.0}]}),
         json!({"n_predict": -2}),
         json!({"repeat_penalty": 0}),
@@ -770,6 +772,28 @@ fn completions_of_llama() {
         let answer = ask(wrong.clone());
         assert_eq!(answer.status, 400, "{wrong}: {}", answer.body);
         assert_eq!(answer.json()["error"]["code"], 400);
+    }
+
+    // The steps of sampling, in the order of the request. Without temperature some still change the text.
+    let given = json!({"ignore_eos": true, "samplers": ["temperature", "dry", "top-k"], "typical_p": 0.5, "min_keep": 2,
+        "mirostat_tau": 4.0, "dry_multiplier": 0, "dry_sequence_breakers": ["."]});
+    let settings = ask(given.clone()).json()["generation_settings"].clone();
+    assert_eq!(settings["samplers"], json!(["temperature", "dry", "top_k"]));
+    for name in ["typical_p", "min_keep", "mirostat_tau", "dry_sequence_breakers"] {
+        assert_eq!(settings[name], given[name], "{name}");
+    }
+    let tokens = |more: Json| -> Vec<u64> {
+        let mut body = json!({"n_predict": 60, "ignore_eos": true, "return_tokens": true});
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        serde_json::from_value(ask(body).json()["tokens"].clone()).unwrap()
+    };
+    let twice = |t: &[u64]| t.windows(3).enumerate().any(|(i, w)| t[..i + 2].windows(3).any(|v| v == w));
+    assert!(twice(&tokens(json!({}))));
+    assert!(!twice(&tokens(json!({"dry_multiplier": 1e6, "dry_sequence_breakers": []}))));
+    for more in [json!({"mirostat": 2}), json!({"xtc_probability": 1, "xtc_threshold": 0.01}), json!({"dynatemp_range": 0.7})] {
+        let mut more = more;
+        more.as_object_mut().unwrap().extend(json!({"temperature": 0.8, "seed": 3}).as_object().unwrap().clone());
+        assert_eq!(tokens(more.clone()), tokens(more.clone()), "{more}");
     }
 }
 
@@ -838,7 +862,7 @@ fn options_of_llama_in_the_paths_of_openai() {
         let new = text(ask(json!({"n_predict": 20, "repeat_penalty": 1e6, "ignore_eos": true})));
         assert_ne!(new, alone);
         assert_eq!(text(ask(json!({"n_predict": 20, "json_schema": {"const": "ok"}}))), "\"ok\"");
-        for wrong in [json!({"mirostat": 1}), json!({"samplers": ["min_p", "top_k"]}), json!({"repeat_penalty": -1})] {
+        for wrong in [json!({"mirostat": "x"}), json!({"samplers": ["other"]}), json!({"repeat_penalty": -1})] {
             let answer = ask(wrong.clone());
             assert_eq!(answer.status, 400, "{wrong}: {}", answer.body);
             assert!(answer.json()["error"]["code"].is_null());
