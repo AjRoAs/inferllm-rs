@@ -97,7 +97,15 @@ Valen en las tres rutas de texto y en `/infill`, salvo lo que diga la columna. U
 | `repeat_penalty` | 1.0 | También `repetition_penalty` |
 | `repeat_last_n` | 64 | Tokens que ven las penalizaciones. 0 las apaga, -1 es todo el contexto |
 | `presence_penalty`, `frequency_penalty` | 0.0 | En las rutas de OpenAI, de -2 a 2 |
-| `samplers` | todos | `["penalties", "top_k", "top_p", "min_p", "temperature"]` o una parte. Otro orden es un error |
+| `typical_p` | 1.0 | Se queda con los de sorpresa más cercana a la media. 1 lo apaga |
+| `top_n_sigma` | -1.0 | Se queda con los que están a menos de N desviaciones del mejor. 0 o menos lo apaga |
+| `min_keep` | 0 | Los que dejan como mínimo `top_p`, `min_p`, `typical_p` y XTC |
+| `xtc_probability`, `xtc_threshold` | 0.0, 0.1 | Con esa probabilidad, quita los que llegan al umbral menos el último de ellos. Un umbral mayor que 0.5 lo apaga |
+| `dynatemp_range`, `dynatemp_exponent` | 0.0, 1.0 | La temperatura va de `temperature - rango` a `temperature + rango` según la entropía. Con `temperature` 0 no es greedy, como en llama.cpp |
+| `dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n` | 0.0, 1.75, 2, 64 | DRY: baja los tokens que alargan una repetición, `multiplicador * base ^ (largo - permitido)`. Ve el prompt. -1 tokens es todo el contexto |
+| `dry_sequence_breakers` | `["\n", ":", "\"", "*"]` | Textos que cortan una repetición, 64 como máximo. `[]` es ninguno |
+| `mirostat`, `mirostat_tau`, `mirostat_eta` | 0, 5.0, 0.1 | 1 o 2: versión de Mirostat. Solo deja en pie `temperature`, el sesgo y la gramática |
+| `samplers` | todos | Los pasos y su orden, que puede ser cualquiera: `["penalties", "dry", "top_n_sigma", "top_k", "typ_p", "top_p", "min_p", "xtc", "temperature"]`. Uno que no está no se aplica |
 | `logit_bias` | | `{"ID": sesgo}`. Las de llama.cpp admiten también `[[ID o texto, sesgo], ...]` y `false` para prohibir |
 | `stop` | | Un texto o una lista de hasta 16. No sale en la respuesta |
 | `ignore_eos` | `false` | En las de llama.cpp el token de fin no se escribe nunca; en las de OpenAI, se sigue después de él |
@@ -109,7 +117,7 @@ Valen en las tres rutas de texto y en `/infill`, salvo lo que diga la columna. U
 
 Solo una de `grammar`, `json_schema` y `response_format`. En las rutas de OpenAI, `presence_penalty` y `frequency_penalty` ven solo la respuesta, salvo que se dé `repeat_penalty` o `repeat_last_n`: entonces ven los últimos tokens, prompt incluido, como en llama.cpp.
 
-**Son un error si se activan**, y se aceptan con el valor que las apaga: `mirostat`, `dry_multiplier`, `xtc_probability`, `typical_p`, `top_n_sigma`, `dynatemp_range`, `adaptive_target`, `min_keep`, `n_indent`, `t_max_predict_ms`, `reasoning_budget_tokens`, `grammar_lazy` y `post_sampling_probs`.
+**Son un error si se activan**, y se aceptan con el valor que las apaga: `adaptive_target`, `n_indent`, `t_max_predict_ms`, `reasoning_budget_tokens`, `grammar_lazy` y `post_sampling_probs`.
 
 **Se ignoran**, porque no cambian el texto o no hay nada que hacer: `cache_prompt` (la caché se reutiliza siempre), `id_slot`, `n_keep`, `n_cache_reuse`, `return_progress` y `sse_ping_interval`.
 

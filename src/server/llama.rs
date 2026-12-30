@@ -7,7 +7,7 @@
 //! (`cache_prompt`, `id_slot`, `n_cache_reuse`...) are ignored.
 
 use super::*;
-use crate::sample::CHAIN;
+use crate::sample::{BREAKERS, CHAIN, NUMBERS};
 
 /// Alternatives to each token that a request can ask for.
 const MAX_PROBS: usize = 1000;
@@ -17,15 +17,8 @@ const FIM_BATCH: usize = 2048;
 const ANY_SEED: u32 = u32::MAX;
 /// An option that is not done here, and the values with which it does nothing.
 type Off = (&'static str, fn(f64) -> bool);
-const OFF: [Off; 11] = [
-    ("dynatemp_range", |v| v <= 0.0),
-    ("typical_p", |v| v >= 1.0),
-    ("top_n_sigma", |v| v <= 0.0),
-    ("xtc_probability", |v| v <= 0.0),
-    ("dry_multiplier", |v| v == 0.0),
-    ("mirostat", |v| v == 0.0),
+const OFF: [Off; 4] = [
     ("adaptive_target", |v| v < 0.0),
-    ("min_keep", |v| v <= 1.0),
     ("n_indent", |v| v == 0.0),
     ("t_max_predict_ms", |v| v <= 0.0),
     ("reasoning_budget_tokens", |v| v < 0.0),
@@ -359,7 +352,7 @@ impl Server<'_> {
         let mut sampler = Sampler::new(temperature, top_k, top_p, min_p, seed.into());
         sampler.presence_penalty = presence;
         sampler.frequency_penalty = frequency;
-        let Tuned { chain, repeat, last, strengths } = tune(body, &mut sampler, self.context, self.face)?;
+        let Tuned { chain, breakers, repeat, last, strengths } = tune(body, &mut sampler, self.context, self.face)?;
         sampler.last = Some(last);
         sampler.raw_logprobs = true;
         sampler.top_logprobs = (probs > 0).then_some(probs);
@@ -380,15 +373,19 @@ impl Server<'_> {
         let stream = flag(given("stream"), "stream")?;
         let timings = flag(given("timings_per_token"), "timings_per_token")?;
         let settings = json!({
-            "seed": seed, "temperature": temperature, "dynatemp_range": 0.0, "dynatemp_exponent": 1.0,
-            "top_k": top_k, "top_p": top_p, "min_p": min_p, "top_n_sigma": -1.0,
-            "xtc_probability": 0.0, "xtc_threshold": 0.1, "typical_p": 1.0,
+            "seed": seed, "temperature": temperature,
+            "dynatemp_range": sampler.dynatemp_range, "dynatemp_exponent": sampler.dynatemp_exponent,
+            "top_k": top_k, "top_p": top_p, "min_p": min_p, "top_n_sigma": sampler.top_n_sigma,
+            "xtc_probability": sampler.xtc_probability, "xtc_threshold": sampler.xtc_threshold,
+            "typical_p": sampler.typical_p,
             "repeat_last_n": last, "repeat_penalty": repeat,
             "presence_penalty": presence, "frequency_penalty": frequency,
-            "dry_multiplier": 0.0, "dry_base": 1.75, "dry_allowed_length": 2, "dry_penalty_last_n": 64,
-            "mirostat": 0, "mirostat_tau": 5.0, "mirostat_eta": 0.1,
+            "dry_multiplier": sampler.dry.multiplier, "dry_base": sampler.dry.base,
+            "dry_allowed_length": sampler.dry.allowed, "dry_penalty_last_n": sampler.dry.last.min(self.context),
+            "dry_sequence_breakers": breakers, "mirostat": sampler.mirostat,
+            "mirostat_tau": sampler.mirostat_tau, "mirostat_eta": sampler.mirostat_eta,
             "stop": stops, "max_tokens": max, "n_predict": max, "n_keep": 0, "n_discard": 0,
-            "ignore_eos": ignore_end, "stream": stream, "n_probs": probs, "min_keep": 0,
+            "ignore_eos": ignore_end, "stream": stream, "n_probs": probs, "min_keep": sampler.min_keep,
             "grammar": given("grammar").cloned().unwrap_or_else(|| "".into()),
             "samplers": chain, "timings_per_token": timings, "post_sampling_probs": false,
             "lora": strengths.iter().enumerate().map(|(id, scale)| json!({"id": id, "scale": scale})).collect::<Json>(),
@@ -601,6 +598,7 @@ fn number(body: &Map<String, Json>, names: &[&str], default: f32) -> Result<f32,
 /// What [`tune`] has read.
 pub(super) struct Tuned {
     chain: Vec<&'static str>,
+    breakers: Vec<String>,
     repeat: f32,
     last: usize,
     /// Of each adapter of the model.
@@ -665,6 +663,20 @@ pub(super) fn tune(body: &Map<String, Json>, sampler: &mut Sampler, context: usi
         sampler.repeat_penalty = repeat;
         sampler.last = Some(last);
     }
+    let fits = |done: forja::Result<()>| done.map_err(|e| Refusal(400, e.to_string(), None));
+    for (name, _) in NUMBERS {
+        if let Some(v) = given(name) {
+            fits(sampler.set(name, v.as_f64().unwrap_or(f64::NAN)))?;
+        }
+    }
+    let breakers = match given("dry_sequence_breakers") {
+        None => BREAKERS.map(String::from).to_vec(),
+        Some(all) => match serde_json::from_value(all.clone()) {
+            Ok(all) => all,
+            Err(_) => return bad("dry_sequence_breakers must be a list of texts"),
+        },
+    };
+    fits(sampler.set_breakers(&face.tokenizer, &breakers))?;
     let chain = match given("samplers") {
         None => CHAIN.to_vec(),
         Some(names) => {
@@ -672,10 +684,10 @@ pub(super) fn tune(body: &Map<String, Json>, sampler: &mut Sampler, context: usi
             let Some(names) = names else {
                 return bad("samplers must be a list of names");
             };
-            sampler.keep(&names).map_err(|e| Refusal(400, e.to_string(), None))?
+            sampler.order(&names).map_err(|e| Refusal(400, e.to_string(), None))?
         }
     };
-    Ok(Tuned { chain, repeat, last, strengths })
+    Ok(Tuned { chain, breakers, repeat, last, strengths })
 }
 
 /// How long a text took. Reading ends with the first token, and writing is what comes after it.

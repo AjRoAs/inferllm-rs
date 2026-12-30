@@ -56,6 +56,9 @@ pub fn generate_speculative(
             draft.vocabulary()
         )));
     }
+    if sampler.remembers() {
+        return Err(Error::Format("speculative decoding does not go with DRY, XTC or Mirostat".into()));
+    }
     if !target_session.can_rewind() || !draft_session.can_rewind() {
         return Err(Error::Format(
             "speculative decoding requires models whose sessions can rewind".into(),
@@ -68,7 +71,7 @@ pub fn generate_speculative(
     }
     let lookahead = lookahead.max(1);
     let vocab = target.vocabulary();
-    let greedy = sampler.temperature <= 0.0;
+    let greedy = sampler.is_greedy();
 
     forja::no_grad(|| {
         // Prefill both models on the prompt and emit the first token from target.
@@ -76,7 +79,7 @@ pub fn generate_speculative(
         stats.target_steps += 1;
         let _ = draft.forward(prompt, draft_session);
 
-        let first = sampler.sample_with(&t_logits, &out, None).0;
+        let first = sampler.sample_with(&t_logits, &out, 0, None).0;
         if tokenizer.is_end(first) {
             return;
         }
@@ -110,7 +113,7 @@ pub fn generate_speculative(
                     d_logits = draft.forward(&[drafts[j - 1]], draft_session).to_vec();
                 }
                 let (d_tok, q) = if greedy {
-                    (sampler.sample_with(&d_logits, &draft_generated, None).0, Vec::new())
+                    (sampler.sample_with(&d_logits, &draft_generated, 0, None).0, Vec::new())
                 } else {
                     let q = sampler.probs(&d_logits, &draft_generated);
                     let tok = draw_from(&q, sampler.uniform());
@@ -146,7 +149,7 @@ pub fn generate_speculative(
                 let row = &rows[j * vocab..(j + 1) * vocab];
                 let d_tok = drafts[j];
                 if greedy {
-                    let t_tok = sampler.sample_with(row, &out, None).0;
+                    let t_tok = sampler.sample_with(row, &out, 0, None).0;
                     if t_tok == d_tok {
                         accepted += 1;
                         stats.accepted += 1;
@@ -218,7 +221,7 @@ pub fn generate_speculative(
                 // All `k` drafts accepted! Sample the bonus token from row `k`.
                 let bonus_row = &rows[k * vocab..(k + 1) * vocab];
                 let bonus = if greedy {
-                    sampler.sample_with(bonus_row, &out, None).0
+                    sampler.sample_with(bonus_row, &out, 0, None).0
                 } else {
                     let p = sampler.probs(bonus_row, &out);
                     draw_from(&p, sampler.uniform())

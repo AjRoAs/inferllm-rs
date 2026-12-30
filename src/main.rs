@@ -227,6 +227,12 @@ fn chat(
     Ok(())
 }
 
+/// Where DRY stops looking for repetitions, if the options say it. `none` is nowhere.
+fn breakers(args: &Args) -> Option<Vec<String>> {
+    let given: Vec<_> = args.each("--dry-sequence-breaker").collect();
+    (!given.is_empty()).then(|| given.into_iter().filter(|b| *b != "none").map(unescape).collect())
+}
+
 /// The sampler that the options ask for. Greedy without them, and as llama.cpp's for its commands.
 fn sampler(args: &Args, tokenizer: &Tokenizer) -> Result<Sampler, Box<dyn std::error::Error>> {
     let seed = match args.number::<i64>("--seed")? {
@@ -266,8 +272,15 @@ fn sampler(args: &Args, tokenizer: &Tokenizer) -> Result<Sampler, Box<dyn std::e
     if args.has("--ignore-eos") {
         sampler.logit_bias.extend(tokenizer.ends().map(|id| (id, f32::NEG_INFINITY)));
     }
+    for (name, option) in sample::NUMBERS {
+        if let Some(value) = args.number(option)? {
+            sampler.set(name, value).map_err(|e| format!("{option}: {e}"))?;
+        }
+    }
+    let breakers = breakers(args).unwrap_or_else(|| sample::BREAKERS.map(String::from).to_vec());
+    sampler.set_breakers(tokenizer, &breakers)?;
     if let Some(names) = args.get("--samplers") {
-        sampler.keep(&names.split(';').collect::<Vec<_>>())?;
+        sampler.order(&names.split(';').collect::<Vec<_>>())?;
     }
     Ok(sampler)
 }
@@ -314,6 +327,10 @@ fn defaults(args: &Args, vars: Map<String, Json>) -> Result<Map<String, Json>, B
         });
         out.extend(value.map(|v| (name.to_string(), v.into())));
     }
+    for (name, option) in sample::NUMBERS {
+        out.extend(args.number::<f64>(option)?.map(|v| (name.to_string(), v.into())));
+    }
+    out.extend(breakers(args).map(|all| ("dry_sequence_breakers".to_string(), all.into())));
     if let Some(names) = args.get("--samplers") {
         out.insert("samplers".into(), names.split(';').collect());
     }
@@ -581,8 +598,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut sampler = sampler(&args, &tokenizer)?;
     let grammar = grammar(&args)?;
-    if has("--draft") && (grammar.is_some() || sampler.last.is_some()) {
-        return Err("--draft does not go with a grammar, --repeat-penalty or --repeat-last-n".into());
+    if has("--draft") && (grammar.is_some() || sampler.last.is_some() || sampler.remembers()) {
+        return Err("--draft does not go with a grammar, --repeat-penalty, --repeat-last-n, DRY, XTC or Mirostat".into());
     }
 
     let reference: Option<Vec<u32>> = match flag("--ref-ids") {

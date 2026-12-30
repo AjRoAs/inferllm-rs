@@ -71,8 +71,7 @@ pub fn generate_with(
         let mut logits = model.forward(&text[read..], session);
         loop {
             let mask = state.as_mut().map(|s| s.allowed_tokens(&vocab, |id| tokenizer.is_end(id)));
-            let seen = sampler.sees(&tokens, text.len());
-            let id = sampler.sample_with(&logits.to_vec(), seen, mask).0;
+            let id = sampler.sample_with(&logits.to_vec(), &tokens, text.len(), mask).0;
             if mask.is_some_and(|mask| !mask[id as usize]) {
                 return Err(forja::Error::Format(grammar::NO_TOKEN.into()));
             }
