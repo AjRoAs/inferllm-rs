@@ -13,6 +13,8 @@ inferllm-rs serve -m modelo.gguf --device cuda:0 --parallel 4 -c 8192   # http:/
 | Ruta | Método | Qué hace |
 |---|---|---|
 | `/v1/chat/completions`, `/chat/completions` | POST | [Conversación](#conversación) |
+| `/v1/responses`, `/responses` | POST | [Conversación, forma de Responses](#conversación-forma-de-responses) |
+| `/v1/responses/input_tokens`, `/responses/input_tokens` | POST | Cuántos tokens ocupa una de esas conversaciones: `{"object": "response.input_tokens", "input_tokens": 12}` |
 | `/v1/messages` | POST | [Conversación, forma de Anthropic](#conversación-forma-de-anthropic) |
 | `/v1/messages/count_tokens` | POST | Cuántos tokens ocupa una de esas conversaciones: `{"input_tokens": 12}` |
 | `/v1/completions` | POST | [Texto, forma de OpenAI](#texto-forma-de-openai) |
@@ -155,6 +157,28 @@ La respuesta es la de OpenAI: `choices[].message.content`, o `tool_calls` con `f
 
 Si el modelo no trae plantilla, estas peticiones dan 400: usa `--template ARCHIVO` al arrancar.
 
+## Conversación, forma de Responses
+
+```sh
+curl http://127.0.0.1:8080/v1/responses -H "Content-Type: application/json" -d '{
+  "input": "Hola", "max_output_tokens": 100}'
+```
+
+El servidor no guarda nada: cada petición lleva la conversación entera, y los elementos de `output` se pueden devolver tal cual en `input`. Además de estos campos valen los comunes.
+
+| Campo | Notas |
+|---|---|
+| `input` | Obligatorio. Un texto o una lista de mensajes, `reasoning`, `function_call` y `function_call_output`. Imágenes, archivos y otros elementos son un error |
+| `instructions` | Mensaje de sistema, delante de `input` |
+| `max_output_tokens` | Sin él, hasta llenar el contexto |
+| `tools`, `tool_choice` | Funciones. `none`, `auto`, `required` o `{"type": "function", "name": ...}`; las dos últimas obligan con una gramática. `parallel_tool_calls: false` deja solo la primera llamada |
+| `text.format` | `text`, `json_object` o `json_schema` |
+| `reasoning.effort` | Da `enable_thinking` a la plantilla: `false` con `none` y `true` con los demás |
+
+La respuesta es la de OpenAI. Lo que el modelo escribe entre `<think>` y `</think>` sale en un elemento `reasoning`. `status` es `incomplete` si se acaban los tokens o el contexto. En streaming el texto sale según se escribe, también con herramientas; cada llamada, entera al final.
+
+Se ignoran `model`, `store`, `truncation` (lo que no cabe es un error), `strict`, `text.verbosity`, `context_management` y el razonamiento cifrado. Son un error `previous_response_id`, `conversation`, `prompt`, `background`, `moderation`, los logprobs y las herramientas que no son funciones, como `web_search`.
+
 ## Conversación, forma de Anthropic
 
 ```sh
@@ -232,10 +256,11 @@ Rellena entre `input_prefix` e `input_suffix`, los dos obligatorios. `prompt` se
 Con `"stream": true` llegan líneas `data: {...}` separadas por una vacía.
 
 - **OpenAI:** la primera parte de una conversación lleva el `role`, la última el `finish_reason`, y cierra `data: [DONE]`.
+- **Responses:** cada evento lleva también su línea `event:` y su `sequence_number`, de `response.created` a `response.completed` o `response.incomplete`. No hay `[DONE]`.
 - **Anthropic:** cada evento lleva también su línea `event:`, de `message_start` a `message_stop`. No hay `[DONE]`.
 - **llama.cpp:** cada parte lleva `"stop": false`; la última, `"stop": true` con los datos finales y `content` vacío. No hay `[DONE]`.
 
-Un error a mitad llega como `data: {"error": ...}`, o como `event: error` en la forma de Anthropic, y corta el stream. Si el cliente cierra la conexión, su texto se cancela.
+Un error a mitad llega como `data: {"error": ...}`, como `event: response.failed` en Responses o como `event: error` en la forma de Anthropic, y corta el stream. Si el cliente cierra la conexión, su texto se cancela.
 
 ## Errores
 
@@ -266,5 +291,6 @@ Las peticiones que no caben en `--parallel` no fallan: esperan su turno.
 - Con `--models-dir`, `llama-server` carga el modelo que nombra cada petición y puede tener varios. Aquí hay uno, y solo se cambia con `/models/load`.
 - `-c` es el contexto de **cada** texto, no el total que se reparte entre los huecos.
 - `/slots` no da los parámetros de cada texto, `/props` no se puede cambiar y los huecos no se guardan en disco.
+- En `/v1/responses`, una herramienta que no es una función es un error; llama.cpp la quita sin decirlo a quien la pide.
 - En `/v1/messages`, parar por un texto de `stop_sequences` da `stop_sequence`, como en Anthropic; llama.cpp da `end_turn`.
 - Donde el README de llama.cpp y su código no coinciden, se sigue el código.
