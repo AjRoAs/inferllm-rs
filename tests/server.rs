@@ -2,8 +2,8 @@
 
 mod small;
 
-use inferllm_rs::server::{Options, serve};
-use inferllm_rs::{Sampler, Source, Template, Tokenizer, generate};
+use inferllm_rs::server::{Options, Wish, serve};
+use inferllm_rs::{Sampler, Source, Tokenizer, generate};
 use serde_json::{Value as Json, json};
 use small::{Dir, setup, write};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -17,21 +17,34 @@ const TEMPLATE: &str = "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% e
 /// What the model writes after some text, alone.
 type Want = Box<dyn Fn(&str, usize) -> String + Send>;
 
+fn device() -> Vec<String> {
+    vec![format!("--device={}", std::env::var("FORJA_TEST_DEVICE").unwrap_or("cpu".into()))]
+}
+
 /// Starts a server that lasts as long as the program.
 fn start(name: &'static str, parallel: usize, key: Option<&str>) -> (SocketAddr, Want) {
+    start_with(name, parallel, key, json!({}))
+}
+
+fn start_with(name: &'static str, parallel: usize, key: Option<&str>, defaults: Json) -> (SocketAddr, Want) {
+    let defaults = defaults.as_object().unwrap().clone();
     let key = key.map(str::to_string);
     let (address, where_) = channel();
     std::thread::spawn(move || {
         let dir = Dir::new(name);
         write(&dir, 2);
-        let source = Source::open(&dir.0, &setup()).unwrap();
-        let (model, tokenizer) = (source.load().unwrap(), source.tokenizer().unwrap());
+        let wish = Wish {
+            path: dir.0.clone(),
+            name: Some("small".into()),
+            template: Some(TEMPLATE.into()),
+            ..Wish::default()
+        };
+        let options = Options { setup: device(), parallel, context: Some(512), key, defaults, ..Options::default() };
+        let first = options.load(&wish).unwrap();
         drop(dir);
-        let template = Template::new(TEMPLATE, Vec::new()).unwrap();
-        let options = Options { name: "small".into(), parallel, context: 512, cache: None, key };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         address.send(listener.local_addr().unwrap()).unwrap();
-        serve(&listener, &model, &tokenizer, Some(&template), &options).unwrap();
+        serve(&listener, &options, Some(first)).unwrap();
     });
     let address = where_.recv().unwrap();
     let dir = Dir::new(&format!("{name}-alone"));
@@ -670,4 +683,311 @@ fn tools_and_tool_choice() {
     );
     assert_eq!(followup.status, 200, "{}", followup.body);
     assert!(followup.json()["choices"][0]["message"].get("tool_calls").is_none());
+}
+
+/// The parts of a stream of llama.cpp, which has no `[DONE]`.
+fn parts(answer: &Answer) -> Vec<Json> {
+    assert!(answer.headers.contains("content-type: text/event-stream"), "{}", answer.headers);
+    let one = |l: &str| serde_json::from_str(l.strip_prefix("data: ").unwrap()).unwrap();
+    answer.body.split_terminator("\n\n").map(one).collect()
+}
+
+#[test]
+fn completions_of_llama() {
+    let (address, want) = start("llama", 2, None);
+    let ask = |more: Json| {
+        let mut body = json!({"prompt": "hello", "n_predict": 20, "temperature": 0});
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        post(address, "/completion", body)
+    };
+    let text = want("hello", 20);
+    let whole = ask(json!({"return_tokens": true, "n_probs": 2})).json();
+    assert_eq!(whole["content"], text);
+    assert_eq!((&whole["stop"], &whole["prompt"], &whole["model"]), (&json!(true), &json!("hello"), &json!("small")));
+    let count = whole["tokens_predicted"].as_u64().unwrap() as usize;
+    assert_eq!(whole["tokens"].as_array().unwrap().len(), count);
+    assert_eq!(whole["timings"]["predicted_n"], count);
+    assert_eq!(whole["generation_settings"]["n_predict"], 20);
+    let probs = whole["completion_probabilities"].as_array().unwrap();
+    assert_eq!(probs.len(), count);
+    // Greedy takes the most likely one.
+    assert!(probs.iter().all(|p| p["id"] == p["top_logprobs"][0]["id"] && p["top_logprobs"][1]["logprob"].is_number()));
+    assert_eq!(ask(json!({})).json()["tokens"], json!([]));
+
+    let events = parts(&ask(json!({"stream": true})));
+    let (last, rest) = events.split_last().unwrap();
+    assert_eq!(rest.iter().map(|e| e["content"].as_str().unwrap()).collect::<String>(), text);
+    let tokens: Vec<_> = rest.iter().flat_map(|e| e["tokens"].as_array().unwrap().clone()).collect();
+    assert_eq!(Json::from(tokens), whole["tokens"]);
+    assert!(rest.iter().all(|e| e["stop"] == false));
+    assert_eq!((&last["stop"], &last["content"], &last["stop_type"]), (&json!(true), &json!(""), &whole["stop_type"]));
+
+    let word: String = text.chars().skip(5).take(2).collect();
+    let cut = ask(json!({"stop": [word]})).json();
+    assert_eq!(cut["content"], text[..text.find(&word).unwrap()]);
+    assert_eq!((&cut["stop_type"], &cut["stopping_word"]), (&json!("word"), &json!(word)));
+
+    // Without a limit it fills the context, and an end that is forbidden never comes.
+    let full = ask(json!({"n_predict": -1, "ignore_eos": true, "response_fields": ["truncated", "stop_type", "generation_settings/top_k", "no"]}));
+    assert_eq!(full.json(), json!({"truncated": true, "stop_type": "limit", "generation_settings/top_k": 40}));
+    let nothing = ask(json!({"n_predict": 0})).json();
+    assert_eq!((&nothing["content"], &nothing["tokens_predicted"]), (&json!(""), &json!(0)));
+
+    // Several prompts give a list; texts and tokens together are one.
+    let several = ask(json!({"prompt": ["hello", [104, "i"], {"prompt_string": "42"}]})).json();
+    let texts: Vec<_> = several.as_array().unwrap().iter().map(|a| a["content"].clone()).collect();
+    assert_eq!(texts, [text.clone(), want("hi", 20), want("42", 20)]);
+    assert_eq!(ask(json!({"prompt": [104, "i"]})).json()["content"], want("hi", 20));
+
+    // What clients send although it asks for nothing.
+    let defaults = json!({"mirostat": 0, "typical_p": 1.0, "xtc_probability": 0, "dry_multiplier": 0, "repeat_penalty": 1.0,
+        "cache_prompt": true, "id_slot": -1, "grammar": "", "logit_bias": [], "lora": [], "top_k": -1, "stop": []});
+    assert_eq!(ask(defaults).json()["content"], text);
+    let first = whole["tokens"][0].clone();
+    let other = ask(json!({"logit_bias": [[first, false]], "return_tokens": true})).json();
+    assert!(!other["tokens"].as_array().unwrap().contains(&first));
+    for wrong in [
+        json!({"mirostat": 2}),
+        json!({"typical_p": 0.5}),
+        json!({"samplers": ["temperature", "top_k"]}),
+        json!({"lora": [{"id": 0, "scale": 1.0}]}),
+        json!({"n_predict": -2}),
+        json!({"repeat_penalty": 0}),
+        json!({"prompt": null}),
+        json!({"prompt": ""}),
+        json!({"prompt": [259]}),
+        json!({"prompt": {"prompt_string": "a", "multimodal_data": ["x"]}}),
+        json!({"grammar": "root ::= \"a\"", "json_schema": {}}),
+        json!({"logit_bias": [[9999, 1]]}),
+    ] {
+        let answer = ask(wrong.clone());
+        assert_eq!(answer.status, 400, "{wrong}: {}", answer.body);
+        assert_eq!(answer.json()["error"]["code"], 400);
+    }
+}
+
+/// What llama.cpp's clients send to the paths of OpenAI.
+#[test]
+fn options_of_llama_in_the_paths_of_openai() {
+    let (address, want) = start("llama-openai", 1, None);
+    let messages = json!([{"role": "user", "content": "hi"}]);
+    for (path, start) in [
+        ("/v1/completions", json!({"prompt": "hello", "temperature": 0})),
+        ("/chat/completions", json!({"messages": messages, "temperature": 0})),
+    ] {
+        let ask = |more: Json| {
+            let mut body = start.clone();
+            body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            post(address, path, body)
+        };
+        let text = |a: Answer| {
+            let choice = &a.json()["choices"][0];
+            let text = choice["text"].as_str().or(choice["message"]["content"].as_str());
+            text.unwrap_or_else(|| panic!("{}", a.body)).to_string()
+        };
+        let alone = want(if path == "/v1/completions" { "hello" } else { "<user>hi<a>" }, 20);
+        let off = json!({"n_predict": 20, "mirostat": 0, "repeat_penalty": 1.0, "grammar": "", "seed": -1});
+        assert_eq!(text(ask(off)), alone);
+        // Strong enough to never write a token of the last ones twice.
+        let new = text(ask(json!({"n_predict": 20, "repeat_penalty": 1e6, "ignore_eos": true})));
+        assert_ne!(new, alone);
+        assert_eq!(text(ask(json!({"n_predict": 20, "json_schema": {"const": "ok"}}))), "\"ok\"");
+        for wrong in [json!({"mirostat": 1}), json!({"samplers": ["min_p", "top_k"]}), json!({"repeat_penalty": -1})] {
+            let answer = ask(wrong.clone());
+            assert_eq!(answer.status, 400, "{wrong}: {}", answer.body);
+            assert!(answer.json()["error"]["code"].is_null());
+        }
+    }
+}
+
+#[test]
+fn defaults_of_the_server() {
+    let (address, want) = start_with("defaults", 1, None, json!({"temperature": 0, "n_predict": 7}));
+    let ask = |path: &str, body: Json| post(address, path, body).json();
+    assert_eq!(ask("/completion", json!({"prompt": "hello"}))["content"], want("hello", 7));
+    assert_eq!(ask("/v1/completions", json!({"prompt": "hello"}))["choices"][0]["text"], want("hello", 7));
+    // What a request says goes first, by any of its names.
+    assert_eq!(ask("/v1/completions", json!({"prompt": "hello", "max_tokens": 3}))["choices"][0]["text"], want("hello", 3));
+    let props = send(address, &request("GET", "/props", "", "")).json();
+    assert_eq!(props["default_generation_settings"]["params"]["n_predict"], 7);
+}
+
+#[test]
+fn other_paths_of_llama() {
+    let (address, _) = start("llama-paths", 2, Some("secret"));
+    let key = "X-Api-Key: secret\r\n";
+    let post = |path: &str, body: Json| send(address, &request("POST", path, key, &body.to_string()));
+    let get = |path: &str| send(address, &request("GET", path, key, ""));
+    assert_eq!(send(address, &request("GET", "/props", "", "")).status, 401);
+    assert_eq!(send(address, &request("GET", "/v1/health", "", "")).status, 200);
+
+    let ids = post("/tokenize", json!({"content": "hello<|im_end|>"})).json();
+    assert_eq!(ids["tokens"].as_array().unwrap().last(), Some(&json!(258)));
+    assert_eq!(post("/detokenize", ids.clone()).json(), json!({"content": "hello<|im_end|>"}));
+    let plain = post("/tokenize", json!({"content": "<|im_end|>", "parse_special": false})).json();
+    assert!(!plain["tokens"].as_array().unwrap().contains(&json!(258)));
+    let pieces = post("/tokenize", json!({"content": "hé", "with_pieces": true})).json();
+    let pieces: Vec<_> = pieces["tokens"].as_array().unwrap().iter().map(|t| t["piece"].clone()).collect();
+    assert_eq!(pieces, [json!("h"), json!([195]), json!([169])]);
+
+    let messages = json!([{"role": "user", "content": "hi"}]);
+    assert_eq!(post("/apply-template", json!({"messages": messages})).json(), json!({"prompt": "<user>hi<a>"}));
+    let open = json!({"messages": messages, "add_generation_prompt": false});
+    assert_eq!(post("/apply-template", open).json(), json!({"prompt": "<user>hi"}));
+    let count = post("/v1/chat/completions/input_tokens", json!({"messages": messages})).json();
+    let tokens = post("/tokenize", json!({"content": "<user>hi<a>"})).json();
+    assert_eq!(count["input_tokens"], tokens["tokens"].as_array().unwrap().len());
+
+    let props = get("/props").json();
+    assert_eq!((&props["total_slots"], &props["model_alias"]), (&json!(2), &json!("small")));
+    assert_eq!(props["chat_template"], TEMPLATE);
+    assert_eq!(props["default_generation_settings"]["n_ctx"], 512);
+    let slots = get("/slots?fail_on_no_slot=1").json();
+    assert!(slots.as_array().unwrap().iter().enumerate().all(|(i, s)| s["id"] == i && s["is_processing"] == false));
+    let models = get("/models").json();
+    assert_eq!((&models["data"][0]["status"]["value"], &models["directory"]), (&json!("loaded"), &json!(null)));
+    assert_eq!(get("/").status, 404);
+
+    // This model has no tokens to fill in the middle.
+    let missing = post("/infill", json!({"input_prefix": "a", "input_suffix": "b"}));
+    assert_eq!((missing.status, &missing.json()["error"]["type"]), (501, &json!("not_supported_error")));
+    assert_eq!(post("/embedding", json!({"content": "a"})).status, 501);
+    assert_eq!(get("/completion").status, 405);
+}
+
+/// Loading, changing and deleting the models of a directory, without one at the start.
+#[test]
+fn models_of_a_directory() {
+    let dir = Dir::new("managed");
+    let made = Dir::new("managed-source");
+    write(&made, 2);
+    let save = |name: &str| Source::open(&made.0, &setup()).unwrap().save(dir.0.join(name)).unwrap();
+    save("one.gguf");
+    save("two.gguf");
+    std::fs::write(dir.0.join("broken.gguf"), "GGUF and nothing else").unwrap();
+    std::fs::write(dir.0.join("notes.txt"), "not a model").unwrap();
+    let adapter = b"GGUF\x03\0\0\0general.type\x08\0\0\0\x07\0\0\0\0\0\0\0adapter";
+    std::fs::write(dir.0.join("lora.gguf"), adapter).unwrap();
+    std::fs::write(made.0.join("outside.gguf"), "GGUF").unwrap();
+
+    let options = Options {
+        setup: device(),
+        models: Some(dir.0.clone()),
+        page: true,
+        parallel: 2,
+        context: Some(512),
+        ..Options::default()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || serve(&listener, &options, None).unwrap());
+    let get = |path: &str| send(address, &request("GET", path, "", ""));
+    let ask = |path: &str, model: &str| post(address, path, json!({"model": model})).status;
+    let status = |id: &str| {
+        let all = get("/models").json();
+        all["data"].as_array().unwrap().iter().find(|m| m["id"] == id).map(|m| m["status"].clone())
+    };
+    let wait = |id: &str| {
+        let end = Instant::now() + Duration::from_secs(60);
+        while get("/models").json()["data"].as_array().unwrap().iter().any(|m| m["status"]["value"] == "loading") {
+            assert!(Instant::now() < end, "{id} is still loading");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        status(id).unwrap()
+    };
+    let complete = || post(address, "/v1/completions", json!({"prompt": "hello", "max_tokens": 9, "temperature": 0}));
+
+    // The page, which runs nothing from outside.
+    for path in ["/", "/app.js", "/style.css"] {
+        let page = get(path);
+        assert_eq!(page.status, 200, "{path}");
+        assert!(page.headers.contains("content-security-policy: default-src 'none'"), "{}", page.headers);
+    }
+    assert_eq!((complete().status, get("/props").status, get("/health").status), (503, 503, 200));
+    assert_eq!(get("/v1/models").json()["data"], json!([]));
+    let ids = get("/models").json()["data"].as_array().unwrap().iter().map(|m| m["id"].clone()).collect::<Vec<_>>();
+    assert_eq!(ids, ["broken.gguf", "lora.gguf", "one.gguf", "two.gguf"]);
+    // The memory of the devices, which are looked for in the first seconds.
+    let end = Instant::now() + Duration::from_secs(60);
+    let state = loop {
+        let state = get("/models").json();
+        if state["devices"].as_array().is_some_and(|all| !all.is_empty()) {
+            break state;
+        }
+        assert!(Instant::now() < end, "there are no devices");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(state["defaults"]["context"], 512);
+    assert!(state["defaults"]["device"].is_string());
+    let cpu = state["devices"].as_array().unwrap().iter().find(|d| d["id"] == "cpu").unwrap();
+    if cfg!(any(windows, target_os = "linux")) {
+        assert!(cpu["memory"].as_u64().unwrap() >= cpu["free"].as_u64().unwrap() && cpu["free"].as_u64().unwrap() > 0);
+    }
+
+    assert_eq!(ask("/models/load", "one.gguf"), 200);
+    assert_eq!(wait("one.gguf")["value"], "loaded");
+    let text = complete();
+    assert_eq!(text.status, 200);
+    let text = text.json();
+    assert_eq!(text["model"], "one");
+
+    // A text of a model that goes away ends with an error, and the next model answers.
+    let long = json!({"prompt": "hello", "max_tokens": 480, "ignore_eos": true, "stream": true});
+    let cut = std::thread::spawn(move || post(address, "/v1/completions", long).body);
+    let end = Instant::now() + Duration::from_secs(20);
+    while !cut.is_finished() && get("/slots").json().as_array().unwrap().iter().all(|s| s["is_processing"] == false) {
+        assert!(Instant::now() < end, "the text does not start");
+    }
+    let options = json!({"model": "two.gguf", "quant": "q8_0", "context": 64});
+    assert_eq!(post(address, "/models/load", options).status, 200);
+    assert_eq!(wait("two.gguf")["value"], "loaded");
+    assert!(cut.join().unwrap().contains("the model was unloaded"));
+    assert_eq!(status("one.gguf").unwrap()["value"], "unloaded");
+    assert_eq!(get("/props").json()["default_generation_settings"]["n_ctx"], 64);
+    assert_eq!(complete().json()["model"], "two");
+
+    // What cannot be loaded says why, and the server goes on.
+    for wrong in [json!({"model": "one.gguf", "quant": "what"}), json!({"model": "one.gguf", "loops": 2})] {
+        assert_eq!(post(address, "/models/load", wrong).status, 200);
+        assert_eq!(wait("one.gguf")["failed"], true);
+    }
+    assert_eq!(ask("/models/load", "broken.gguf"), 200);
+    let broken = wait("broken.gguf");
+    assert_eq!((&broken["value"], &broken["failed"]), (&json!("unloaded"), &json!(true)));
+    assert!(broken["error"].is_string());
+    assert_eq!(complete().status, 503);
+    assert_eq!(ask("/models/load", "one.gguf"), 200);
+    assert_eq!(wait("one.gguf")["value"], "loaded");
+    assert_eq!(complete().json()["choices"], text["choices"]);
+
+    // Only what is in the directory, and not what is in use.
+    let outside = format!("../{}/outside.gguf", made.0.file_name().unwrap().to_str().unwrap());
+    for id in [outside.as_str(), "notes.txt", "", "."] {
+        assert_eq!((ask("/models/load", id), ask("/models/delete", id)), (404, 404), "{id}");
+    }
+    assert_eq!(ask("/models/delete", "one.gguf"), 409);
+    assert_eq!(ask("/models/delete", "two.gguf"), 200);
+    assert!(!dir.0.join("two.gguf").exists() && dir.0.join("notes.txt").exists() && made.0.join("outside.gguf").exists());
+    assert_eq!(status("two.gguf"), None);
+    assert_eq!(post(address, "/models/unload", json!({})).status, 200);
+    let end = Instant::now() + Duration::from_secs(20);
+    while status("one.gguf").unwrap()["value"] != "unloaded" {
+        assert!(Instant::now() < end);
+    }
+    assert_eq!(complete().status, 503);
+
+    // An adapter is seen, and is not taken for a model.
+    let all = get("/models").json();
+    let adapters = all["data"].as_array().unwrap().iter().filter(|m| m["adapter"] == true).map(|m| &m["id"]);
+    assert_eq!(adapters.collect::<Vec<_>>(), ["lora.gguf"]);
+    assert_eq!((ask("/models/load", "lora.gguf"), ask("/models/delete", "lora.gguf")), (400, 200));
+    for wrong in [json!({"sort": "x"}), json!({"kind": "x"}), json!({"cursor": "a&b"}), json!({"max_parameters": -1})] {
+        assert_eq!(post(address, "/models/search", wrong.clone()).status, 400, "{wrong}");
+    }
+    for repo in ["", "../x", "-o/x", "https://evil.example/a/b"] {
+        assert_eq!(post(address, "/models/files", json!({"repo": repo})).status, 400, "{repo}");
+    }
+    assert_eq!(post(address, "/models/cancel", json!({"id": 1})).status, 404);
+    let page = request("POST", "/models/unload", "Origin: https://evil.example\r\n", "{}");
+    assert_eq!(send(address, &page).status, 403);
 }

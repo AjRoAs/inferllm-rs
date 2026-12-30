@@ -17,13 +17,17 @@ cargo run --release -- tokenize -m model.gguf -p "<|im_start|>user\nhola<|im_end
 cargo run --release -- chat -m gemma-3-1b-it-Q8_0.gguf --system "Responde en una frase."   # una línea, un mensaje
 cargo run --release -- chat -m Qwen3-0.6B-Q8_0.gguf -p "Hola" --vars '{"enable_thinking": false}'
 cargo run --release -- serve -m Qwen3-0.6B-Q8_0.gguf --device cuda:0 --parallel 16 -c 4096   # http://127.0.0.1:8080/v1
+cargo run --release -- serve --models-dir ~/models --device cuda:0         # página web en http://127.0.0.1:8080
 cargo run --release -- template -m model.gguf --messages mensajes.json      # solo el texto de la plantilla
 cargo run --release -- generate -m model.gguf -f largo.txt --rope-scaling yarn --rope-scale 4 --rope-orig-ctx 4096
+cargo run --release -- server -m model.gguf -ngl 99 -c 8192                 # como llama-server
 ```
+
+Todas las opciones: [docs/CLI.md](docs/CLI.md). La API del servidor: [docs/API.md](docs/API.md). Lo que falta y en qué orden: [docs/PLAN.md](docs/PLAN.md).
 
 ## Qué incluye
 
-- **Modelos:** arquitecturas `llama` (LLaMA y Mistral), `mistral3` (Ministral 3), `qwen2`, `qwen3`, `qwen35` (Qwen3.5, con atención lineal en tres de cada cuatro capas), `hunyuan-dense` (Hy-MT2), `gemma`, `gemma2` y `gemma3`. Biases en las proyecciones (Qwen2), RMSNorm por cabeza en `q` y `k` (Qwen3, Gemma 3), RMSNorm después de cada bloque, ventana deslizante y tope de puntuaciones (Gemma 2 y 3), GQA, embeddings atados. Pesos en cualquier tipo que forja lea: `f32`, `f16`, `bf16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`.
+- **Modelos:** arquitecturas `llama` (LLaMA y Mistral), `mistral3` (Ministral 3), `qwen2`, `qwen3`, `qwen35` (Qwen3.5, con atención lineal en tres de cada cuatro capas), `hunyuan-dense` (Hy-MT2), `gemma`, `gemma2`, `gemma3`, Mixtral y Qwen2/3-MoE, `mamba` y `dory2` (Nemotron Labs Dory 2.0, que repite sus capas centrales; `--loops N` dice cuántas veces). Biases en las proyecciones (Qwen2), RMSNorm por cabeza en `q` y `k` (Qwen3, Gemma 3), RMSNorm después de cada bloque, ventana deslizante y tope de puntuaciones (Gemma 2 y 3), GQA, embeddings atados. Pesos en cualquier tipo que forja lea: `f32`, `f16`, `bf16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, de `Q2_K` a `Q6_K`, los `IQ`, `TQ1_0`, `TQ2_0` y `MXFP4`.
 - **Directorios de Hugging Face** (`src/source.rs`): `config.json`, `tokenizer.json` y los pesos en safetensors o `pytorch_model.bin`, enteros o partidos. Pesos sin cuantizar o en GPTQ, AWQ, bitsandbytes de 4 bits, NVFP4 y MXFP8, que se usan sin abrirlos. Por dentro todo toma los nombres de GGUF, así que las reglas de `--quant` son las mismas (`output=q8_0`).
 - **Perplejidad y matriz de importancia:** `perplexity` e `imatrix`, con los mismos fragmentos y el mismo cálculo que `llama-perplexity` y `llama-imatrix`. `--imatrix ARCHIVO` la usa al cuantizar, en cualquier orden.
 - **Calibrar GPTQ y AWQ:** `gptq` y `awq` leen un directorio de Hugging Face y escriben otro que transformers carga. Por defecto, 4 bits en grupos de 128 y 128 fragmentos de 512 tokens.
@@ -33,9 +37,12 @@ cargo run --release -- generate -m model.gguf -f largo.txt --rope-scaling yarn -
 - **Plantillas de chat** (`src/jinja.rs`, `src/template.rs`): la de `tokenizer.chat_template`, con el resultado de `apply_chat_template` de transformers. Admite herramientas, razonamiento y contenido por partes.
 - **Conversación** (`chat`): cada mensaje lee solo lo nuevo; el resto sigue en la caché.
 - **Varios textos a la vez** (`src/batch.rs`): secuencias de distinta longitud que entran y salen entre un paso y el siguiente, cada una con su caché. Un prompt largo se lee por partes y no para a los demás. Un prompt que empieza como algo ya leído sigue desde ahí. Si falta memoria en el dispositivo, los textos se turnan. Cada uno sale igual que solo ([resultados](docs/RESULTADOS.md#varias-peticiones-a-la-vez)).
-- **Servidor** (`serve`, `src/server.rs`): `/v1/chat/completions` y `/v1/completions`, enteros o en streaming, `/v1/models` y `/health`. Admite `n`, varios prompts, `stop`, `seed`, `temperature`, `top_p`, `top_k`, `min_p`, `stream_options` y `chat_template_kwargs`. `--parallel N` textos a la vez (4), de `-c` tokens cada uno (8192); el resto espera. Solo escucha en `127.0.0.1` salvo con `--host`, y rechaza las peticiones de páginas web de otros sitios. `--api-key`, o `INFERLLM_API_KEY`, pide una clave.
+- **Servidor** (`serve`, `src/server.rs`): `/v1/chat/completions` y `/v1/completions`, enteros o en streaming, `/v1/models` y `/health`. Admite `n`, varios prompts, `stop`, `seed`, `temperature`, `top_p`, `top_k`, `min_p`, penalizaciones, `logit_bias`, `logprobs`, `response_format`, gramáticas GBNF, herramientas, `stream_options` y `chat_template_kwargs`. `--parallel N` textos a la vez (4), de `-c` tokens cada uno (8192); el resto espera. Solo escucha en `127.0.0.1` salvo con `--host`, y rechaza las peticiones de páginas web de otros sitios. `--api-key`, o `INFERLLM_API_KEY`, pide una clave.
+- **Página web y gestor de modelos** (`src/server/page/`, `src/server/manage.rs`): en `/`, una conversación con el modelo cargado. Con `--models-dir CARPETA`, también carga, cambia, borra y trae modelos GGUF de Hugging Face, desde la página o la [API](docs/API.md#modelos). El buscador compara las cuantizaciones y dice cuáles caben en cada dispositivo. También baja adaptadores LoRA, pero el motor no los aplica. Uno en memoria a la vez. Descarga con el `curl` del sistema.
+- **API de llama.cpp** (`src/server/llama.rs`): `/completion` (y `/completions`), `/infill`, `/tokenize`, `/detokenize`, `/apply-template`, `/props`, `/slots` y `/v1/chat/completions/input_tokens`, con los nombres, los valores por defecto y las respuestas de `llama-server`, y sus otros nombres para las rutas de OpenAI (`/chat/completions`, `/models`, `/v1/health`). La clave también vale en `X-Api-Key`. Sigue el código de llama.cpp, no su README, donde no coinciden. `n_predict`, `repeat_penalty`, `repeat_last_n`, `samplers` y `json_schema` valen también en las rutas de OpenAI.
+- **Línea de comandos de llama.cpp** (`src/args.rs`): las órdenes `completion`, `cli` y `server` toman las opciones y los valores por defecto de `llama-completion`, `llama-cli` y `llama-server` ([diferencias](docs/CLI.md#pasar-de-llamacpp)). Una opción que no se conoce o que la orden no usa es un error.
 - **Contextos largos:** RoPE lineal, YaRN y NTK dinámico. YaRN y lineal salen del archivo; `--rope-scaling none|linear|yarn|ntk --rope-scale N [--rope-orig-ctx N]` los cambia. Con `ntk`, el estiramiento se fija al empezar, para las posiciones de `-c` (por defecto, el prompt más `-n`).
-- **Muestreo:** greedy (`--temp 0`, por defecto) o temperatura con top-k, top-p y min-p, en el orden de llama.cpp.
+- **Muestreo:** greedy (`--temp 0`, por defecto) o temperatura con top-k, top-p y min-p, en el orden de llama.cpp. Penalizaciones, `--logit-bias`, gramáticas GBNF y esquemas JSON, también en `generate` y `chat`.
 - **Caché:** `--cache f32` (por defecto) o `--cache f16`, que ocupa la mitad. Cada token se escribe en su sitio, sin copiar los anteriores. Solo las claves y los valores se redondean a `f16`; ggml, sin flash attention, redondea también `q` y las probabilidades.
 - **Prompts largos:** pasan por las capas en partes de 512 tokens, como en llama.cpp.
 - **Medir:** `inferllm-rs bench -m MODEL.gguf [-p 512] [-n 128] [--device cuda:0]` da tokens por segundo y memoria máxima, como `llama-bench`. `scripts/bench.py` los alterna con llama.cpp en cada ronda.
@@ -72,9 +79,12 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 
 ## Límites
 
+- **Qwen2-MoE y Qwen3-MoE** solo se abren desde su directorio de Hugging Face, y sin test propio: un GGUF `qwen2moe` o `qwen3moe` se rechaza.
 - **Tokenizadores que faltan:** WordPiece, Unigram y otros pre-tokenizadores de BPE.
-- **Sin mezcla de expertos** (Mixtral) ni imágenes (Gemma 3, Ministral 3, Qwen3.5): solo texto.
+- **Sin imágenes** (Gemma 3, Ministral 3, Qwen3.5): solo texto.
+- **Qwen3.5 con varios valores por clave** en su atención lineal no se puede cargar: es un error. Le pasa, por ejemplo, a unsloth/Qwen3.5-4B-GGUF.
 - **Qwen3.5 no puede volver atrás:** su atención lineal guarda un resumen, no cada posición. `Session::truncate` a un punto anterior olvida todo, y `chat` vuelve a leer la conversación. Sus capas que adivinan varios tokens (`mtp`) no se usan, y GPTQ y AWQ no lo admiten.
+- **Dory 2.0** tampoco puede volver atrás, por lo mismo. No se reparte entre dispositivos, `gptq` y `awq` no lo admiten, y solo funciona con una caché por vuelta (`recurrent_kv_cache_mode = per_loop`).
 - **Gemma 2 y 3 27B** tienen otra escala de atención, puesta según llama.cpp, pero no se han probado.
 - **NTK** solo está comprobado contra las frecuencias de transformers: llama.cpp no lo tiene.
 - **Jinja:** faltan `include`, `call`, herencia y bucles recursivos. `| safe` no escapa el texto que se le suma, como sí hace Jinja2.
@@ -85,7 +95,10 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 - Calibrar guarda en la memoria del dispositivo los estados de todo el texto, y con AWQ también las entradas de cada matriz de la capa.
 - `gptq` y `awq` dejan sin cuantizar la tabla de embeddings y la matriz de salida, y solo parten de un directorio de Hugging Face.
 - **Varios textos a la vez en CUDA** generan entre 1,00 y 1,34 veces lo que llama.cpp en los cuatro modelos medidos, de 0,5B a 8B, y con pesos cuantizados en la CPU un texto puede salir distinto que solo ([medidas](docs/RESULTADOS.md#varias-peticiones-a-la-vez)).
-- **El servidor** rechaza con un error lo que cambiaría la respuesta y no hace: herramientas, `response_format`, `logprobs`, `logit_bias`, penalizaciones, `echo`, `suffix`, imágenes y sonido. Los campos que no conoce los ignora sin avisar. No cifra (sin HTTPS) y solo compara una clave.
+- **De la API de llama.cpp faltan** embeddings, rerank, LoRA, `/metrics`, guardar slots y cambiar `/props`: responden 501 o 405. Son un error si se activan: `mirostat`, DRY, XTC, `typical_p`, `top_n_sigma`, temperatura dinámica, `min_keep`, `n_indent`, `t_max_predict_ms`, `post_sampling_probs`, `grammar_lazy` y otro orden de `samplers`. Se ignoran `cache_prompt`, `id_slot`, `n_keep`, `n_cache_reuse`, `return_progress` y `sse_ping_interval`; `id_slot` es siempre -1 en las respuestas, y `/slots` no da los parámetros de cada texto. La misma semilla no da el mismo texto que en llama.cpp: el generador es otro.
+- **De la línea de comandos de llama.cpp faltan** `-hf`, las variables `LLAMA_ARG_*`, las plantillas por nombre, `--reverse-prompt` y las opciones de lo que falta en la API. Son un error, salvo las variables, que no se leen.
+- **El gestor de modelos** tiene uno cargado a la vez, no comprueba el hash de lo que descarga y no entra en repositorios que piden permiso. La página no guarda las conversaciones.
+- **El servidor** rechaza con un error lo que cambiaría la respuesta y no hace: `echo`, `suffix`, imágenes y sonido. Los campos que no conoce los ignora sin avisar. No cifra (sin HTTPS) y solo compara una clave.
 - Un cliente que cierra su mitad de escritura de la conexión cuenta como uno que se va, y su texto se cancela.
 - La caché se reutiliza desde el principio del prompt; un trozo común en medio se vuelve a leer. No se guarda en disco.
 - Con Qwen3.5, cuya atención lineal no puede volver atrás, solo sirve si el prompt nuevo sigue a todo lo ya leído. Además, sus textos simultáneos se calculan uno a uno en cada capa de atención, sin la ventaja del lote. Probado con un modelo pequeño de pesos al azar, no con uno real.

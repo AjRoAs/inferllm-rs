@@ -418,6 +418,11 @@ impl Source {
         Template::from_metadata(&self.metadata, &self.tokenizer()?)
     }
 
+    /// Another chat template for this model, in Jinja.
+    pub fn template_of(&self, text: &str) -> Result<Template> {
+        Template::new(text, self.tokenizer()?.named_tokens(&self.metadata))
+    }
+
     /// Decides which device holds each layer, when `--device` gives several, for sequences of up to
     /// `context` tokens with a cache stored as `cache`. [`Source::load`] then reads them there.
     pub fn place(self, setup: &Setup, context: usize, cache: Option<DType>) -> Result<Source> {
@@ -426,6 +431,9 @@ impl Source {
             return Ok(self);
         }
         let config = self.config()?;
+        if config.looped.is_some() {
+            return Err(bad(format!("{} cannot be shared out among devices: choose one", config.arch)));
+        }
         let entries = config.kv_heads * config.head_dim * context.max(64);
         let mut blocks = Blocks::new("blk.")
             .output(["output.", "output_norm."])
@@ -460,7 +468,16 @@ impl Source {
         Ok(Source { weights, ..self })
     }
 
-    fn config(&self) -> Result<Config> {
+    /// Changes how many times the middle of the model runs for each token, if it is one that does.
+    pub fn set_loops(&mut self, loops: usize) -> Result<()> {
+        let arch = self.config()?.looped.map(|_| "dory2");
+        let arch = arch.ok_or_else(|| bad("the model has no layers that repeat: it takes no number of loops"))?;
+        self.metadata.insert(format!("{arch}.num_loops"), Value::U32(loops as u32));
+        self.config().map(|_| ())
+    }
+
+    /// The sizes of the model.
+    pub fn config(&self) -> Result<Config> {
         let mut config = Config::from_metadata(&self.metadata)?;
         if self.dir.is_some() {
             // The rows of queries and keys are read as they are: reordering them, as the converter

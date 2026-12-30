@@ -1,0 +1,905 @@
+//! The models of the server: which one is loaded, the files of its directory, and those that come
+//! from Hugging Face. `GET /models`, `POST /models/load` and `POST /models/unload` have the names and
+//! the form of llama.cpp's server with several models, but here only one is loaded at a time, and a
+//! request to generate never loads another.
+//!
+//! What a client says never becomes a path: a model is one of those that the directory has, and a file
+//! to download one of those that its repository has, with a name that [`plain`] takes. The system's
+//! `curl` downloads, because this program has no TLS.
+
+use super::*;
+use crate::model::Config;
+use crate::source::Metadata;
+use forja::Setup;
+use forja::io::gguf::Value;
+use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::MutexGuard;
+
+const SITE: &str = "https://huggingface.co";
+/// Files that come at the same time.
+const MAX_DOWNLOADS: usize = 4;
+/// Repositories in each page of a search.
+const FOUND: usize = 30;
+/// Bytes of a file to read for the sizes of its model: converters write them before the tokens.
+const HEADER: usize = 1 << 16;
+/// What the end of a file is called until it is whole.
+const PART: &str = ".part";
+
+/// A model to load, and what it does not take from the [`Options`] of the server.
+#[derive(Clone, Debug, Default)]
+pub struct Wish {
+    /// A GGUF file or a directory of Hugging Face.
+    pub path: PathBuf,
+    /// The name that the answers give. By default, the one of the file.
+    pub name: Option<String>,
+    /// As `--device` and `--quant`. An empty `quant` is the weights as they are in the file.
+    pub device: Option<String>,
+    pub quant: Option<String>,
+    /// Tokens of a text, 0 for all that the model takes.
+    pub context: Option<usize>,
+    /// Times that the layers that repeat run, for a model that has them.
+    pub loops: Option<usize>,
+    /// A chat template in Jinja in place of the one of the model.
+    pub template: Option<String>,
+}
+
+/// A device, and the id that its memory is asked by, if any.
+pub(super) type Known = (Json, Option<String>);
+
+/// A model in memory.
+pub struct Loaded {
+    pub(super) model: Model,
+    pub(super) face: Arc<Face>,
+    pub(super) setup: Setup,
+}
+
+/// What the threads of the connections see of the model.
+pub(super) struct Face {
+    pub tokenizer: Tokenizer,
+    pub template: Option<Template>,
+    pub name: String,
+    pub vocabulary: usize,
+    /// Bytes of the longest token.
+    pub longest: usize,
+    pub context: usize,
+    /// The device and the types.
+    pub about: String,
+    pub wish: Wish,
+    /// What the slots were doing after the last step.
+    pub slots: Mutex<Vec<Option<Working>>>,
+}
+
+impl Loaded {
+    /// The device and the types that it computes with.
+    pub fn describe(&self) -> &str {
+        &self.face.about
+    }
+}
+
+impl Options {
+    /// Loads a model as these options and `wish` say.
+    pub fn load(&self, wish: &Wish) -> forja::Result<Loaded> {
+        let mut args = self.setup.clone();
+        for (name, value) in [("--device=", &wish.device), ("--quant=", &wish.quant)] {
+            if let Some(value) = value {
+                args.retain(|a| !a.starts_with(name));
+                args.extend(Some(value).filter(|v| !v.is_empty()).map(|v| format!("{name}{v}")));
+            }
+        }
+        let setup = Setup::from_args(&mut args)?;
+        let mut source = Source::open(&wish.path, &setup)?;
+        if let Some(loops) = wish.loops {
+            source.set_loops(loops)?;
+        }
+        let (tokenizer, whole) = (source.tokenizer()?, source.config()?.context);
+        let template = match &wish.template {
+            Some(text) => Some(source.template_of(text)?),
+            None => source.template().inspect_err(|e| eprintln!("no conversations, only completions: {e}")).ok(),
+        };
+        // The second is what to keep room for if the model is split. The whole context of the model is
+        // a limit, that all the texts will not reach at once.
+        let (context, room) = match wish.context.or(self.context) {
+            None | Some(0) => (whole, whole),
+            Some(n) => (n.min(whole), n.min(whole).saturating_mul(self.parallel)),
+        };
+        // Files come from outside: one that breaks something ends its loading, not the server.
+        let place = || forja::attempt(|| source.place(&setup, room, self.cache)?.load());
+        let model = catch_unwind(AssertUnwindSafe(place));
+        let model = model.unwrap_or_else(|_| Err(forja::Error::Format("the model is not valid".into())));
+        let model = model.and_then(|model| model).inspect_err(|_| release(&setup))?;
+        let file = wish.path.file_name().map(|n| n.to_string_lossy().trim_end_matches(".gguf").to_string());
+        let face = Face {
+            name: wish.name.clone().or(file).unwrap_or("model".into()),
+            template,
+            vocabulary: model.vocabulary(),
+            longest: tokenizer.longest(),
+            context,
+            about: setup.describe(),
+            wish: wish.clone(),
+            slots: Mutex::new(vec![None; self.parallel]),
+            tokenizer,
+        };
+        Ok(Loaded { model, face: Arc::new(face), setup })
+    }
+}
+
+/// Gives back the memory of what is no longer used.
+pub(super) fn release(setup: &Setup) {
+    for device in setup.devices.iter() {
+        if let Err(e) = device.release_memory() {
+            eprintln!("{}: {e}", device.name());
+        }
+    }
+}
+
+/// What there is and what is coming.
+#[derive(Default)]
+pub(super) struct State {
+    pub current: Option<Arc<Face>>,
+    pub loading: Option<PathBuf>,
+    /// The last one that could not be loaded, and why.
+    pub failed: Option<(PathBuf, String)>,
+}
+
+/// A model that can be loaded.
+struct Found {
+    /// The name of its file or directory.
+    id: String,
+    path: PathBuf,
+    /// Its files, none if it is a directory.
+    files: Vec<PathBuf>,
+    bytes: u64,
+    /// It is a LoRA adapter, which cannot be loaded.
+    adapter: bool,
+}
+
+/// The name of a file in parts without its number, which one it is and how many there are:
+/// `NAME-00001-of-00003.gguf`.
+fn part_of(name: &str) -> Option<(&str, u32, u32)> {
+    let (rest, of) = name.strip_suffix(".gguf")?.rsplit_once("-of-")?;
+    let (base, part) = rest.rsplit_once('-')?;
+    let number = |s: &str| s.parse().ok().filter(|_| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit()));
+    Some((base, number(part)?, number(of)?))
+}
+
+/// The files that make one, with their sizes.
+type Parts = Vec<(String, u64)>;
+/// The name of the first of them, and all.
+type Whole = (String, Parts);
+
+/// Puts together the parts of each file: the name of the first, and all with their sizes.
+fn whole_files(all: Parts) -> Vec<Whole> {
+    let mut out: Vec<Whole> = Vec::new();
+    let mut all = all;
+    all.sort();
+    for (name, size) in all {
+        let same = |first: &str| match (part_of(first), part_of(&name)) {
+            (Some((a, _, m)), Some((b, _, n))) => (a, m) == (b, n),
+            _ => false,
+        };
+        match out.last_mut().filter(|(first, _)| same(first)) {
+            Some((_, parts)) => parts.push((name, size)),
+            None => out.push((name.clone(), vec![(name, size)])),
+        }
+    }
+    out
+}
+
+/// The models of a directory: GGUF files, and directories with a `config.json`.
+fn models(dir: &Path) -> io::Result<Vec<Found>> {
+    let (mut files, mut out) = (Vec::new(), Vec::new());
+    for entry in fs::read_dir(dir)?.flatten() {
+        let (path, Ok(id)) = (entry.path(), entry.file_name().into_string()) else {
+            continue;
+        };
+        if path.join("config.json").is_file() {
+            let sizes = fs::read_dir(&path).into_iter().flatten().flatten().filter_map(|f| f.metadata().ok());
+            out.push(Found { id, bytes: sizes.map(|m| m.len()).sum(), path, files: Vec::new(), adapter: false });
+        } else if id.ends_with(".gguf") && path.is_file() {
+            files.push((id, fs::metadata(&path).map_or(0, |m| m.len())));
+        }
+    }
+    out.extend(whole_files(files).into_iter().map(|(id, parts)| Found {
+        adapter: is_adapter(&dir.join(&id)),
+        path: dir.join(&id),
+        id,
+        bytes: parts.iter().map(|(_, size)| size).sum(),
+        files: parts.iter().map(|(name, _)| dir.join(name)).collect(),
+    }));
+    out.sort_by_cached_key(|m| m.id.to_lowercase());
+    Ok(out)
+}
+
+fn same(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Whether a name can go in an address and in a path, and be nothing else for `curl`.
+fn plain(name: &str) -> bool {
+    let known = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+    !name.is_empty() && name.len() <= 200 && !name.starts_with(['.', '-']) && !name.ends_with('.') && name.bytes().all(known)
+}
+
+/// `OWNER/NAME`, from that or from the address of a page of the repository.
+fn repository(text: &str) -> Result<String, Refusal> {
+    let text = text.trim();
+    let names: Vec<&str> = match text.strip_prefix(SITE).and_then(|rest| rest.strip_prefix('/')) {
+        Some(rest) => rest.split(['/', '?', '#']).take(2).collect(),
+        None => text.split('/').collect(),
+    };
+    match names[..] {
+        [owner, name] if plain(owner) && plain(name) => Ok(format!("{owner}/{name}")),
+        _ => bad(format!("{text:?} is not a repository: write OWNER/NAME or its address in {SITE}")),
+    }
+}
+
+fn curl() -> Command {
+    let mut curl = Command::new("curl");
+    // -q: what the user has in `.curlrc` is for other uses.
+    curl.args(["-q", "--silent", "--show-error", "--fail", "--location", "--max-redirs", "5"]);
+    curl.args(["--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20"]);
+    curl.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    curl
+}
+
+fn no_curl(e: io::Error) -> String {
+    format!("curl, which downloads the models, does not start: {e}")
+}
+
+fn gateway(why: String) -> Refusal {
+    Refusal(502, why, None)
+}
+
+/// What the site answers, after its headers if `more` asks for them.
+fn fetch(address: &str, more: &[&str]) -> Result<Vec<u8>, Refusal> {
+    let out = curl().args(["--max-time", "30", "--max-filesize", "16M"]).args(more).arg(address).output();
+    let out = out.map_err(|e| gateway(no_curl(e)))?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let more = match why.rsplit(' ').next() {
+            Some("429") => " (too many requests: wait some minutes)",
+            Some("401" | "403") => " (repositories that ask for permission are not supported)",
+            _ => "",
+        };
+        return Err(gateway(why + more));
+    }
+    Ok(out.stdout)
+}
+
+/// A search of repositories with GGUF files.
+#[derive(Default)]
+struct Search {
+    text: String,
+    adapters: bool,
+    /// Parameters of the model at most.
+    most: Option<usize>,
+    /// As the site calls it.
+    sort: &'static str,
+    /// Where the page before ended, as [`next_page`] gives it.
+    after: Option<String>,
+}
+
+impl Search {
+    fn address(&self) -> String {
+        let mut out = format!("{SITE}/api/models?limit={FOUND}&filter=gguf&gated=false&sort={}", self.sort);
+        for field in ["downloads", "likes", "lastModified", "gguf", "siblings"] {
+            out += &format!("&expand={field}");
+        }
+        if self.adapters {
+            out += "&base_model_relation=adapter";
+        }
+        if let Some(most) = self.most {
+            out += &format!("&num_parameters=min:0,max:{most}");
+        }
+        if !self.text.is_empty() {
+            out += "&search=";
+            for b in self.text.bytes() {
+                match b {
+                    b if b.is_ascii_alphanumeric() => out.push(b.into()),
+                    b => out += &format!("%{b:02X}"),
+                }
+            }
+        }
+        if let Some(after) = &self.after {
+            out += &format!("&cursor={after}");
+        }
+        out
+    }
+
+    fn run(&self) -> Result<Json, Refusal> {
+        let answer = fetch(&self.address(), &["--dump-header", "-"])?;
+        // JSON has no bare line ends inside, so the last empty line is the end of the headers.
+        let end = answer.windows(4).rposition(|w| w == b"\r\n\r\n").map_or(0, |at| at + 4);
+        let (headers, body) = answer.split_at(end);
+        let all: Vec<Json> = serde_json::from_slice(body).map_err(|e| gateway(format!("{SITE}: {e}")))?;
+        let one = |m: &Json| {
+            let repo = m["id"].as_str().filter(|id| repository(id).is_ok())?;
+            let arch = m["gguf"]["architecture"].as_str();
+            let names = m["siblings"].as_array().into_iter().flatten().filter_map(|f| f["rfilename"].as_str());
+            let names = names.filter(|name| is_remote_gguf(name)).map(|name| (name.to_string(), 0)).collect();
+            let files: Vec<String> = whole_files(names).into_iter().map(|(first, _)| first).collect();
+            Some(json!({"repo": repo, "files": files, "downloads": m["downloads"], "likes": m["likes"], "modified": m["lastModified"],
+                "parameters": m["gguf"]["total"], "context": m["gguf"]["context_length"], "architecture": arch,
+                "supported": arch.map(|a| !self.adapters && crate::model::kind(a).is_some())}))
+        };
+        let models: Vec<Json> = all.iter().filter_map(one).collect();
+        Ok(json!({"models": models, "next": next_page(&String::from_utf8_lossy(headers))}))
+    }
+}
+
+/// Whether a text is a place in a search, with nothing that ends it inside an address.
+fn is_cursor(text: &str) -> bool {
+    let known = |b: u8| b.is_ascii_alphanumeric() || b"%_-=.".contains(&b);
+    !text.is_empty() && text.len() <= 4096 && text.bytes().all(known)
+}
+
+/// Where the next page starts, from the header `Link`.
+fn next_page(headers: &str) -> Option<String> {
+    let link = headers.lines().rfind(|l| l.get(..5).is_some_and(|name| name.eq_ignore_ascii_case("link:")))?;
+    let next = link.split(',').find(|part| part.contains("rel=\"next\""))?;
+    let cursor = next.split_once("cursor=")?.1.split(['&', '>']).next()?;
+    is_cursor(cursor).then(|| cursor.to_string())
+}
+
+/// Whether a file is a LoRA adapter and not a model: `general.type` says it, among the first metadata.
+/// shortcut: looks only at the first 4 KiB, where converters write it; read the metadata if one does not.
+fn is_adapter(path: &Path) -> bool {
+    let mut start = Vec::new();
+    let read = fs::File::open(path).and_then(|f| io::Read::read_to_end(&mut io::Read::take(f, 4096), &mut start));
+    let says = b"general.type\x08\0\0\0\x07\0\0\0\0\0\0\0adapter";
+    read.is_ok() && start.windows(says.len()).any(|w| w == says)
+}
+
+/// Whether a path of a repository is a GGUF file with a name that can be used here.
+fn is_remote_gguf(path: &str) -> bool {
+    path.ends_with(".gguf") && path.split('/').all(plain)
+}
+
+/// The metadata that is whole at the start of a GGUF file. forja only reads whole files.
+fn first_metadata(start: &[u8]) -> Metadata {
+    fn take<'a>(rest: &mut &'a [u8], n: u64) -> Option<&'a [u8]> {
+        let (head, tail) = rest.split_at_checked(usize::try_from(n).ok()?)?;
+        *rest = tail;
+        Some(head)
+    }
+    fn number<const N: usize>(rest: &mut &[u8]) -> Option<[u8; N]> {
+        take(rest, N as u64)?.try_into().ok()
+    }
+    fn text(rest: &mut &[u8]) -> Option<String> {
+        let len = u64::from_le_bytes(number(rest)?);
+        Some(String::from_utf8_lossy(take(rest, len)?).into_owned())
+    }
+    fn value(rest: &mut &[u8], kind: u32) -> Option<Value> {
+        Some(match kind {
+            0 => Value::U8(number::<1>(rest)?[0]),
+            1 => Value::I8(i8::from_le_bytes(number(rest)?)),
+            2 => Value::U16(u16::from_le_bytes(number(rest)?)),
+            3 => Value::I16(i16::from_le_bytes(number(rest)?)),
+            4 => Value::U32(u32::from_le_bytes(number(rest)?)),
+            5 => Value::I32(i32::from_le_bytes(number(rest)?)),
+            6 => Value::F32(f32::from_le_bytes(number(rest)?)),
+            7 => Value::Bool(number::<1>(rest)?[0] != 0),
+            8 => Value::String(text(rest)?),
+            9 => {
+                let kind = u32::from_le_bytes(number(rest)?);
+                let len = u64::from_le_bytes(number(rest)?);
+                // One inside another has no use here, and would have no end.
+                if kind == 9 {
+                    return None;
+                }
+                Value::Array((0..len).map(|_| value(rest, kind)).collect::<Option<_>>()?)
+            }
+            10 => Value::U64(u64::from_le_bytes(number(rest)?)),
+            11 => Value::I64(i64::from_le_bytes(number(rest)?)),
+            12 => Value::F64(f64::from_le_bytes(number(rest)?)),
+            _ => return None,
+        })
+    }
+    let mut out = Metadata::new();
+    let mut rest = start;
+    // The mark, the version, and how many tensors and values there are.
+    if take(&mut rest, 24).is_none_or(|head| !head.starts_with(b"GGUF")) {
+        return out;
+    }
+    let mut next = || {
+        let key = text(&mut rest)?;
+        let kind = u32::from_le_bytes(number(&mut rest)?);
+        Some((key, value(&mut rest, kind)?))
+    };
+    while let Some((key, value)) = next() {
+        out.insert(key, value);
+    }
+    out
+}
+
+/// What the start of a file says of its model: the bytes that each token of a text takes in the cache,
+/// or why it cannot be loaded. Neither if it does not say it.
+fn look_inside(start: &[u8], cache: DType) -> (Option<usize>, Option<String>) {
+    let known = first_metadata(start);
+    // A file that breaks something has no answer.
+    match catch_unwind(|| Config::from_metadata(&known)) {
+        Ok(Ok(config)) => (config.token_bytes(cache), None),
+        // The tokenizer comes after the sizes: with it, nothing is missing because of the cut.
+        Ok(Err(why)) if known.keys().any(|key| key.starts_with("tokenizer.")) => (None, Some(why.to_string())),
+        _ => (None, None),
+    }
+}
+
+/// The GGUF files of a repository, those in parts together, with the size of each part.
+fn remote_files(repo: &str) -> Result<Vec<Whole>, Refusal> {
+    let answer = fetch(&format!("{SITE}/api/models/{repo}/tree/main?recursive=true"), &[]);
+    let answer = answer.map_err(|e| gateway(format!("{repo}: {}", e.1)))?;
+    let all: Vec<Json> = serde_json::from_slice(&answer).map_err(|e| gateway(format!("{repo}: {e}")))?;
+    let file = |f: &Json| {
+        let (path, size) = (f["path"].as_str()?, f["size"].as_u64()?);
+        is_remote_gguf(path).then(|| (path.to_string(), size))
+    };
+    Ok(whole_files(all.iter().filter_map(file).collect()))
+}
+
+/// Files that are coming from a repository.
+pub(super) struct Download {
+    id: u64,
+    repo: String,
+    /// Those of the repository, with their sizes.
+    parts: Parts,
+    dir: PathBuf,
+    stop: AtomicBool,
+    /// Why it stopped.
+    error: Mutex<Option<String>>,
+}
+
+/// The name that a file of a repository has here.
+fn local(file: &str) -> &str {
+    file.rsplit('/').next().unwrap_or(file)
+}
+
+impl Download {
+    /// Where a file goes when it is whole, and until then: with the name of the repository, because
+    /// going on with a file of the same name from another one would mix them.
+    fn places(&self, file: &str) -> [PathBuf; 2] {
+        let from = format!("{}/{file}{PART}", self.repo).replace('/', "--");
+        [self.dir.join(local(file)), self.dir.join(from)]
+    }
+
+    fn done(&self) -> u64 {
+        let size = |file: &str| self.places(file).iter().find_map(|p| fs::metadata(p).ok()).map_or(0, |m| m.len());
+        self.parts.iter().map(|(file, _)| size(file)).sum()
+    }
+
+    fn run(&self) -> Result<(), String> {
+        let because = |e: io::Error| e.to_string();
+        for (file, size) in &self.parts {
+            let [whole, part] = self.places(file);
+            if whole.exists() {
+                continue;
+            }
+            let length = |path: &Path| fs::metadata(path).map_or(0, |m| m.len());
+            if length(&part) > *size {
+                fs::remove_file(&part).map_err(because)?;
+            }
+            if length(&part) < *size {
+                let address = format!("{SITE}/{}/resolve/main/{file}", self.repo);
+                let mut curl = curl();
+                curl.args(["--retry", "5", "--speed-limit", "1", "--speed-time", "60", "--continue-at", "-"]);
+                let mut child = curl.arg("--output").arg(&part).arg(address).spawn().map_err(no_curl)?;
+                let status = loop {
+                    if self.stop.load(Relaxed) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("cancelled".into());
+                    }
+                    match child.try_wait().map_err(because)? {
+                        Some(status) => break status,
+                        None => std::thread::sleep(Duration::from_millis(200)),
+                    }
+                };
+                if !status.success() {
+                    let mut why = String::new();
+                    let _ = child.stderr.take().map(|mut e| io::Read::read_to_string(&mut e, &mut why));
+                    return Err(format!("{file}: {}", why.trim()));
+                }
+            }
+            let mut start = [0; 4];
+            let read = fs::File::open(&part).and_then(|mut f| io::Read::read_exact(&mut f, &mut start));
+            if read.is_err() || length(&part) != *size || &start != b"GGUF" {
+                let _ = fs::remove_file(&part);
+                return Err(format!("{file}: what came is not the file of the repository"));
+            }
+            fs::rename(&part, &whole).map_err(because)?;
+        }
+        Ok(())
+    }
+
+    fn forget(&self) {
+        for (file, _) in &self.parts {
+            let _ = fs::remove_file(&self.places(file)[1]);
+        }
+    }
+
+    fn failure(&self) -> Option<String> {
+        self.error.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+/// The method of a path of this module, `None` if it is not one.
+pub(super) fn method(path: &str) -> Option<&'static str> {
+    match path {
+        "/models" => Some("GET"),
+        "/models/load" | "/models/unload" | "/models/search" | "/models/files" | "/models/download" | "/models/cancel"
+        | "/models/delete" => Some("POST"),
+        _ => None,
+    }
+}
+
+impl Host<'_> {
+    pub(super) fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn downloads(&self) -> MutexGuard<'_, Vec<Arc<Download>>> {
+        self.downloads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The directory of the models, for what needs one.
+    fn directory(&self) -> Result<&Path, Refusal> {
+        let none = || Refusal(400, "the server has no directory of models: start it with --models-dir".into(), None);
+        self.options.models.as_deref().ok_or_else(none)
+    }
+
+    /// The models of the directory, and the one that the server started with.
+    fn found(&self) -> Result<Vec<Found>, Refusal> {
+        let mut all = match &self.options.models {
+            Some(dir) => models(dir).map_err(|e| Refusal(500, format!("{}: {e}", dir.display()), None))?,
+            None => Vec::new(),
+        };
+        if let Some(Wish { path, .. }) = &self.start
+            && !all.iter().any(|m| same(&m.path, path))
+        {
+            let id = path.file_name().map_or("model".into(), |n| n.to_string_lossy().into_owned());
+            let bytes = fs::metadata(path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
+            all.insert(0, Found { id, path: path.clone(), files: Vec::new(), bytes, adapter: false });
+        }
+        Ok(all)
+    }
+
+    fn find(&self, body: &Map<String, Json>) -> Result<Found, Refusal> {
+        let Some(id) = body.get("model").and_then(Json::as_str) else {
+            return bad("model must be the id of one of GET /models");
+        };
+        let found = self.found()?.into_iter().find(|m| m.id == id);
+        found.ok_or_else(|| Refusal(404, format!("there is no model {id:?}"), Some("model_not_found")))
+    }
+
+    pub(super) fn manage(&self, path: &str, r: &Request) -> Result<Json, Refusal> {
+        if path == "/models" {
+            return self.list();
+        }
+        if !self.local && self.options.key.is_none() {
+            let why = "a server that others can reach needs an API key to manage its models";
+            return Err(Refusal(403, why.into(), None));
+        }
+        let body = object(&r.body)?;
+        let text = |name: &str| match body.get(name) {
+            None | Some(Json::Null) => Ok(None),
+            Some(Json::String(s)) => Ok(Some(s.clone())),
+            Some(_) => bad(format!("{name} must be a text")),
+        };
+        let number = |name: &str| match body.get(name) {
+            None | Some(Json::Null) => Ok(None),
+            Some(v) => match v.as_u64() {
+                Some(n) => Ok(Some(n as usize)),
+                None => bad(format!("{name} must be a whole number")),
+            },
+        };
+        match path {
+            "/models/load" => {
+                let found = self.find(&body)?;
+                if found.adapter {
+                    return bad(format!("{} is a LoRA adapter, and they are not supported", found.id));
+                }
+                // The one that the server started with keeps its name and its template.
+                let start = self.start.clone().filter(|s| same(&s.path, &found.path));
+                let mut wish = start.unwrap_or(Wish { path: found.path, ..Wish::default() });
+                wish.device = text("device")?.filter(|d| !d.is_empty()).or(wish.device);
+                wish.quant = text("quant")?.or(wish.quant);
+                wish.context = number("context")?.or(wish.context);
+                wish.loops = number("loops")?.or(wish.loops);
+                let mut state = self.state();
+                if state.loading.is_some() {
+                    return Err(Refusal(409, "another model is being loaded".into(), None));
+                }
+                state.loading = Some(wish.path.clone());
+                state.failed = None;
+                let _ = self.orders.send(Order::Load(wish));
+            }
+            "/models/unload" => {
+                let state = self.state();
+                if state.loading.is_some() {
+                    return Err(Refusal(409, "a model is being loaded".into(), None));
+                }
+                let _ = self.orders.send(Order::Unload);
+            }
+            "/models/search" => {
+                let sort = match text("sort")?.as_deref().unwrap_or("trending") {
+                    "trending" => "trendingScore",
+                    "downloads" => "downloads",
+                    "likes" => "likes",
+                    "modified" => "lastModified",
+                    "created" => "createdAt",
+                    other => return bad(format!("sort {other:?} is not trending, downloads, likes, modified or created")),
+                };
+                let adapters = match text("kind")?.as_deref().unwrap_or("model") {
+                    "model" => false,
+                    "adapter" => true,
+                    other => return bad(format!("kind {other:?} is not model or adapter")),
+                };
+                let search = text("search")?.unwrap_or_default().trim().to_string();
+                if search.len() > 200 {
+                    return bad("search takes 200 bytes at most");
+                }
+                let after = text("cursor")?;
+                if after.as_deref().is_some_and(|c| !is_cursor(c)) {
+                    return bad("cursor must be the next of another search");
+                }
+                return Search { text: search, adapters, most: number("max_parameters")?, sort, after }.run();
+            }
+            "/models/files" => {
+                let repo = repository(&text("repo")?.unwrap_or_default())?;
+                let files = remote_files(&repo)?;
+                let one = |(file, parts): &Whole| {
+                    let size: u64 = parts.iter().map(|(_, size)| size).sum();
+                    json!({"file": file, "size": size, "parts": parts.len()})
+                };
+                // Any of the files of the model has its sizes, but not those that only see images.
+                let first = files.iter().map(|(file, _)| file).find(|file| !local(file).to_lowercase().contains("mmproj"));
+                let cache = self.options.cache.unwrap_or(DType::F32);
+                let range = format!("0-{}", HEADER - 1);
+                let start = first.map(|file| fetch(&format!("{SITE}/{repo}/resolve/main/{file}"), &["--range", &range]));
+                // Without it, only the size of the context is not known.
+                let start = start.and_then(Result::ok).unwrap_or_default();
+                let (each, problem) = look_inside(&start, cache);
+                return Ok(json!({"repo": repo, "token_bytes": each, "problem": problem, "files": files.iter().map(one).collect::<Vec<_>>()}));
+            }
+            "/models/download" => {
+                let dir = self.directory()?.to_path_buf();
+                let repo = repository(&text("repo")?.unwrap_or_default())?;
+                let file = text("file")?.unwrap_or_default();
+                let Some((_, parts)) = remote_files(&repo)?.into_iter().find(|(name, _)| *name == file) else {
+                    return Err(Refusal(404, format!("{repo} has no GGUF file {file:?}"), None));
+                };
+                self.download(repo, parts, dir)?;
+            }
+            "/models/cancel" => {
+                let id = number("id")?.map(|id| id as u64);
+                let mut all = self.downloads();
+                let Some(at) = all.iter().position(|d| Some(d.id) == id) else {
+                    return Err(Refusal(404, "there is no such download".into(), None));
+                };
+                if all[at].failure().is_some() {
+                    all.remove(at).forget();
+                } else {
+                    // Its thread does the rest.
+                    all[at].stop.store(true, Relaxed);
+                }
+            }
+            "/models/delete" => {
+                let dir = self.directory()?;
+                let found = self.find(&body)?;
+                if found.files.is_empty() || !found.files.iter().all(|f| f.parent() == Some(dir)) {
+                    return bad("only the GGUF files of the directory of models can be deleted");
+                }
+                // Held until the end: nobody can load it meanwhile.
+                let state = self.state();
+                let used = [state.current.as_ref().map(|f| &f.wish.path), state.loading.as_ref()];
+                if used.into_iter().flatten().any(|p| same(p, &found.path)) {
+                    return Err(Refusal(409, "the model is loaded: unload it first".into(), None));
+                }
+                for file in &found.files {
+                    fs::remove_file(file).map_err(|e| Refusal(500, format!("{}: {e}", file.display()), None))?;
+                }
+            }
+            other => return Err(Refusal(404, format!("there is no {other}"), None)),
+        }
+        Ok(json!({"success": true}))
+    }
+
+    fn list(&self) -> Result<Json, Refusal> {
+        let found = self.found()?;
+        let state = self.state();
+        let one = |m: &Found| {
+            let is = |p: Option<&PathBuf>| p.is_some_and(|p| same(p, &m.path));
+            let current = state.current.as_ref().filter(|f| is(Some(&f.wish.path)));
+            let value = match (is(state.loading.as_ref()), current) {
+                (true, _) => "loading",
+                (false, Some(_)) => "loaded",
+                (false, None) => "unloaded",
+            };
+            let mut out = json!({"id": m.id, "object": "model", "created": self.started, "owned_by": "inferllm-rs",
+                "path": m.path.to_string_lossy(), "size": m.bytes, "deletable": !m.files.is_empty(), "adapter": m.adapter,
+                "status": {"value": value}});
+            if let Some((_, why)) = state.failed.as_ref().filter(|(path, _)| is(Some(path))) {
+                out["status"]["failed"] = true.into();
+                out["status"]["error"] = why.as_str().into();
+            }
+            if let Some(face) = current {
+                out["meta"] = json!({"n_ctx": face.context, "n_vocab": face.vocabulary, "setup": face.about});
+            }
+            out
+        };
+        let data: Vec<Json> = found.iter().map(one).collect();
+        drop(state);
+        let coming = |d: &Arc<Download>| {
+            let bytes: u64 = d.parts.iter().map(|(_, size)| size).sum();
+            json!({"id": d.id, "repo": d.repo, "file": d.parts[0].0, "size": bytes, "done": d.done(), "error": d.failure()})
+        };
+        let known = self.devices.get().map_or(&[][..], Vec::as_slice);
+        if known.is_empty() {
+            let devices = self.devices.clone();
+            std::thread::spawn(move || {
+                devices.get_or_init(|| {
+                    let all = forja::Device::list();
+                    // The CPU and Vulkan tell their memory without opening the device. To open the others takes
+                    // seconds and some of that memory, so they are asked through Vulkan, or not at all.
+                    let same = |d: &forja::DeviceInfo| {
+                        let twin = all.iter().find(|v| v.id.starts_with("gpu:") && v.pci.is_some() && v.pci == d.pci);
+                        twin.or(Some(d).filter(|d| d.id == "cpu")).map(|d| d.id.clone())
+                    };
+                    let real = all.iter().filter(|d| d.kind != forja::DeviceKind::SoftwareGpu);
+                    real.map(|d| (json!({"id": d.id, "name": d.name}), same(d))).collect()
+                });
+            });
+        }
+        let with_memory = |(device, asks): &Known| {
+            let (mut device, memory) = (device.clone(), asks.as_deref().and_then(forja::Device::memory));
+            device["memory"] = memory.map(|m| m.total).into();
+            device["free"] = memory.map(|m| m.free).into();
+            device
+        };
+        let devices: Vec<Json> = known.iter().map(with_memory).collect();
+        let device = self.options.setup.iter().find_map(|a| a.strip_prefix("--device=")).unwrap_or("cpu");
+        Ok(json!({"object": "list", "data": data, "devices": devices,
+            "defaults": {"device": device, "context": self.options.context.filter(|&n| n > 0)},
+            "directory": self.options.models.as_ref().map(|d| d.to_string_lossy()),
+            "downloads": self.downloads().iter().map(coming).collect::<Vec<_>>()}))
+    }
+
+    fn download(&self, repo: String, parts: Parts, dir: PathBuf) -> Result<(), Refusal> {
+        let conflict = |why: String| Err(Refusal(409, why, None));
+        if parts.iter().all(|(file, _)| dir.join(local(file)).exists()) {
+            return conflict(format!("{} is already in the directory", local(&parts[0].0)));
+        }
+        let mut all = self.downloads();
+        // One that failed starts again where it was.
+        all.retain(|d| d.failure().is_none() || local(&d.parts[0].0) != local(&parts[0].0));
+        if all.iter().any(|d| d.parts.iter().any(|(a, _)| parts.iter().any(|(b, _)| local(a) == local(b)))) {
+            return conflict(format!("{} is already coming", local(&parts[0].0)));
+        }
+        if all.iter().filter(|d| d.failure().is_none()).count() >= MAX_DOWNLOADS {
+            return conflict(format!("{MAX_DOWNLOADS} downloads at once are the most"));
+        }
+        let id = self.answers.fetch_add(1, Relaxed);
+        let one = Download { id, repo, parts, dir, stop: AtomicBool::new(false), error: Mutex::new(None) };
+        let one = Arc::new(one);
+        all.push(one.clone());
+        let list = self.downloads.clone();
+        std::thread::spawn(move || {
+            let end = one.run();
+            let mut list = list.lock().unwrap_or_else(PoisonError::into_inner);
+            match end {
+                Err(why) if !one.stop.load(Relaxed) => {
+                    *one.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
+                }
+                end => {
+                    if end.is_err() {
+                        one.forget();
+                    }
+                    list.retain(|d| d.id != one.id);
+                }
+            }
+        });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repositories_and_names() {
+        let ok = |text: &str| repository(text).ok();
+        for text in ["a/b-GGUF", "https://huggingface.co/a/b-GGUF", " https://huggingface.co/a/b-GGUF/tree/main?x=1 "] {
+            assert_eq!(ok(text).as_deref(), Some("a/b-GGUF"), "{text}");
+        }
+        for text in [
+            "", "a", "a/b/c", "/b", "a/", "../b", "a/..", "-o/b", "a/-o", "a/b c", "a/b?x", "a/b%2f", "a/b\n",
+            "http://huggingface.co/a/b", "https://huggingface.co.evil.example/a/b", "https://evil.example/a/b",
+        ] {
+            let trimmed = text == "a/b\n";
+            assert_eq!(ok(text).is_some(), trimmed, "{text:?}");
+        }
+        for name in ["", ".", "..", ".x", "-x", "x.", "a\\b", "a:b", "a/b", "ñ"] {
+            assert!(!plain(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn searches() {
+        let text = "qwen 3&sort=x#ñ".to_string();
+        let one = Search { text, adapters: true, most: Some(8), sort: "likes", after: Some("ab%3D".into()) }.address();
+        let end = "&base_model_relation=adapter&num_parameters=min:0,max:8&search=qwen%203%26sort%3Dx%23%C3%B1&cursor=ab%3D";
+        assert!(one.starts_with("https://huggingface.co/api/models?") && one.ends_with(end), "{one}");
+        let link = |rest: &str| format!("HTTP/1.1 200 OK\r\nLink: <https://huggingface.co/api/models?a=1&cursor={rest}\r\n\r\n");
+        assert_eq!(next_page(&link("eyJ%3D>; rel=\"next\"")).as_deref(), Some("eyJ%3D"));
+        for none in [link("a b>; rel=\"next\""), link("a>; rel=\"prev\""), "HTTP/1.1 200 OK\r\n\r\n".into()] {
+            assert_eq!(next_page(&none), None, "{none}");
+        }
+    }
+
+    /// The start of a file, cut anywhere, gives the values that are whole and never fails.
+    #[test]
+    fn metadata_of_a_cut_file() {
+        let text = |s: &str| [&(s.len() as u64).to_le_bytes()[..], s.as_bytes()].concat();
+        let mut file = [&b"GGUF\x03\0\0\0"[..], &[0; 16]].concat();
+        file.extend([text("general.architecture"), 8u32.to_le_bytes().to_vec(), text("qwen3")].concat());
+        let sizes = [("block_count", 36), ("embedding_length", 4096), ("attention.head_count", 32)];
+        for (key, n) in sizes.into_iter().chain([("attention.head_count_kv", 8), ("attention.key_length", 128)]) {
+            file.extend([text(&format!("qwen3.{key}")), 4u32.to_le_bytes().to_vec(), u32::to_le_bytes(n).to_vec()].concat());
+        }
+        let known = file.len();
+        file.extend([text("tokenizer.ggml.model"), 8u32.to_le_bytes().to_vec(), text("gpt2")].concat());
+        assert_eq!(look_inside(&file, DType::F16), (Some(2 * 36 * 8 * 128 * 2), None));
+        // The same, of an architecture that there is not, and without the end.
+        let other = file.windows(5).position(|w| w == b"qwen3").unwrap();
+        file[other + 4] = b'9';
+        assert!(look_inside(&file, DType::F16).1.unwrap().contains("qwen9"));
+        assert_eq!(look_inside(&file[..known], DType::F16), (None, None));
+        file[other + 4] = b'3';
+        // A list that says it is longer than any file, and a list of lists.
+        let list = |kind: u32| [text("list"), [9, kind].map(u32::to_le_bytes).concat(), u64::MAX.to_le_bytes().to_vec()].concat();
+        for end in [list(8), list(9), list(4), Vec::new()] {
+            file.truncate(known);
+            file.extend(end);
+            let config = Config::from_metadata(&first_metadata(&file)).unwrap();
+            assert_eq!(config.token_bytes(DType::F32), Some(2 * 36 * 8 * 128 * 4));
+            assert_eq!(config.token_bytes(DType::F16), Some(2 * 36 * 8 * 128 * 2));
+        }
+        for cut in 0..known {
+            let some = first_metadata(&file[..cut]);
+            assert!(some.len() < 6, "{cut}");
+        }
+    }
+
+    /// A download never goes on with what came from another place.
+    #[test]
+    fn unfinished_files_do_not_mix() {
+        let part = |repo: &str, file: &str| {
+            let (repo, dir) = (repo.into(), PathBuf::from("dir"));
+            let one = Download { id: 0, repo, parts: Vec::new(), dir, stop: AtomicBool::new(false), error: Mutex::new(None) };
+            one.places(file)
+        };
+        let all = [part("a/b", "x.gguf"), part("a/c", "x.gguf"), part("a/b", "d/x.gguf")];
+        for (i, [whole, unfinished]) in all.iter().enumerate() {
+            assert_eq!(whole, &PathBuf::from("dir").join("x.gguf"));
+            assert_eq!(unfinished.parent(), Some(Path::new("dir")));
+            assert!(all[..i].iter().all(|[_, other]| other != unfinished));
+        }
+    }
+
+    #[test]
+    fn files_in_parts_are_one() {
+        assert_eq!(part_of("a-b-00002-of-00010.gguf"), Some(("a-b", 2, 10)));
+        for name in ["a.gguf", "a-1-of-2.gguf", "a-00001-of-00002", "a-+0001-of-00002.gguf"] {
+            assert_eq!(part_of(name), None, "{name}");
+        }
+        let names = ["b-00002-of-00002.gguf", "a.gguf", "b-00001-of-00002.gguf", "c-00001-of-00002.gguf", "b.gguf"];
+        let all = whole_files(names.iter().map(|n| (n.to_string(), 5)).collect());
+        let all: Vec<_> = all.iter().map(|(name, parts)| (name.as_str(), parts.len())).collect();
+        let want = [("a.gguf", 1), ("b-00001-of-00002.gguf", 2), ("b.gguf", 1), ("c-00001-of-00002.gguf", 1)];
+        assert_eq!(all, want);
+    }
+}

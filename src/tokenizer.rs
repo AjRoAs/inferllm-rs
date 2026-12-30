@@ -36,6 +36,36 @@ const ENDS: [&str; 14] = [
     "<eos>",
 ];
 
+/// The tokens to fill in the middle of a text: the end of their key in a GGUF file, and their texts, by
+/// which llama.cpp finds them in the files that do not say. In the order of [`Fim`].
+const FIM: [(&str, &[&str]); 6] = [
+    ("fim_pre", &[
+        "<|fim_prefix|>", "<fim-prefix>", "<fim_prefix>", "<｜fim▁begin｜>", "<PRE>", "▁<PRE>", "<|code_prefix|>",
+        "<|prefix|>",
+    ]),
+    ("fim_suf", &[
+        "<|fim_suffix|>", "<fim-suffix>", "<fim_suffix>", "<｜fim▁hole｜>", "<SUF>", "▁<SUF>", "<|code_suffix|>",
+        "<|suffix|>",
+    ]),
+    ("fim_mid", &[
+        "<|fim_middle|>", "<fim-middle>", "<fim_middle>", "<｜fim▁end｜>", "<MID>", "▁<MID>", "<|code_middle|>",
+        "<|middle|>",
+    ]),
+    ("fim_rep", &["<|fim_repo|>", "<|repo_name|>", "<fim-repo>", "<REPO>", "<reponame>"]),
+    ("fim_sep", &["<|file_sep|>"]),
+    ("fim_pad", &["<|fim_pad|>", "<fim-pad>", "<fim_pad>", "<PAD>", "[PAD]"]),
+];
+
+/// The tokens to fill in the middle of a text, those that the model has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fim {
+    pub prefix: Option<u32>,
+    pub suffix: Option<u32>,
+    pub middle: Option<u32>,
+    pub repository: Option<u32>,
+    pub file: Option<u32>,
+}
+
 /// How text is cut into words before merging: llama.cpp's `tokenizer.ggml.pre`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Split {
@@ -98,6 +128,7 @@ pub struct Tokenizer {
     pub eos: Option<u32>,
     /// Whether [`Tokenizer::encode`] puts `bos` first.
     pub add_bos: bool,
+    pub fim: Fim,
 }
 
 /// A stretch of the text while the special tokens are taken out of it.
@@ -234,8 +265,13 @@ impl Tokenizer {
             .collect();
         // llama.cpp makes these control tokens even where the file says otherwise, as Gemma's and
         // Qwen's do of `</s>`.
+        let [prefix, suffix, middle, repository, file, pad] = FIM.map(|(key, texts)| {
+            let known = || texts.iter().find_map(|&t| ids.get(t).copied());
+            id(&format!("tokenizer.ggml.{key}_token_id")).or_else(known)
+        });
+        let fim = [prefix, suffix, middle, repository, file, pad];
         let named: Vec<u32> = ENDS.iter().filter_map(|&t| ids.get(t).copied()).collect();
-        for &id in &named {
+        for &id in named.iter().chain(fim.iter().flatten()) {
             types[id as usize] = CONTROL;
         }
         let mut special: Vec<u32> = (0..tokens.len() as u32)
@@ -246,8 +282,10 @@ impl Tokenizer {
             .collect();
         special.sort_by_key(|&i| std::cmp::Reverse(tokens[i as usize].len()));
         let turns = ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"];
+        // What comes after the middle: llama.cpp ends the text there too.
         let ends = named
             .into_iter()
+            .chain([repository, file, pad].into_iter().flatten())
             .chain(eos)
             .chain(turns.into_iter().filter_map(id));
         Ok(Tokenizer {
@@ -257,6 +295,7 @@ impl Tokenizer {
             bos,
             eos,
             add_bos: flag("tokenizer.ggml.add_bos_token").unwrap_or(add_bos),
+            fim: Fim { prefix, suffix, middle, repository, file },
             tokens,
             types,
             ids,
@@ -277,6 +316,11 @@ impl Tokenizer {
     /// turn, such as `<|im_end|>` or `<end_of_turn>`.
     pub fn is_end(&self, id: u32) -> bool {
         self.ends.contains(&id)
+    }
+
+    /// The tokens of [`Tokenizer::is_end`].
+    pub fn ends(&self) -> impl Iterator<Item = u32> {
+        self.ends.iter().copied()
     }
 
     /// Token ids of `text`. With `parse_special`, control tokens written in the text become their

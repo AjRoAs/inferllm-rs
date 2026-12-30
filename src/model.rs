@@ -1,5 +1,6 @@
 //! Decoder-only transformers read from GGUF: `llama` (LLaMA and Mistral), `mistral3`, `qwen2`,
-//! `qwen3`, `qwen35`, `gemma`, `gemma2`, `gemma3` and `hunyuan-dense`.
+//! `qwen3`, `qwen35`, `gemma`, `gemma2`, `gemma3`, `hunyuan-dense`, `mamba` and `dory2`, whose graph is
+//! in [`crate::dory`].
 //!
 //! The graph is llama.cpp's: RMSNorm before attention and before a gated feed-forward layer, rotary
 //! positions and grouped-query attention with a cache. What changes from one family to another is
@@ -11,6 +12,7 @@
 //! [`crate::Source::place`].
 
 use crate::delta::{DeltaNet, DeltaShape, DeltaState};
+use crate::dory::{LoopShape, Looped};
 use crate::mamba::{MambaLayer, MambaShape, MambaState};
 use crate::source::{Metadata, ROPE_FACTORS};
 use forja::io::gguf::{Gguf, Value};
@@ -88,6 +90,8 @@ pub struct Config {
     pub mamba: Option<MambaShape>,
     /// Mixture of Experts feed-forward settings, if `expert_count > 0`.
     pub moe: Option<MoeConfig>,
+    /// The layers of Dory 2.0, some of which run several times.
+    pub looped: Option<LoopShape>,
     pub context: usize,
     /// For models that see images: how many pairs of each head turn with each axis of a position
     /// (time, row and column). They add up to half of the head.
@@ -102,7 +106,30 @@ pub struct Config {
 pub(crate) const TABLE: &str = "token_embd.weight";
 pub(crate) const HEAD: &str = "output.weight";
 
+/// Whether the rotary positions of an architecture are interleaved, and whether it is one of Gemma.
+/// `None` if it is not supported.
+pub(crate) fn kind(arch: &str) -> Option<(bool, bool)> {
+    match arch {
+        "llama" | "mistral3" => Some((true, false)),
+        "qwen2" | "qwen3" | "qwen35" | "hunyuan-dense" | "mamba" | "dory2" => Some((false, false)),
+        "gemma" | "gemma2" | "gemma3" => Some((false, true)),
+        _ => None,
+    }
+}
+
 impl Config {
+    /// Bytes that each token of a text takes in a cache stored as `cache`, `None` if they do not fit in a
+    /// number. The windows of some layers are not discounted.
+    pub(crate) fn token_bytes(&self, cache: DType) -> Option<usize> {
+        let layers = match (&self.looped, &self.delta) {
+            (Some(shape), _) => shape.caches()[0],
+            (None, Some((_, linear))) => linear.iter().filter(|&&on| !on).count(),
+            (None, None) => self.layers,
+        };
+        let entries = self.kv_heads.checked_mul(self.head_dim)?.checked_mul(layers)?.checked_mul(2)?;
+        entries.checked_mul(cache.bytes(1))
+    }
+
     pub fn from_gguf(g: &Gguf) -> Result<Config> {
         Config::from_metadata(&g.metadata)
     }
@@ -115,16 +142,8 @@ impl Config {
             .unwrap_or("")
             .to_string();
         // Interleaved is ggml's normal mode: the converter reorders the query and key rows for it.
-        let (interleaved, gemma) = match arch.as_str() {
-            "llama" | "mistral3" => (true, false),
-            "qwen2" | "qwen3" | "qwen35" | "hunyuan-dense" | "mamba" => (false, false),
-            "gemma" | "gemma2" | "gemma3" => (false, true),
-            other => {
-                return Err(Error::Format(format!(
-                    "architecture {other:?} is not supported"
-                )));
-            }
-        };
+        let (interleaved, gemma) = kind(&arch)
+            .ok_or_else(|| Error::Format(format!("architecture {arch:?} is not supported")))?;
         let key = |k: &str| format!("{arch}.{k}");
         let num = |k: &str| g.get(&key(k)).and_then(Value::as_f64);
         let int = |k: &str| {
@@ -167,6 +186,7 @@ impl Config {
                     dt_rank,
                 }),
                 moe: None,
+                looped: None,
                 context,
                 axes: None,
                 dynamic: None,
@@ -298,6 +318,7 @@ impl Config {
             delta,
             mamba: None,
             moe,
+            looped: (arch == "dory2").then(|| LoopShape::from_metadata(g, &arch, layers)).transpose()?,
             layers,
             embd,
             heads,
@@ -395,6 +416,11 @@ pub fn observe<T>(see: impl FnMut(&str, &Tensor), run: impl FnOnce() -> T) -> T 
     run()
 }
 
+/// Whether somebody wants what the matrices multiply, which a kernel that does more than a product hides.
+pub(crate) fn observed() -> bool {
+    OBSERVER.with_borrow(|o| o.is_some())
+}
+
 fn seen(name: &str, x: &Tensor) {
     OBSERVER.with_borrow_mut(|o| {
         if let Some(see) = o {
@@ -434,7 +460,7 @@ impl Linear {
     }
 
     /// The products of several with the same `x`, without their biases.
-    fn products<const N: usize>(all: [&Linear; N], x: &Tensor) -> [Tensor; N] {
+    pub(crate) fn products<const N: usize>(all: [&Linear; N], x: &Tensor) -> [Tensor; N] {
         all.iter().for_each(|l| seen(&l.name, x));
         let done = Weight::products(&all.map(|l| &l.weight), x);
         done.try_into().expect("a product for each")
@@ -793,7 +819,9 @@ pub struct Model {
     embd: Tensor,
     norm: Tensor,
     output: Linear,
+    /// None if they are in `looped`.
     pub(crate) layers: Vec<Layer>,
+    looped: Option<Looped>,
 }
 
 /// The state of one sequence: a cache per layer and the position reached. A clone shares the memory
@@ -807,7 +835,7 @@ pub struct Session {
     /// a larger one, would send the same ones to the device every time.
     places: HashMap<[usize; 3], Arc<Places>>,
     /// Of the layers with linear attention.
-    deltas: Vec<DeltaState>,
+    pub(crate) deltas: Vec<DeltaState>,
     /// Of the layers with Mamba.
     mambas: Vec<MambaState>,
     /// Tokens read so far (for architectures without `KvCache` layers, such as pure Mamba).
@@ -1209,7 +1237,9 @@ impl Model {
             // LLaMA 3.1 and later: divisors of the rotary frequencies.
             config.rope.factors = Some(w.tensor("rope_freqs.weight")?.to_vec());
         }
-        let layers = (0..config.layers).map(|i| Layer::load(w, i, &config, i)).collect::<Result<_>>()?;
+        let looped = config.looped.as_ref().map(|shape| Looped::load(w, &config, shape)).transpose()?;
+        let layers = if looped.is_some() { 0 } else { config.layers };
+        let layers = (0..layers).map(|i| Layer::load(w, i, &config, i)).collect::<Result<_>>()?;
         // Without a product to do with it, the table stays in the memory of the host: a step reads a row of it
         // per text, and in a model of 8B it would take 630 MiB of the GPU.
         let embd = match w.contains(HEAD) {
@@ -1229,6 +1259,7 @@ impl Model {
             norm,
             output,
             layers,
+            looped,
             config,
         })
     }
@@ -1241,6 +1272,11 @@ impl Model {
     /// An empty sequence. `cache` is the type keys and values are stored in.
     pub fn session(&self, cache: Option<DType>) -> Session {
         let c = cache.map_or_else(KvCache::new, KvCache::with_dtype);
+        if let Some(shape) = &self.config.looped {
+            let [attentions, products] = shape.caches();
+            let deltas = vec![DeltaState::default(); products];
+            return Session { deltas, ..Session::of(vec![c; attentions]) };
+        }
         Session {
             caches: vec![c; self.layers.len()],
             places: HashMap::new(),
@@ -1313,6 +1349,12 @@ impl Model {
     /// Runs `tokens` on their own and returns the logits after `count` of them from `first` on,
     /// `[count, vocabulary]`.
     pub fn logits(&self, tokens: &[u32], first: usize, count: usize) -> Tensor {
+        if self.looped.is_some() {
+            let wanted = Vec::from_iter(first as u32..(first + count) as u32);
+            let own = &mut [(tokens.len(), &mut self.session(None))];
+            let x = self.layers(self.embed(tokens), None, own, 0, None, &wanted);
+            return self.head(&x.expect("wanted rows"));
+        }
         let layers = self.layers.iter();
         let x = layers.fold(self.embed(tokens), |x, layer| self.through(layer, &x));
         self.head(&x.narrow(0, first, count))
@@ -1361,7 +1403,7 @@ impl Model {
     pub fn embed(&self, tokens: &[u32]) -> Tensor {
         // To the device as they are stored: in F32 those of 512 tokens of a model of 8B take 2 ms.
         let x = self.embd.select_stored(tokens);
-        let x = if self.output.name == TABLE { x } else { x.to_device(self.layers[0].device()) };
+        let x = if self.output.name == TABLE { x } else { x.to_device(self.layers.first().map_or(self.norm.device(), Layer::device)) };
         let x = x.to_dtype(DType::F32);
         match self.config.embd_scale {
             Some(scale) => &x * scale,
@@ -1418,6 +1460,13 @@ impl Model {
         at: Option<&[[usize; 3]]>,
         wanted: &[u32],
     ) -> Option<Tensor> {
+        if let Some(looped) = &self.looped {
+            assert!(next.is_none(), "a pool has no state for linear attention");
+            assert!(at.is_none(), "{} has no positions", self.config.arch);
+            let x = looped.run(&self.config, x, own, wanted);
+            own.iter_mut().for_each(|(rows, s)| s.pos += *rows);
+            return x;
+        }
         let mut positions = Vec::new();
         let mut pool = next.map(|(pool, ids)| {
             let step = pool.step(ids);

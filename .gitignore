@@ -1,2 +1,7 @@
-target
-__pycache__
+/target/
+__pycache__/
+# Models are large: only the tiny ones of the tests are kept
+*.gguf
+*.safetensors
+!/tests/data/**/*.safetensors
+!/tests/data/**/*.gguf

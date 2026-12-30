@@ -86,6 +86,37 @@ fn logits_are_those_of_transformers() {
     }
 }
 
+/// Dory 2.0 against its graph in f64, which scripts/gen_small_dory.py has, with the loops of the file
+/// and with others.
+#[test]
+fn layers_that_repeat() {
+    let text = std::fs::read_to_string(dir("small-dory").join("logits.json")).unwrap();
+    let case: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let ids: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
+    for loops in [3, 1] {
+        let want: Vec<Vec<f32>> = serde_json::from_value(case["loops"][loops.to_string()].clone()).unwrap();
+        let mut source = Source::open(dir("small-dory").join("model.gguf"), &setup()).unwrap();
+        if loops != 3 {
+            source.set_loops(loops).unwrap();
+        }
+        let model = source.load().unwrap();
+        close(&model.logits(&ids, 0, ids.len()).to_vec(), &want.concat(), &format!("{loops} loops, whole"));
+        close(&model.logits(&ids, 7, 3).to_vec(), &want[7..10].concat(), &format!("{loops} loops, some"));
+
+        let (mut session, mut at) = (model.session(None), 0);
+        for len in [1, 2, 7, 1, 1, 10, 3, 7] {
+            let got = model.forward(&ids[at..at + len], &mut session).to_vec();
+            at += len;
+            close(&got, &want[at - 1], &format!("{loops} loops, up to {at}"));
+        }
+        assert_eq!((session.len(), session.truncate(17), session.len()), (32, 0, 0));
+        close(&model.forward(&ids, &mut session).to_vec(), &want[31], &format!("{loops} loops, again"));
+    }
+    let mut source = Source::open(dir("small-dory").join("model.gguf"), &setup()).unwrap();
+    assert!(source.set_loops(0).is_err() && source.set_loops(5).is_err());
+    assert!(Source::open(dir("small-mamba"), &setup()).unwrap().set_loops(1).is_err());
+}
+
 /// A GGUF file made from the directory gives the same.
 #[test]
 fn converted_models_are_the_same() {

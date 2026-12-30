@@ -17,6 +17,8 @@ pub struct Request {
     pub method: String,
     /// Without what follows `?`.
     pub path: String,
+    /// What follows `?`, as it came.
+    pub query: String,
     headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     /// Whether the connection goes on after the answer.
@@ -68,9 +70,11 @@ fn reason(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        409 => "Conflict",
         413 => "Content Too Large",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
@@ -296,13 +300,15 @@ fn parse(bytes: &[u8]) -> Got<Option<(Request, usize)>> {
     let named = |h: &httparse::Header| (h.name.to_ascii_lowercase(), text(h.value));
     let headers: Vec<_> = head.headers.iter().map(named).collect();
     let path = head.path.unwrap_or("/");
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let current = head.version == Some(1);
     let close = |(n, v): &(String, String)| {
         n == "connection" && v.split(',').any(|v| v.trim().eq_ignore_ascii_case("close"))
     };
     let request = Request {
         method: head.method.unwrap_or_default().into(),
-        path: path.split('?').next().unwrap_or_default().into(),
+        path: path.into(),
+        query: query.into(),
         keep: current && !headers.iter().any(close),
         headers,
         body: Vec::new(),

@@ -39,7 +39,27 @@ pub(crate) struct DeltaNet {
 #[derive(Clone, Default)]
 pub(crate) struct DeltaState {
     /// The last `kernel - 1` inputs of the convolution, and the matrices of the heads.
-    before: Option<(Tensor, Tensor)>,
+    pub before: Option<(Tensor, Tensor)>,
+    /// The same in the order of `dory/kernels.c`, for the layers that go through it.
+    pub kept: Option<Tensor>,
+}
+
+/// The convolution of layer `i`, which sees each channel alone: the weights `[1, channels]` of each
+/// token, the oldest first.
+pub(crate) fn taps(w: &Weights, i: usize, channels: usize, kernel: usize) -> Result<Vec<Tensor>> {
+    let name = format!("blk.{i}.ssm_conv1d.weight");
+    let conv = w.tensor(&name)?.to_dtype(DType::F32);
+    if conv.shape() != [channels, kernel] {
+        let got = conv.shape();
+        return Err(Error::Format(format!("{name} is {got:?}, expected [{channels}, {kernel}]")));
+    }
+    Ok((0..kernel).map(|t| conv.narrow(1, t, 1).reshape(&[1, channels])).collect())
+}
+
+/// What the convolution gives for the last `t` tokens of `seen`.
+pub(crate) fn convolve(conv: &[Tensor], seen: &Tensor, t: usize) -> Tensor {
+    let each = conv.iter().enumerate().map(|(i, w)| &seen.narrow(0, i, t) * w);
+    each.reduce(|a, b| &a + &b).expect("a convolution sees at least a token")
 }
 
 impl DeltaNet {
@@ -56,16 +76,6 @@ impl DeltaNet {
                 ))),
             }
         };
-        let name = format!("blk.{i}.ssm_conv1d.weight");
-        let conv = w.tensor(&name)?.to_dtype(DType::F32);
-        let channels = c.heads * (2 * c.key + c.value);
-        if conv.shape() != [channels, c.kernel] {
-            let got = conv.shape();
-            return Err(Error::Format(format!(
-                "{name} is {got:?}, expected [{channels}, {}]",
-                c.kernel
-            )));
-        }
         let norm = vector("ssm_norm.weight", c.value)?;
         Ok(DeltaNet {
             qkv: linear("attn_qkv")?,
@@ -73,9 +83,7 @@ impl DeltaNet {
             alpha: linear("ssm_alpha")?,
             beta: linear("ssm_beta")?,
             out: linear("ssm_out")?,
-            conv: (0..c.kernel)
-                .map(|t| conv.narrow(1, t, 1).reshape(&[1, channels]))
-                .collect(),
+            conv: taps(w, i, c.heads * (2 * c.key + c.value), c.kernel)?,
             dt: vector("ssm_dt.bias", c.heads)?,
             a: vector("ssm_a", c.heads)?,
             unit: Tensor::full(1.0 / (c.key as f32).sqrt(), &[c.key], norm.device()),
@@ -93,11 +101,7 @@ impl DeltaNet {
             None => (Tensor::zeros(&[c.kernel - 1, channels], x.device()), None),
         };
         let seen = Tensor::cat(&[&tail, &x], 0);
-        let each = self.conv.iter().enumerate();
-        let mixed = each
-            .map(|(i, w)| &seen.narrow(0, i, t) * w)
-            .reduce(|a, b| &a + &b);
-        let mixed = mixed.expect("a convolution sees at least a token").silu();
+        let mixed = convolve(&self.conv, &seen, t).silu();
 
         // `[heads, time, ...]`, as if the heads were sequences.
         let part = |from: usize, size: usize| {

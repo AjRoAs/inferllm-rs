@@ -255,7 +255,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "forja-nostd"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "hashbrown 0.16.1",
  "libm",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "forja-rs"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "ash",
  "bytemuck",

@@ -1,0 +1,395 @@
+//! The options of the command line. Those of llama.cpp are other names of the ones here, so the rest
+//! of the program knows only one name of each. An option that a command does not use is an error:
+//! ignoring it would give another text without saying so.
+
+use std::collections::BTreeSet;
+
+type Error = Box<dyn std::error::Error>;
+
+/// Commands that write text, those that measure one, and those that load a model.
+const WRITE: &[&str] = &["generate", "chat"];
+const TALK: &[&str] = &["generate", "chat", "serve"];
+const READ: &[&str] = &["perplexity", "imatrix", "gptq", "awq"];
+const TEXT: &[&str] = &["generate", "chat", "margin", "logprobs"];
+const RUN: &[&str] =
+    &["generate", "chat", "serve", "margin", "logprobs", "bench", "perplexity", "imatrix", "gptq", "awq"];
+const ALL: &[&str] = &[];
+
+struct Opt {
+    /// The name in this program, and the others.
+    names: &'static [&'static str],
+    /// Whether a value follows.
+    value: bool,
+    /// Where it is used, [`ALL`] for everywhere.
+    commands: &'static [&'static str],
+}
+
+const fn with(names: &'static [&'static str], commands: &'static [&'static str]) -> Opt {
+    Opt { names, value: true, commands }
+}
+
+const fn flag(names: &'static [&'static str], commands: &'static [&'static str]) -> Opt {
+    Opt { names, value: false, commands }
+}
+
+const OPTIONS: &[Opt] = &[
+    with(&["-m", "--model"], ALL),
+    with(&["--device", "-dev"], ALL),
+    with(&["-ngl", "--gpu-layers", "--n-gpu-layers"], ALL),
+    with(&["--dtype"], ALL),
+    with(&["--quant"], ALL),
+    with(&["--imatrix"], ALL),
+    with(&["-t", "--threads"], ALL),
+    with(&["-p", "--prompt"], &["generate", "chat", "margin", "logprobs", "tokenize", "bench"]),
+    with(
+        &["-f", "--file"],
+        &["generate", "chat", "margin", "logprobs", "tokenize", "perplexity", "imatrix", "gptq", "awq"],
+    ),
+    flag(&["-e", "--escape"], &["generate", "chat", "tokenize"]),
+    flag(&["--no-escape"], &["generate", "chat", "tokenize"]),
+    with(&["-n", "--predict", "--n-predict"], &["generate", "chat", "margin", "logprobs", "bench", "serve"]),
+    with(&["-c", "--ctx", "--ctx-size"], RUN),
+    // Of models with layers that repeat.
+    with(&["--loops"], RUN),
+    with(&["--cache"], &["generate", "chat", "margin", "logprobs", "bench", "serve"]),
+    with(&["-ctk", "--cache-type-k"], &["generate", "chat", "margin", "logprobs", "bench", "serve"]),
+    with(&["-ctv", "--cache-type-v"], &["generate", "chat", "margin", "logprobs", "bench", "serve"]),
+    // Sampling.
+    with(&["--temp", "--temperature"], TALK),
+    with(&["--top-k"], TALK),
+    with(&["--top-p"], TALK),
+    with(&["--min-p"], TALK),
+    with(&["--seed", "-s"], TALK),
+    with(&["--repeat-penalty"], TALK),
+    with(&["--repeat-last-n"], TALK),
+    with(&["--presence-penalty"], TALK),
+    with(&["--frequency-penalty"], TALK),
+    with(&["--samplers"], TALK),
+    with(&["--logit-bias", "-l"], WRITE),
+    flag(&["--ignore-eos"], WRITE),
+    with(&["--grammar"], WRITE),
+    with(&["--grammar-file"], WRITE),
+    with(&["--json-schema", "-j"], WRITE),
+    with(&["--json-schema-file", "-jf"], WRITE),
+    // Conversations.
+    with(&["--system", "-sys", "--system-prompt"], &["chat"]),
+    with(&["--system-file", "-sysf", "--system-prompt-file"], &["chat"]),
+    with(&["--vars", "--chat-template-kwargs"], &["chat", "serve", "template"]),
+    with(&["--chat-template"], &["chat", "serve"]),
+    with(&["--template", "--chat-template-file"], &["chat", "serve", "template"]),
+    with(&["--messages"], &["template"]),
+    flag(&["--no-generation-prompt"], &["template"]),
+    // The server.
+    with(&["--host"], &["serve"]),
+    with(&["--port"], &["serve"]),
+    with(&["--api-key"], &["serve"]),
+    with(&["--api-key-file"], &["serve"]),
+    with(&["--alias", "-a"], &["serve"]),
+    with(&["--models-dir"], &["serve"]),
+    flag(&["--no-webui"], &["serve"]),
+    with(&["--parallel", "-np"], &["serve", "bench"]),
+    // One text.
+    flag(&["--no-display-prompt"], &["generate"]),
+    flag(&["--ids"], &["generate"]),
+    with(&["--draft", "-md", "--model-draft"], &["generate"]),
+    with(&["--draft-tokens", "--draft-max", "--draft-n"], &["generate"]),
+    with(&["--rope-scaling"], TEXT),
+    with(&["--rope-scale"], TEXT),
+    with(&["--rope-orig-ctx", "--yarn-orig-ctx"], TEXT),
+    with(&["--ref"], &["margin", "logprobs"]),
+    with(&["--ref-ids"], &["margin", "logprobs"]),
+    with(&["-k"], &["logprobs"]),
+    // Measuring and quantizing.
+    with(&["-r", "--repetitions"], &["bench"]),
+    with(&["-o", "--output", "--output-file"], &["convert", "imatrix", "gptq", "awq"]),
+    with(&["--chunks", "--samples"], READ),
+    flag(&["--process-output"], &["imatrix"]),
+    with(&["--bits"], &["gptq", "awq"]),
+    with(&["--group"], &["gptq", "awq"]),
+    flag(&["--asym"], &["gptq", "awq"]),
+    flag(&["--sym"], &["gptq", "awq"]),
+    with(&["--order"], &["gptq"]),
+    with(&["--damp"], &["gptq"]),
+];
+
+/// Options of llama.cpp that change how it computes and not what it writes, or ask for what is always
+/// done here. They are taken so that its command lines work, and do nothing.
+const IDLE: &[Opt] = &[
+    with(&["-b", "--batch-size"], ALL),
+    with(&["-ub", "--ubatch-size"], ALL),
+    with(&["-tb", "--threads-batch"], ALL),
+    with(&["--cache-reuse"], ALL),
+    with(&["--numa"], ALL),
+    with(&["--prio"], ALL),
+    with(&["--poll"], ALL),
+    with(&["-lv", "--verbosity", "--log-verbosity"], ALL),
+    flag(&["--jinja"], ALL),
+    flag(&["--mmap"], ALL),
+    flag(&["--no-mmap"], ALL),
+    flag(&["--mlock"], ALL),
+    flag(&["--warmup"], ALL),
+    flag(&["--no-warmup"], ALL),
+    flag(&["--log-disable"], ALL),
+    flag(&["-cb", "--cont-batching"], ALL),
+    flag(&["-cnv", "--conversation"], &["chat"]),
+    flag(&["-no-cnv", "--no-conversation"], &["generate"]),
+    flag(&["--no-context-shift"], ALL),
+    flag(&["--slots"], ALL),
+    flag(&["--simple-io"], ALL),
+    flag(&["--perf"], ALL),
+    flag(&["--no-perf"], ALL),
+    flag(&["-v", "--verbose"], ALL),
+];
+
+/// The names that llama.cpp gives to commands. With them, what is not said is what llama.cpp does:
+/// see [`Args::llama`].
+const COMMANDS: [(&str, &str); 6] = [
+    ("completion", "generate"),
+    ("cli", "chat"),
+    ("server", "serve"),
+    ("llama-completion", "generate"),
+    ("llama-cli", "chat"),
+    ("llama-server", "serve"),
+];
+
+/// The options given, by their names in this program.
+#[derive(Debug)]
+pub struct Args {
+    pub command: String,
+    /// Whether the command has a name of llama.cpp, and so its defaults.
+    pub llama: bool,
+    given: Vec<(&'static str, String)>,
+}
+
+impl Args {
+    /// Reads what follows the name of the program: a command, and options as `--name value` or
+    /// `--name=value`.
+    pub fn parse(all: impl IntoIterator<Item = String>) -> Result<Args, Error> {
+        let mut all = all.into_iter().peekable();
+        let command = all.next().unwrap_or_default();
+        let known = COMMANDS.iter().find(|(name, _)| *name == command);
+        let (command, llama) = known.map_or((command, false), |(_, ours)| (ours.to_string(), true));
+        let mut given = Vec::new();
+        while let Some(arg) = all.next() {
+            let (name, mut value) = match arg.split_once('=') {
+                Some((name, value)) if name.starts_with("--") => (name, Some(value.to_string())),
+                _ => (arg.as_str(), None),
+            };
+            if matches!(name, "-fa" | "--flash-attn") {
+                // Older versions give no value.
+                all.next_if(|v| matches!(v.as_str(), "on" | "off" | "auto"));
+                continue;
+            }
+            let find = |options: &'static [Opt]| options.iter().find(|o| o.names.contains(&name));
+            let (option, idle) = match (find(OPTIONS), find(IDLE)) {
+                (Some(option), _) => (option, false),
+                (None, Some(option)) => (option, true),
+                (None, None) => return Err(format!("unknown option {arg}").into()),
+            };
+            if option.value && value.is_none() {
+                value = Some(all.next().ok_or_else(|| format!("{name} needs a value"))?);
+            } else if !option.value && value.is_some() {
+                return Err(format!("{name} takes no value").into());
+            }
+            if !option.commands.is_empty() && !option.commands.contains(&command.as_str()) {
+                return Err(format!("{command} does not use {name}").into());
+            }
+            if idle {
+                continue;
+            }
+            given.push((option.names[0], value.unwrap_or_default()));
+        }
+        Ok(Args { command, llama, given })
+    }
+
+    /// The value of an option by its name here. Given twice, the last one counts.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        debug_assert!(OPTIONS.iter().any(|o| o.names[0] == name), "{name}");
+        self.given.iter().rev().find(|(n, _)| *n == name).map(|(_, v)| v.as_str())
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
+    /// Every value of an option that can be repeated.
+    pub fn each<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.given.iter().filter(move |(n, _)| *n == name).map(|(_, v)| v.as_str())
+    }
+
+    pub fn number<T: std::str::FromStr>(&self, name: &str) -> Result<Option<T>, Error> {
+        let read = |v: &str| {
+            // Rust also reads `nan` and `inf`.
+            let digits = v.bytes().all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b));
+            let number = v.parse().ok().filter(|_| digits);
+            number.ok_or_else(|| format!("{name} {v}: not a number that it takes").into())
+        };
+        self.get(name).map(read).transpose()
+    }
+
+    /// A text given in the command line, or in the file of another option.
+    pub fn text(&self, name: &str, file: &str) -> Result<Option<String>, Error> {
+        match (self.get(name), self.get(file)) {
+            (Some(_), Some(_)) => Err(format!("{name} and {file} cannot go together").into()),
+            (Some(text), None) => Ok(Some(text.into())),
+            (None, Some(path)) => Ok(Some(std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?)),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// The options that [`forja::Setup::from_args`] reads. `best` gives the id of the best device, for
+    /// `-ngl` without `--device`.
+    pub fn setup(&self, best: impl FnOnce() -> String) -> Result<Vec<String>, Error> {
+        let mut out = Vec::new();
+        for name in ["--dtype", "--quant", "--imatrix"] {
+            out.extend(self.get(name).map(|v| format!("{name}={v}")));
+        }
+        let mut device = self.get("--device").map(devices);
+        if let Some(layers) = self.get("-ngl") {
+            let count = match layers {
+                "all" | "auto" | "-1" => usize::MAX,
+                n => n.parse().map_err(|_| format!("-ngl {n}: a number of layers, all or auto"))?,
+            };
+            if device.as_ref().is_some_and(|d| d.contains(['@', '+', ',', '=']) || d == "auto") {
+                return Err("-ngl and a --device that says how to share the model cannot go together".into());
+            }
+            let whole = device.unwrap_or_else(best);
+            device = Some(match count {
+                // The first one that llama.cpp puts there is the output.
+                _ if whole == "cpu" => whole,
+                0 | 1 => "cpu".into(),
+                // What people write for all of them: 99, 999...
+                99.. => whole,
+                n => format!("{}@{whole}+cpu", n - 1),
+            });
+        }
+        out.extend(device.map(|d| format!("--device={d}")));
+        Ok(out)
+    }
+
+    /// `f16` or `f32`, for keys and values alike.
+    pub fn cache(&self) -> Result<&str, Error> {
+        let names = ["--cache", "-ctk", "-ctv"];
+        let given: BTreeSet<&str> = names.iter().filter_map(|n| self.get(n)).collect();
+        // One of the two alone would leave the other in llama.cpp's default, f16.
+        let half = self.has("-ctk") != self.has("-ctv") && !given.contains("f16");
+        match (given.len(), given.first()) {
+            (0, _) => Ok("f32"),
+            (1, Some(one)) if !half => Ok(one),
+            _ => Err("keys and values are stored in the same type: give -ctk and -ctv alike, or --cache".into()),
+        }
+    }
+}
+
+/// llama.cpp's names of devices as forja's ids: `CUDA0,CUDA1` is `cuda:0+cuda:1`. Its numbers of
+/// Vulkan are not the ones of forja, so `Vulkan0` is left as it is, for forja to refuse.
+fn devices(names: &str) -> String {
+    let one = |name: &str| {
+        let id = [("CUDA", "cuda"), ("ROCm", "hip")].into_iter().find_map(|(theirs, ours)| {
+            let n = name.strip_prefix(theirs)?;
+            (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| format!("{ours}:{n}"))
+        });
+        id.unwrap_or_else(|| if name == "none" { "cpu".into() } else { name.into() })
+    };
+    if names.contains('=') {
+        // Forja's own way to give parts of a program.
+        return names.into();
+    }
+    names.split(',').map(one).collect::<Vec<_>>().join("+")
+}
+
+/// What llama.cpp does with `-e`: `\n`, `\r`, `\t`, `\'`, `\"`, `\\` and `\xHH`. Others stay.
+pub fn unescape(text: &str) -> String {
+    let (mut out, mut rest) = (Vec::with_capacity(text.len()), text.as_bytes());
+    while let Some((&b, after)) = rest.split_first() {
+        let hex = |d: &[u8]| std::str::from_utf8(d).ok().and_then(|d| u8::from_str_radix(d, 16).ok());
+        let (byte, used) = match after {
+            _ if b != b'\\' => (b, 0),
+            [b'n', ..] => (b'\n', 1),
+            [b'r', ..] => (b'\r', 1),
+            [b't', ..] => (b'\t', 1),
+            [c @ (b'\'' | b'"' | b'\\'), ..] => (*c, 1),
+            [b'x', x, y, ..] if x.is_ascii_hexdigit() && y.is_ascii_hexdigit() => {
+                (hex(&[*x, *y]).unwrap_or_default(), 3)
+            }
+            _ => (b, 0),
+        };
+        out.push(byte);
+        rest = &after[used..];
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(line: &str) -> Result<Args, Error> {
+        Args::parse(line.split_whitespace().map(str::to_string))
+    }
+
+    fn device(line: &str) -> Option<String> {
+        let all = args(line).unwrap().setup(|| "gpu:0".into()).ok()?;
+        Some(all.into_iter().find_map(|a| a.strip_prefix("--device=").map(str::to_string)).unwrap_or_default())
+    }
+
+    #[test]
+    fn names_of_llama() {
+        let a = args("server -np 2 --ctx-size=100 -b 512 -fa -fa on --jinja --temp 0.1 --temperature 0.2").unwrap();
+        assert_eq!((a.command.as_str(), a.llama), ("serve", true));
+        assert_eq!((a.get("--parallel"), a.get("-c"), a.get("--temp")), (Some("2"), Some("100"), Some("0.2")));
+        let a = args("generate -n -1 --logit-bias 5+1 -l 6-1").unwrap();
+        assert!(!a.llama);
+        assert_eq!(a.number::<i64>("-n").unwrap(), Some(-1));
+        assert_eq!(a.each("--logit-bias").collect::<Vec<_>>(), ["5+1", "6-1"]);
+        for wrong in ["generate --tempp 1", "generate --port 1", "generate -n", "generate --ids=1", "generate word"] {
+            assert!(args(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn numbers() {
+        assert_eq!(args("generate --temp 1e-1").unwrap().number("--temp").unwrap(), Some(0.1));
+        assert_eq!(args("generate").unwrap().number::<f64>("--temp").unwrap(), None);
+        for wrong in ["nan", "inf", "", "1x"] {
+            assert!(args(&format!("generate --temp={wrong}")).unwrap().number::<f64>("--temp").is_err(), "{wrong}");
+        }
+        assert!(args("serve --port 99999").unwrap().number::<u16>("--port").is_err());
+    }
+
+    /// A name for two options would hide the second.
+    #[test]
+    fn names_are_unique() {
+        let mut seen = BTreeSet::new();
+        for name in OPTIONS.iter().chain(IDLE).flat_map(|o| o.names) {
+            assert!(seen.insert(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn devices_and_caches() {
+        for (line, want) in [
+            ("generate", ""),
+            ("generate -dev CUDA0,CUDA1", "cuda:0+cuda:1"),
+            ("generate --device 20@cuda:0+cpu", "20@cuda:0+cpu"),
+            ("generate -dev none -ngl 99", "cpu"),
+            ("generate -ngl 0", "cpu"),
+            ("generate -ngl 99", "gpu:0"),
+            ("generate -ngl 21 -dev CUDA1", "20@cuda:1+cpu"),
+        ] {
+            assert_eq!(device(line).as_deref(), Some(want), "{line}");
+        }
+        assert_eq!(device("generate -ngl 5 --device auto"), None);
+        let cache = |line: &str| args(line).unwrap().cache().map(str::to_string).ok();
+        assert_eq!(cache("generate").as_deref(), Some("f32"));
+        assert_eq!(cache("generate -ctk f16 -ctv f16").as_deref(), Some("f16"));
+        assert_eq!(cache("generate -ctk f32"), None);
+        assert_eq!(cache("generate -ctk f32 -ctv f16"), None);
+    }
+
+    #[test]
+    fn escapes() {
+        assert_eq!(unescape(r#"a\nb\t\\n\"\x41\xc3\xb1\q\"#), "a\nb\t\\n\"Añ\\q\\");
+        assert_eq!(unescape("ñ"), "ñ");
+    }
+}

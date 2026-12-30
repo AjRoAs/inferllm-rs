@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>inferllm</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body data-view="talk">
+<!-- The photos: a figure for each family of models, and the grain that tells how much a quantization loses. -->
+<svg width="0" height="0" aria-hidden="true" class="defs">
+  <defs>
+    <pattern id="dots-1" width="2.4" height="2.4" patternUnits="userSpaceOnUse" patternTransform="rotate(28)"><rect width="2.4" height="2.4" fill="#fff"/><circle cx="1.2" cy="1.2" r=".42"/></pattern>
+    <pattern id="dots-2" width="3.6" height="3.6" patternUnits="userSpaceOnUse" patternTransform="rotate(28)"><rect width="3.6" height="3.6" fill="#fff"/><circle cx="1.8" cy="1.8" r=".76"/></pattern>
+    <pattern id="dots-3" width="5.2" height="5.2" patternUnits="userSpaceOnUse" patternTransform="rotate(28)"><rect width="5.2" height="5.2" fill="#fff"/><circle cx="2.6" cy="2.6" r="1.29"/></pattern>
+    <pattern id="dots-4" width="7.6" height="7.6" patternUnits="userSpaceOnUse" patternTransform="rotate(28)"><rect width="7.6" height="7.6" fill="#fff"/><circle cx="3.8" cy="3.8" r="2.16"/></pattern>
+    <pattern id="dots-5" width="10.8" height="10.8" patternUnits="userSpaceOnUse" patternTransform="rotate(28)"><rect width="10.8" height="10.8" fill="#fff"/><circle cx="5.4" cy="5.4" r="3.46"/></pattern>
+    <mask id="grain-1" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="70"><rect width="100" height="70" fill="url(#dots-1)"/></mask>
+    <mask id="grain-2" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="70"><rect width="100" height="70" fill="url(#dots-2)"/></mask>
+    <mask id="grain-3" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="70"><rect width="100" height="70" fill="url(#dots-3)"/></mask>
+    <mask id="grain-4" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="70"><rect width="100" height="70" fill="url(#dots-4)"/></mask>
+    <mask id="grain-5" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="70"><rect width="100" height="70" fill="url(#dots-5)"/></mask>
+    <g id="fish"><path d="M18 36C30 12 62 12 76 34L92 20C88 32 88 42 92 54L76 40C62 60 30 60 18 36Z" fill="#1a1516"/><path d="M44 19C56 26 56 46 44 54C36 46 36 28 44 19Z" fill="#6d6462"/><circle cx="29" cy="32" r="3.4" fill="#cfc8c4"/></g>
+    <g id="knot"><path d="M50 8L74 22V48L50 62L26 48V22ZM50 22L38 29V42L50 49L62 42V29Z" fill-rule="evenodd" fill="#1a1516"/><path d="M50 8V22M74 48L62 42M26 48L38 42" stroke="#6d6462" stroke-width="6"/></g>
+    <g id="wind"><path d="M0 22H58C72 22 72 6 60 6M0 52H50" fill="none" stroke="#1a1516" stroke-width="8"/><path d="M0 37H78C94 37 94 58 80 56" fill="none" stroke="#6d6462" stroke-width="8"/></g>
+    <g id="gem"><path d="M28 14H72L90 32L50 66L10 32Z" fill="#1a1516"/><path d="M28 14L38 32L50 66L62 32L72 14L50 14Z" fill="#6d6462"/><path d="M10 32H90" stroke="#cfc8c4" stroke-width="3"/></g>
+    <g id="whale"><path d="M8 40C12 16 56 10 72 32C78 34 84 30 84 18C94 22 96 36 84 44C72 62 22 64 8 40Z" fill="#1a1516"/><path d="M12 46C28 56 52 56 66 48C56 62 24 62 12 46Z" fill="#6d6462"/><circle cx="25" cy="36" r="3" fill="#cfc8c4"/></g>
+    <g id="llama"><path d="M36 70V32L33 6L43 16H52L61 6L59 22L75 30V42H60V70Z" fill="#1a1516"/><path d="M36 48H60V56H36Z" fill="#6d6462"/><circle cx="55" cy="28" r="2.8" fill="#cfc8c4"/></g>
+    <g id="person"><path d="M22 70C22 52 34 46 50 46S78 52 78 70Z" fill="#1a1516"/><circle cx="50" cy="26" r="16" fill="#1a1516"/><path d="M42 44H58V52L50 58L42 52Z" fill="#6d6462"/></g>
+  </defs>
+</svg>
+
+<p id="trouble" role="alert" hidden></p>
+
+<div id="talking">
+  <header>
+    <details id="panel" open>
+      <summary><h1 id="name">Modelos</h1></summary>
+      <form id="access" hidden>
+        <label for="key">Clave del servidor</label>
+        <div class="row"><input id="key" type="password" autocomplete="off" required><button class="primary">Entrar</button></div>
+      </form>
+      <ul id="models" class="rope" aria-label="Tus modelos"></ul>
+      <details class="fold">
+        <summary id="choices">Opciones al cargar</summary>
+        <div class="fields wide">
+          <label>Dispositivo <select id="device"><option value="">El del servidor</option></select></label>
+          <label>Cuantizar
+            <select id="quant">
+              <option value="default">Como el servidor</option>
+              <option value="">No, como está en el archivo</option>
+              <option value="q8_0">8 bits (q8_0)</option>
+              <option value="q4_k,output=q8_0">4 bits, salida en 8 (q4_k)</option>
+              <option value="q4_k">4 bits (q4_k)</option>
+            </select>
+          </label>
+          <label>Contexto <input id="context" type="number" min="0" step="1" placeholder="El del servidor"></label>
+          <label>Vueltas <input id="loops" type="number" min="1" step="1" placeholder="Las del modelo" aria-describedby="loops-help"></label>
+          <p id="loops-help">Las vueltas son para modelos que repiten capas, como Dory 2.0. Con menos, va más rápido.</p>
+        </div>
+      </details>
+    </details>
+    <a id="go" class="button" href="#buscar" hidden>Buscar modelos</a>
+  </header>
+
+  <main>
+    <div id="log" role="log" aria-label="Conversación" tabindex="0"></div>
+    <form id="talk">
+      <div class="context">
+        <div id="gauge" role="meter" aria-label="Contexto usado" aria-valuemin="0" aria-valuenow="0"><div></div></div>
+        <p id="used"></p>
+        <button id="clear" type="button" class="bare" hidden>Empezar de nuevo</button>
+      </div>
+      <div class="write">
+        <textarea id="message" rows="1" aria-label="Mensaje" placeholder="Escribe un mensaje"></textarea>
+        <button id="send" class="primary" disabled>Enviar</button>
+        <button id="stop" type="button" class="primary" hidden>Parar</button>
+      </div>
+      <details class="fold">
+        <summary>Ajustes de la respuesta</summary>
+        <div class="fields">
+          <label for="system">Instrucciones</label>
+          <textarea id="system" rows="2" placeholder="Cómo debe responder"></textarea>
+          <label for="temperature">Temperatura</label>
+          <input id="temperature" type="number" min="0" max="5" step="0.05" placeholder="La del servidor">
+          <label for="top_p">Top-p</label>
+          <input id="top_p" type="number" min="0" max="1" step="0.01" placeholder="El del servidor">
+          <label for="max_tokens">Tokens como máximo</label>
+          <input id="max_tokens" type="number" min="1" step="1" placeholder="Hasta llenar el contexto">
+          <span id="think-row" hidden><input id="think" type="checkbox" checked><label for="think">Pensar antes de responder</label></span>
+        </div>
+      </details>
+    </form>
+  </main>
+</div>
+
+<main id="finder">
+  <header>
+    <h1>Buscar modelos</h1>
+    <a class="button" href="#">Volver a la conversación</a>
+  </header>
+  <form id="search">
+    <input id="text" type="search" aria-label="Buscar en Hugging Face" placeholder="Nombre, autor o autor/modelo" spellcheck="false" autocomplete="off" maxlength="200">
+    <select id="kind" aria-label="Tipo"><option value="model">Modelos</option><option value="adapter">Adaptadores</option></select>
+    <select id="most" aria-label="Tamaño">
+      <option value="">Cualquier tamaño</option>
+      <option value="4900000000">Hasta 4B</option>
+      <option value="15000000000">Hasta 14B</option>
+      <option value="36000000000">Hasta 35B</option>
+    </select>
+    <select id="sort" aria-label="Orden">
+      <option value="downloads">Más descargados</option>
+      <option value="trending">En tendencia</option>
+      <option value="created">Más nuevos</option>
+      <option value="likes">Más gustados</option>
+    </select>
+    <button class="primary">Buscar</button>
+  </form>
+  <ul id="coming" class="rope" aria-label="Descargas" hidden></ul>
+  <div class="hall">
+    <section aria-label="Resultados">
+      <div id="strips"></div>
+      <p id="count" role="status"></p>
+      <div class="row"><button id="more" type="button" hidden>Ver más</button><button id="others" type="button" class="bare" hidden>Mostrarlos</button></div>
+    </section>
+    <aside id="pick" aria-label="Modelo elegido" hidden>
+      <div id="pick-photo" class="print"></div>
+      <h2 id="pick-name"></h2>
+      <p id="pick-about"></p>
+      <label>Archivo <select id="file"></select></label>
+      <label id="card-row">Dispositivo <select id="card"></select></label>
+      <label id="room-row">Contexto <select id="room"></select></label>
+      <div id="bar" role="img"><i></i><i></i></div>
+      <p id="bar-text"></p>
+      <div role="status"><h3 id="verdict"></h3><p id="why"></p></div>
+      <button id="get" type="button" class="primary"></button>
+      <a id="source" target="_blank" rel="noreferrer">Ver en Hugging Face</a>
+    </aside>
+  </div>
+</main>
+</body>
+</html>

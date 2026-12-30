@@ -203,10 +203,10 @@ fn what_cannot_be_done_is_refused() {
     assert_eq!((all[&id].tokens.len(), all[&id].last.as_ref()), (10, Some(&Event::Length)));
 }
 
-/// Qwen3.5, Mamba (whose state cannot go back to an earlier position), Mixtral (MoE), and Hy-MT2.
+/// Qwen3.5, Dory 2.0, Mamba (whose state cannot go back to an earlier position), Mixtral (MoE), and Hy-MT2.
 #[test]
 fn other_kinds_of_layers() {
-    for name in ["small-qwen35", "small-hunyuan", "small-mixtral", "small-mamba"] {
+    for name in ["small-qwen35", "small-hunyuan", "small-mixtral", "small-mamba", "small-dory/model.gguf"] {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
         let source = Source::open(dir, &small::setup()).unwrap();
         let (model, tokenizer) = (source.load().unwrap(), source.tokenizer().unwrap());
@@ -245,7 +245,7 @@ fn other_kinds_of_layers() {
         let more = [&start[..], &first[0].tokens, &text(5, 5)].concat();
         let other = [&start[..60], &text(9, 6)].concat();
         let got = check(&mut batch, &[more, other]);
-        let linear = matches!(name, "small-qwen35" | "small-mamba");
+        let linear = matches!(name, "small-qwen35" | "small-mamba" | "small-dory/model.gguf");
         let kept = if linear { [111, 0] } else { [111, 60] };
         assert_eq!([got[0].cached, got[1].cached], kept, "{name}");
     }

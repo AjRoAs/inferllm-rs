@@ -9,7 +9,8 @@ pub struct TextStream {
     bytes: Vec<u8>,
     /// Text that may be the start of one of `stops`.
     held: String,
-    stopped: bool,
+    /// The one of `stops` that came.
+    word: Option<String>,
 }
 
 impl TextStream {
@@ -21,7 +22,12 @@ impl TextStream {
 
     /// Whether one of the stops has come. Nothing comes out after it.
     pub fn stopped(&self) -> bool {
-        self.stopped
+        self.word.is_some()
+    }
+
+    /// The stop that has come.
+    pub fn word(&self) -> Option<&str> {
+        self.word.as_deref()
     }
 
     /// The text that is certain after these bytes. What is not valid UTF-8 becomes U+FFFD, as
@@ -52,12 +58,13 @@ impl TextStream {
     }
 
     fn pass(&mut self, text: &str) -> String {
-        if self.stopped {
+        if self.stopped() {
             return String::new();
         }
         self.held += text;
-        if let Some(at) = self.stops.iter().filter_map(|s| self.held.find(s.as_str())).min() {
-            self.stopped = true;
+        let found = self.stops.iter().filter_map(|s| Some((self.held.find(s.as_str())?, s)));
+        if let Some((at, word)) = found.min_by_key(|&(at, _)| at) {
+            self.word = Some(word.clone());
             let mut out = std::mem::take(&mut self.held);
             out.truncate(at);
             return out;
@@ -114,6 +121,11 @@ mod tests {
         assert_eq!(all(&["aab"], &[b"a", b"a", b"a", b"b"]).0.concat(), "a");
         assert_eq!(all(&["ñu"], &["xñ".as_bytes(), b"u"]).0, ["x", ""]);
         assert_eq!(all(&["b", "ab"], &[b"xab"]).0, ["x"]);
+        let mut s = TextStream::new(vec!["b".into(), "ab".into()]);
+        s.push(b"x");
+        assert_eq!(s.word(), None);
+        s.push(b"ab");
+        assert_eq!(s.word(), Some("ab"));
         assert_eq!(all(&["", "z"], &[b"xy"]).0, ["xy"]);
     }
 }

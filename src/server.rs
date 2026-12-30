@@ -1,5 +1,7 @@
 //! An HTTP server with the part of OpenAI's API that generates text: `/v1/chat/completions` and
-//! `/v1/completions`, whole or in streaming, and `/v1/models` and `/health`.
+//! `/v1/completions`, whole or in streaming, and `/v1/models` and `/health`. The paths that only
+//! llama.cpp's server has, such as `/completion`, are in [`llama`]; the models that it can load, in
+//! [`manage`], and `/` is a page to talk with the model and to choose it.
 //!
 //! One thread runs the model, on a [`Batch`] of all the texts at once; each connection has another
 //! one, which does the templates, the tokens and the JSON. What a request asks for and this server
@@ -9,16 +11,23 @@
 //! other places are refused, and so are those for another name than this machine's, which is how a
 //! page of outside pretends to be local.
 
-use crate::batch::{Batch, Event, Request as Text};
+mod llama;
+mod manage;
+
+pub use manage::{Loaded, Wish};
+
+use crate::batch::{Batch, Event, Request as Text, Working};
 use crate::grammar::Grammar;
 use crate::http::{Bad, Connection, Request};
-use crate::{Model, Sampler, Template, TextStream, TokenLogprob, Tokenizer};
+use crate::sample::random_seed;
+use crate::{Model, Sampler, Source, Template, TextStream, TokenLogprob, Tokenizer};
 use forja::DType;
 use serde_json::{Map, Value as Json, json};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, TcpListener, TcpStream};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -30,25 +39,48 @@ const MAX_CHOICES: usize = 128;
 const MAX_STOPS: usize = 16;
 /// How often to look whether a client that waits is still there.
 const LOOK: Duration = Duration::from_millis(250);
+/// The page: its paths, their types and what they have.
+const PAGE: [(&str, &str, &str); 3] = [
+    ("/", "text/html; charset=utf-8", include_str!("server/page/index.html")),
+    ("/app.js", "text/javascript; charset=utf-8", include_str!("server/page/app.js")),
+    ("/style.css", "text/css; charset=utf-8", include_str!("server/page/style.css")),
+];
+/// The page runs nothing but its own file, and talks only with this server.
+const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; \
+    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Options {
-    /// The name that `/v1/models` and the answers give.
-    pub name: String,
+    /// The options of [`forja::Setup::from_args`] for the models that do not say others.
+    pub setup: Vec<String>,
+    /// Where the models that clients can load are.
+    pub models: Option<PathBuf>,
+    /// Whether `/` is a page to talk with the model.
+    pub page: bool,
     /// Texts generated at once; the others wait.
     pub parallel: usize,
-    /// Tokens of a text, prompt included.
-    pub context: usize,
+    /// Tokens of a text, prompt included. Without it, all that the model takes.
+    pub context: Option<usize>,
     /// How keys and values are stored.
     pub cache: Option<DType>,
     /// What clients must send as `Authorization: Bearer`.
     pub key: Option<String>,
+    /// Options of a request to generate, for those that do not give them: `temperature`, `n_predict`...
+    pub defaults: Map<String, Json>,
 }
 
-/// A text for the thread of the model.
+/// What the thread of the model is told.
+enum Order {
+    Text(Ticket),
+    Load(Wish),
+    Unload,
+}
+
+/// A text for the model that read its tokens.
 struct Ticket {
     text: Text,
     client: Client,
+    model: Arc<manage::Face>,
 }
 
 /// Where the events of a text go.
@@ -59,20 +91,35 @@ struct Client {
     quit: Arc<AtomicBool>,
 }
 
-struct Server<'a> {
-    tokenizer: &'a Tokenizer,
-    template: Option<&'a Template>,
+/// What lasts as long as the program, whatever model there is.
+struct Host<'a> {
     options: &'a Options,
-    vocabulary: usize,
-    /// Bytes of the longest token.
-    longest: usize,
-    context: usize,
     /// Only this machine can connect.
     local: bool,
     started: u64,
     answers: AtomicU64,
     connections: AtomicUsize,
-    queue: Sender<Ticket>,
+    orders: Sender<Order>,
+    /// The model that the server started with.
+    start: Option<Wish>,
+    state: Mutex<manage::State>,
+    downloads: Arc<Mutex<Vec<Arc<manage::Download>>>>,
+    /// Asking for them takes seconds, so another thread does it the first time that they are needed.
+    devices: Arc<OnceLock<Vec<manage::Known>>>,
+}
+
+/// The server with the model that a request found.
+struct Server<'a> {
+    face: &'a Arc<manage::Face>,
+    tokenizer: &'a Tokenizer,
+    template: Option<&'a Template>,
+    options: &'a Options,
+    vocabulary: usize,
+    longest: usize,
+    context: usize,
+    started: u64,
+    answers: &'a AtomicU64,
+    orders: &'a Sender<Order>,
 }
 
 /// An error for the client: status, message and OpenAI's code.
@@ -82,10 +129,18 @@ impl Refusal {
     fn json(&self) -> Json {
         let kind = match self.0 {
             401 => "authentication_error",
+            501 => "not_supported_error",
             500.. => "server_error",
             _ => "invalid_request_error",
         };
         json!({"error": {"message": self.1, "type": kind, "param": null, "code": self.2}})
+    }
+
+    /// As llama.cpp writes it in its own paths, with the status as code. OpenAI's code is a text.
+    fn numbered(&self) -> Json {
+        let mut body = self.json();
+        body["error"]["code"] = self.0.into();
+        body
     }
 }
 
@@ -97,32 +152,28 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Serves on `listener` until the program ends. Without a template, conversations are refused.
+/// Serves on `listener` until the program ends, first with the model `first`. Without a chat template,
+/// conversations are refused. Fails if the defaults of `options` are not valid.
 ///
-/// The model runs on this thread: call it inside [`forja::Setup::run`] to compute in the type that
-/// the user chose. If it panics the program ends, because nobody would answer the connections.
-pub fn serve(
-    listener: &TcpListener,
-    model: &Model,
-    tokenizer: &Tokenizer,
-    template: Option<&Template>,
-    options: &Options,
-) -> io::Result<()> {
-    let batch = Batch::new(model, tokenizer, options.parallel, options.context, options.cache);
-    let (queue, tickets) = channel();
-    let server = Server {
-        tokenizer,
-        template,
+/// The models run on this thread. If one panics the program ends, because nobody would answer the
+/// connections.
+pub fn serve(listener: &TcpListener, options: &Options, first: Option<Loaded>) -> io::Result<()> {
+    let (orders, inbox) = channel();
+    let host = Host {
         options,
-        vocabulary: model.vocabulary(),
-        longest: tokenizer.longest(),
-        context: batch.context(),
         local: listener.local_addr()?.ip().is_loopback(),
         started: now(),
         answers: AtomicU64::new(0),
         connections: AtomicUsize::new(0),
-        queue,
+        orders,
+        start: first.as_ref().map(|l| l.face.wish.clone()),
+        state: Mutex::new(manage::State { current: first.as_ref().map(|l| l.face.clone()), ..Default::default() }),
+        downloads: Arc::default(),
+        devices: Arc::default(),
     };
+    if let Some(first) = &first {
+        host.defaults_fit(&first.face).map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
+    }
     struct End;
     impl Drop for End {
         fn drop(&mut self) {
@@ -132,7 +183,7 @@ pub fn serve(
         }
     }
     std::thread::scope(|threads| {
-        let server = &server;
+        let host = &host;
         threads.spawn(move || {
             loop {
                 let Ok((stream, _)) = listener.accept() else {
@@ -140,7 +191,7 @@ pub fn serve(
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 };
-                server.connections.fetch_add(1, Relaxed);
+                host.connections.fetch_add(1, Relaxed);
                 let talk = move || {
                     struct Count<'a>(&'a AtomicUsize);
                     impl Drop for Count<'_> {
@@ -148,33 +199,42 @@ pub fn serve(
                             self.0.fetch_sub(1, Relaxed);
                         }
                     }
-                    let _count = Count(&server.connections);
-                    server.talk(stream);
+                    let _count = Count(&host.connections);
+                    host.talk(stream);
                 };
                 if std::thread::Builder::new().spawn_scoped(threads, talk).is_err() {
-                    server.connections.fetch_sub(1, Relaxed);
+                    host.connections.fetch_sub(1, Relaxed);
                 }
             }
         });
         let _end = End;
-        forja::no_grad(|| run(batch, tickets));
+        host.work(&inbox, first);
     });
     Ok(())
 }
 
-/// The thread of the model.
-fn run(mut batch: Batch, tickets: Receiver<Ticket>) {
+/// Runs a model until something else has to be done, which it returns.
+fn run(mut batch: Batch, inbox: &Receiver<Order>, face: &Arc<manage::Face>) -> Option<Order> {
     let mut clients: HashMap<u64, Client> = HashMap::new();
-    loop {
+    let other = 'all: loop {
+        *face.slots.lock().unwrap_or_else(PoisonError::into_inner) = batch.working();
         let first = if batch.is_idle() {
-            match tickets.recv() {
-                Ok(ticket) => Some(ticket),
-                Err(_) => return,
+            match inbox.recv() {
+                Ok(order) => Some(order),
+                Err(_) => break None,
             }
         } else {
             None
         };
-        for Ticket { text, client } in first.into_iter().chain(tickets.try_iter()) {
+        for order in first.into_iter().chain(inbox.try_iter()) {
+            let Ticket { text, client, .. } = match order {
+                Order::Text(ticket) if Arc::ptr_eq(&ticket.model, face) => ticket,
+                Order::Text(ticket) => {
+                    ticket.client.lost();
+                    continue;
+                }
+                other => break 'all Some(other),
+            };
             match batch.submit(text) {
                 Ok(id) => {
                     clients.insert(id, client);
@@ -203,6 +263,15 @@ fn run(mut batch: Batch, tickets: Receiver<Ticket>) {
                 clients.remove(&id);
             }
         }
+    };
+    clients.values().for_each(Client::lost);
+    other
+}
+
+impl Client {
+    /// Says that the model of the text is not there.
+    fn lost(&self) {
+        let _ = self.events.send((self.index, Event::Failed("the model was unloaded".into())));
     }
 }
 
@@ -227,11 +296,8 @@ struct Ask {
     /// Texts for each prompt.
     n: usize,
     max: usize,
-    sampler: [f32; 3],
-    top_k: usize,
-    presence_penalty: f32,
-    frequency_penalty: f32,
-    logit_bias: HashMap<u32, f32>,
+    /// With the seed of the first text.
+    sampler: Sampler,
     /// `Some(k)` when logprobs are requested (`k` top alternatives per token).
     logprobs: Option<usize>,
     grammar: Option<Grammar>,
@@ -250,7 +316,10 @@ struct Choice {
     stream: TextStream,
     text: String,
     cached: usize,
-    tokens: usize,
+    ids: Vec<u32>,
+    /// When its prompt started to be read, and when its first and its last tokens came.
+    started: Option<Instant>,
+    written: Option<(Instant, Instant)>,
     finish: Option<&'static str>,
     quit: Arc<AtomicBool>,
     logprobs: Vec<TokenLogprob>,
@@ -280,6 +349,7 @@ impl Choice {
         let mut new = match event {
             Event::Start { cached } => {
                 self.cached = cached;
+                self.started = Some(Instant::now());
                 String::new()
             }
             Event::Logprob(lp) => {
@@ -287,7 +357,9 @@ impl Choice {
                 return Ok(String::new());
             }
             Event::Token(id) => {
-                self.tokens += 1;
+                self.ids.push(id);
+                let now = Instant::now();
+                self.written = Some((self.written.map_or(now, |(first, _)| first), now));
                 let added = self.stream.push(&tokenizer.bytes(id, false));
                 if let Some(lp) = self.pending_lp.take()
                     && (!self.stream.stopped() || !added.is_empty())
@@ -318,13 +390,121 @@ impl Choice {
     }
 }
 
-impl Server<'_> {
+/// What comes from the thread of the model for a request.
+struct Events {
+    from: Receiver<(usize, Event)>,
+    looked: Instant,
+}
+
+impl Events {
+    /// The next event, `None` when all the texts have ended.
+    fn next(&mut self, all: &[Choice], gone: &dyn Fn() -> bool) -> io::Result<Option<(usize, Event)>> {
+        loop {
+            if all.iter().all(|c| c.finish.is_some()) {
+                return Ok(None);
+            }
+            let event = self.from.recv_timeout(LOOK);
+            if self.looked.elapsed() >= LOOK {
+                self.looked = Instant::now();
+                if gone() {
+                    return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+                }
+            }
+            match event {
+                Ok(event) => return Ok(Some(event)),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Ok(Some((0, Event::Failed("the model stopped".into()))));
+                }
+            }
+        }
+    }
+}
+
+fn refuse(c: &mut Connection, r: &Refusal, headers: &[(&str, &str)], keep: bool) -> io::Result<()> {
+    refuse_with(c, r.0, &r.json(), headers, keep)
+}
+
+fn refuse_with(c: &mut Connection, status: u16, body: &Json, headers: &[(&str, &str)], keep: bool) -> io::Result<()> {
+    let mut headers = headers.to_vec();
+    headers.push(("Content-Type", "application/json"));
+    if status == 401 {
+        headers.push(("WWW-Authenticate", "Bearer"));
+    }
+    c.answer(status, &headers, body.to_string().as_bytes(), keep)
+}
+
+impl Host<'_> {
+    /// The thread of the models: runs the one there is, and changes it.
+    fn work(&self, inbox: &Receiver<Order>, first: Option<Loaded>) {
+        let mut next = first;
+        loop {
+            let order = match next.take() {
+                None => inbox.recv().ok(),
+                Some(Loaded { model, face, setup }) => {
+                    let (parallel, cache) = (self.options.parallel, self.options.cache);
+                    let batch = || Batch::new(&model, &face.tokenizer, parallel, face.context, cache);
+                    let order = setup.run(|| forja::no_grad(|| run(batch(), inbox, &face)));
+                    self.state().current = None;
+                    drop(model);
+                    manage::release(&setup);
+                    order
+                }
+            };
+            match order {
+                None => return,
+                Some(Order::Unload) => {}
+                Some(Order::Text(ticket)) => ticket.client.lost(),
+                Some(Order::Load(wish)) => {
+                    let loaded = self.options.load(&wish).map_err(|e| e.to_string());
+                    let loaded = loaded.and_then(|l| self.defaults_fit(&l.face).map(|_| l));
+                    let mut state = self.state();
+                    state.loading = None;
+                    match loaded {
+                        Ok(loaded) => {
+                            eprintln!("{}: {}", loaded.face.name, loaded.describe());
+                            state.current = Some(loaded.face.clone());
+                            next = Some(loaded);
+                        }
+                        Err(why) => {
+                            eprintln!("{}: {why}", wish.path.display());
+                            state.failed = Some((wish.path, why));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A default that is wrong would be an error in every request.
+    fn defaults_fit(&self, face: &Arc<manage::Face>) -> Result<(), String> {
+        let server = self.server(face);
+        let native = server.native(&self.options.defaults, Vec::new()).map(|_| ());
+        let all = native.and_then(|_| server.ask(br#"{"prompt": [0]}"#, false).map(|_| ()));
+        all.map_err(|Refusal(_, why, _)| format!("the options by default: {why}"))
+    }
+
+    fn server<'a>(&'a self, face: &'a Arc<manage::Face>) -> Server<'a> {
+        Server {
+            face,
+            tokenizer: &face.tokenizer,
+            template: face.template.as_ref(),
+            options: self.options,
+            vocabulary: face.vocabulary,
+            longest: face.longest,
+            context: face.context,
+            started: self.started,
+            answers: &self.answers,
+            orders: &self.orders,
+        }
+    }
+
     fn talk(&self, stream: TcpStream) {
         let Ok(mut connection) = Connection::new(stream) else {
             return;
         };
         if self.connections.load(Relaxed) > MAX_CONNECTIONS {
-            let _ = self.refuse(&mut connection, &Refusal(503, "too many connections".into(), None), &[], false);
+            let _ = refuse(&mut connection, &Refusal(503, "too many connections".into(), None), &[], false);
             return connection.close();
         }
         loop {
@@ -332,7 +512,7 @@ impl Server<'_> {
                 Ok(request) => request,
                 Err(Bad::Gone) => return,
                 Err(Bad::Status(status, why)) => {
-                    let _ = self.refuse(&mut connection, &Refusal(status, why.into(), None), &[], false);
+                    let _ = refuse(&mut connection, &Refusal(status, why.into(), None), &[], false);
                     return connection.close();
                 }
             };
@@ -342,15 +522,6 @@ impl Server<'_> {
                 Err(_) => return,
             }
         }
-    }
-
-    fn refuse(&self, c: &mut Connection, r: &Refusal, headers: &[(&str, &str)], keep: bool) -> io::Result<()> {
-        let mut headers = headers.to_vec();
-        headers.push(("Content-Type", "application/json"));
-        if r.0 == 401 {
-            headers.push(("WWW-Authenticate", "Bearer"));
-        }
-        c.answer(r.0, &headers, r.json().to_string().as_bytes(), keep)
     }
 
     /// Whether the request may come in, by where it comes from.
@@ -374,9 +545,10 @@ impl Server<'_> {
             return true;
         };
         let given = r.header("authorization").and_then(|v| v.split_once(' '));
-        let given = given.filter(|(kind, _)| kind.eq_ignore_ascii_case("bearer"));
+        let given = given.filter(|(kind, _)| kind.eq_ignore_ascii_case("bearer")).map(|(_, given)| given);
+        let other = || r.header("x-api-key").filter(|_| !r.has("authorization"));
         // Takes the same time wherever the first difference is.
-        given.is_some_and(|(_, given)| {
+        given.or_else(other).is_some_and(|given| {
             let (given, key) = (given.trim().as_bytes(), key.as_bytes());
             given.len() == key.len() && given.iter().zip(key).fold(0, |all, (a, b)| all | (a ^ b)) == 0
         })
@@ -384,7 +556,7 @@ impl Server<'_> {
 
     fn answer(&self, c: &mut Connection, r: &Request) -> io::Result<()> {
         if let Err(refusal) = self.check(r) {
-            return self.refuse(c, &refusal, &[], r.keep);
+            return refuse(c, &refusal, &[], r.keep);
         }
         // `check` has seen that the origin is a page of this machine.
         let mut headers = vec![("Cache-Control", "no-store")];
@@ -393,47 +565,116 @@ impl Server<'_> {
         }
         if r.method == "OPTIONS" {
             headers.push(("Access-Control-Allow-Methods", "GET, POST, OPTIONS"));
-            headers.push(("Access-Control-Allow-Headers", "Authorization, Content-Type"));
+            headers.push(("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Api-Key"));
             return c.answer(204, &headers, b"", r.keep);
+        }
+        if let Some((_, kind, text)) = PAGE.iter().find(|(path, ..)| self.options.page && *path == r.path)
+            && r.method == "GET"
+        {
+            headers.extend([("Content-Type", *kind), ("Content-Security-Policy", POLICY)]);
+            headers.extend([("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer")]);
+            return c.answer(200, &headers, text.as_bytes(), r.keep);
         }
         let ok = |c: &mut Connection, body: Json| {
             let headers = [&headers[..], &[("Content-Type", "application/json")]].concat();
             c.answer(200, &headers, body.to_string().as_bytes(), r.keep)
         };
-        let method = if r.path == "/health" || r.path == "/v1/models" { "GET" } else { "POST" };
-        let refusal = match r.path.as_str() {
-            "/health" | "/v1/models" | "/v1/completions" | "/v1/chat/completions" if r.method != method => {
-                Refusal(405, format!("{} takes {method}", r.path), None)
+        // The other names that llama.cpp gives them.
+        let path = match r.path.as_str() {
+            "/v1/health" => "/health",
+            "/chat/completions" => "/v1/chat/completions",
+            "/completions" => "/completion",
+            path => path,
+        };
+        let method = match path {
+            "/health" | "/v1/models" => Some("GET"),
+            "/v1/completions" | "/v1/chat/completions" => Some("POST"),
+            path => llama::method(path).or(manage::method(path)),
+        };
+        let refusal = match path {
+            _ if method.is_some_and(|m| r.method != m) => {
+                Refusal(405, format!("{} takes {}", r.path, method.unwrap_or_default()), None)
             }
             "/health" => return ok(c, json!({"status": "ok"})),
             _ if !self.authorized(r) => {
                 Refusal(401, "the API key is not the one of this server".into(), Some("invalid_api_key"))
             }
             "/v1/models" => {
-                let model = json!({"id": self.options.name, "object": "model", "created": self.started,
-                    "owned_by": "inferllm-rs", "meta": {"n_ctx": self.context, "n_vocab": self.vocabulary}});
-                return ok(c, json!({"object": "list", "data": [model]}));
+                let one = |face: &Arc<manage::Face>| {
+                    json!({"id": face.name, "object": "model", "created": self.started,
+                        "owned_by": "inferllm-rs", "meta": {"n_ctx": face.context, "n_vocab": face.vocabulary}})
+                };
+                let data: Vec<Json> = self.state().current.iter().map(one).collect();
+                return ok(c, json!({"object": "list", "data": data}));
             }
-            "/v1/completions" | "/v1/chat/completions" => {
-                match self.ask(&r.body, r.path == "/v1/chat/completions") {
-                    Ok(ask) => return self.generate(c, r, &headers, ask),
+            _ if manage::method(path).is_some() => match self.manage(path, r) {
+                Ok(body) => return ok(c, body),
+                Err(refusal) => refusal,
+            },
+            _ if method.is_some() => match self.current() {
+                Ok(face) => match self.server(&face).write(c, r, path, &headers) {
+                    Ok(Reply::Sent(end)) => return end,
+                    Ok(Reply::Whole(body)) => return ok(c, body),
                     Err(refusal) => refusal,
-                }
-            }
+                },
+                Err(refusal) => refusal,
+            },
             other => Refusal(404, format!("there is no {other}"), None),
         };
-        self.refuse(c, &refusal, &headers, r.keep)
+        let body = if llama::method(path).is_some() { refusal.numbered() } else { refusal.json() };
+        refuse_with(c, refusal.0, &body, &headers, r.keep)
+    }
+
+    /// The model there is.
+    fn current(&self) -> Result<Arc<manage::Face>, Refusal> {
+        let state = self.state();
+        let why = if state.loading.is_some() { "the model is being loaded" } else { "no model is loaded" };
+        state.current.clone().ok_or_else(|| Refusal(503, why.into(), Some("model_not_loaded")))
+    }
+}
+
+/// What the model gave for a request.
+enum Reply {
+    /// To send.
+    Whole(Json),
+    /// Sent already.
+    Sent(io::Result<()>),
+}
+
+impl Server<'_> {
+    /// Answers what needs a model.
+    fn write(&self, c: &mut Connection, r: &Request, path: &str, headers: &[(&str, &str)]) -> Result<Reply, Refusal> {
+        let chat = path == "/v1/chat/completions";
+        if chat || path == "/v1/completions" {
+            let ask = self.ask(&r.body, chat)?;
+            return Ok(Reply::Sent(self.generate(c, r, headers, ask)));
+        }
+        Ok(match self.llama(path, r)? {
+            llama::Reply::Whole(body) => Reply::Whole(body),
+            llama::Reply::Text(native) => Reply::Sent(self.complete(c, r, headers, *native)),
+        })
+    }
+
+    /// The body of a request to generate, with the defaults of the server for what it does not say.
+    fn body(&self, body: &[u8]) -> Result<Map<String, Json>, Refusal> {
+        let mut body = object(body)?;
+        for (name, value) in &self.options.defaults {
+            let others: &[&str] = match name.as_str() {
+                "n_predict" => &["max_tokens", "max_completion_tokens"],
+                "repeat_penalty" => &["repetition_penalty"],
+                _ => &[],
+            };
+            let given = |n: &str| body.get(n).is_some_and(|v| !v.is_null());
+            if !given(name) && !others.iter().any(|n| given(n)) {
+                body.insert(name.clone(), value.clone());
+            }
+        }
+        Ok(body)
     }
 
     /// Reads the body of a request to generate.
     fn ask(&self, body: &[u8], chat: bool) -> Result<Ask, Refusal> {
-        let body: Json = match serde_json::from_slice(body) {
-            Ok(body) => body,
-            Err(e) => return bad(format!("the body is not JSON: {e}")),
-        };
-        let Some(body) = body.as_object() else {
-            return bad("the body is not an object");
-        };
+        let body = &self.body(body)?;
         let given = |name: &str| body.get(name).filter(|v| !v.is_null());
         unsupported(body, chat)?;
 
@@ -451,25 +692,11 @@ impl Server<'_> {
                 _ => bad(format!("{name} must be a number from {lo} to {hi}")),
             },
         };
-        let flag = |v: Option<&Json>, name: &str| match v {
-            None | Some(Json::Null) => Ok(false),
-            Some(Json::Bool(b)) => Ok(*b),
-            Some(_) => bad(format!("{name} must be true or false")),
-        };
-        let stops = match given("stop") {
-            None => Vec::new(),
-            Some(Json::String(s)) => vec![s.clone()],
-            Some(Json::Array(all)) => {
-                let texts = all.iter().map(|s| s.as_str().map(str::to_string)).collect::<Option<Vec<_>>>();
-                texts.filter(|t| t.len() <= MAX_STOPS).ok_or_else(|| {
-                    Refusal(400, format!("stop must be a text or a list of up to {MAX_STOPS}"), None)
-                })?
-            }
-            Some(_) => return bad("stop must be a text or a list of them"),
-        };
+        let stops = stops(given("stop"))?;
         let seed = match given("seed") {
-            // The keys of every hasher are random.
-            None => std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0),
+            None => random_seed(),
+            // llama.cpp's way to ask for any.
+            Some(v) if v.as_i64() == Some(-1) => random_seed(),
             Some(v) => match v.as_i64().map(|n| n as u64).or(v.as_u64()) {
                 Some(n) => n,
                 None => return bad("seed must be a whole number"),
@@ -497,9 +724,7 @@ impl Server<'_> {
         };
 
         let prompts = if chat {
-            let pass_tools = (!raw_tools.is_empty() && tool_choice != ToolChoice::None)
-                .then_some(raw_tools.as_slice());
-            vec![self.conversation(body, pass_tools)?]
+            vec![self.conversation(body, &raw_tools, &tool_choice)?]
         } else {
             self.prompts(given("prompt"))?
         };
@@ -516,20 +741,28 @@ impl Server<'_> {
         // The new name of the limit in conversations goes first. OpenAI's is 16 for a plain text.
         let max = whole("max_tokens", if chat { usize::MAX } else { 16 }, 1)?;
         let max = if chat { whole("max_completion_tokens", max, 1)? } else { max };
+        // llama.cpp's name, which it reads before the others. -1 is no limit.
+        let max = match given("n_predict") {
+            Some(v) if v.as_i64() == Some(-1) => usize::MAX,
+            _ => whole("n_predict", max, 1)?,
+        };
+        let [temperature, top_p, min_p] = [
+            range("temperature", 0.8, 0.0, 100.0)?,
+            range("top_p", 0.95, 0.0, 1.0)?,
+            range("min_p", 0.05, 0.0, 1.0)?,
+        ];
+        let mut sampler = Sampler::new(temperature, whole("top_k", 40, 0)?, top_p, min_p, seed);
+        sampler.presence_penalty = presence_penalty;
+        sampler.frequency_penalty = frequency_penalty;
+        sampler.logit_bias = logit_bias;
+        sampler.top_logprobs = logprobs;
+        llama::tune(body, &mut sampler, self.context)?;
         Ok(Ask {
             chat,
             prompts,
             n,
             max,
-            sampler: [
-                range("temperature", 0.8, 0.0, 100.0)?,
-                range("top_p", 0.95, 0.0, 1.0)?,
-                range("min_p", 0.05, 0.0, 1.0)?,
-            ],
-            top_k: whole("top_k", 40, 0)?,
-            presence_penalty,
-            frequency_penalty,
-            logit_bias,
+            sampler,
             logprobs,
             grammar,
             tools,
@@ -579,7 +812,14 @@ impl Server<'_> {
         self.fits(text.len() / self.longest)
     }
 
-    fn conversation(&self, body: &Map<String, Json>, tools: Option<&[Json]>) -> Result<Vec<u32>, Refusal> {
+    fn conversation(&self, body: &Map<String, Json>, tools: &[Json], choice: &ToolChoice) -> Result<Vec<u32>, Refusal> {
+        let text = self.written(body, tools, choice)?;
+        self.measure(&text)?;
+        Ok(self.tokenizer.encode_chat(&text))
+    }
+
+    /// The text of a conversation.
+    fn written(&self, body: &Map<String, Json>, tools: &[Json], choice: &ToolChoice) -> Result<String, Refusal> {
         let Some(template) = self.template else {
             return bad("the model has no chat template: use /v1/completions");
         };
@@ -593,13 +833,15 @@ impl Server<'_> {
             Some(Json::Object(vars)) => vars.clone(),
             Some(_) => return bad("chat_template_kwargs must be an object"),
         };
-        if let Some(tools) = tools {
+        if !tools.is_empty() && *choice != ToolChoice::None {
             vars.entry("tools".to_string()).or_insert_with(|| Json::Array(tools.to_vec()));
         }
-        let text = template.render(&Json::Array(messages), &vars, true);
-        let text = text.map_err(|e| Refusal(400, e.to_string(), None))?;
-        self.measure(&text)?;
-        Ok(self.tokenizer.encode_chat(&text))
+        let answer = match body.get("add_generation_prompt") {
+            None | Some(Json::Null) => true,
+            given => flag(given, "add_generation_prompt")?,
+        };
+        let text = template.render(&Json::Array(messages), &vars, answer);
+        text.map_err(|e| Refusal(400, e.to_string(), None))
     }
 
     /// A text, a list of tokens, or a list of either.
@@ -634,24 +876,17 @@ impl Server<'_> {
         }
     }
 
-    fn generate(&self, c: &mut Connection, r: &Request, headers: &[(&str, &str)], ask: Ask) -> io::Result<()> {
-        let (sender, events) = channel();
+    /// Puts the texts of a request in the queue.
+    fn submit(&self, ask: &Ask) -> (Choices, Events) {
+        let (sender, from) = channel();
         let mut choices = Choices(Vec::new());
-        let read: usize = ask.prompts.iter().map(Vec::len).sum();
-        let [temperature, top_p, min_p] = ask.sampler;
         for (p, prompt) in ask.prompts.iter().enumerate() {
             for k in 0..ask.n {
                 let (index, quit) = (p * ask.n + k, Arc::new(AtomicBool::new(false)));
-                let seed = ask.seed.wrapping_add(k as u64);
-                let mut sampler = Sampler::new(temperature, ask.top_k, top_p, min_p, seed);
-                sampler.presence_penalty = ask.presence_penalty;
-                sampler.frequency_penalty = ask.frequency_penalty;
-                sampler.logit_bias = ask.logit_bias.clone();
-                sampler.top_logprobs = ask.logprobs;
                 let text = Text {
                     prompt: prompt.clone(),
                     max: ask.max,
-                    sampler,
+                    sampler: ask.sampler.clone().seeded(ask.seed.wrapping_add(k as u64)),
                     ignore_end: ask.ignore_end,
                     grammar: ask.grammar.clone(),
                 };
@@ -659,7 +894,9 @@ impl Server<'_> {
                     stream: TextStream::new(ask.stops.clone()),
                     text: String::new(),
                     cached: 0,
-                    tokens: 0,
+                    ids: Vec::new(),
+                    started: None,
+                    written: None,
                     finish: None,
                     quit: quit.clone(),
                     logprobs: Vec::new(),
@@ -669,45 +906,27 @@ impl Server<'_> {
                 });
                 let client = Client { index, events: sender.clone(), quit };
                 // It fails only when the program is ending, and then nothing comes back either.
-                let _ = self.queue.send(Ticket { text, client });
+                let _ = self.orders.send(Order::Text(Ticket { text, client, model: self.face.clone() }));
             }
         }
-        drop(sender);
+        (choices, Events { from, looked: Instant::now() })
+    }
 
+    fn generate(&self, c: &mut Connection, r: &Request, headers: &[(&str, &str)], ask: Ask) -> io::Result<()> {
+        let (mut choices, mut events) = self.submit(&ask);
+        let read: usize = ask.prompts.iter().map(Vec::len).sum();
         let number = self.answers.fetch_add(1, Relaxed);
         let (kind, object) = if ask.chat { ("chatcmpl", "chat.completion") } else { ("cmpl", "text_completion") };
         let id = format!("{kind}-{:x}-{number:x}", self.started);
         let created = now();
         let frame = |object: &str, choices: Json| {
-            json!({"id": id, "object": object, "created": created, "model": self.options.name, "choices": choices})
+            json!({"id": id, "object": object, "created": created, "model": self.face.name, "choices": choices})
         };
         let usage = |all: &[Choice]| {
-            let written: usize = all.iter().map(|c| c.tokens).sum();
+            let written: usize = all.iter().map(|c| c.ids.len()).sum();
             let cached: usize = all.iter().step_by(ask.n).map(|c| c.cached).sum();
             json!({"prompt_tokens": read, "completion_tokens": written, "total_tokens": read + written,
                 "prompt_tokens_details": {"cached_tokens": cached}})
-        };
-
-        let mut looked = Instant::now();
-        // The next event, `None` when all the texts have ended.
-        let mut next = |all: &[Choice], gone: &dyn Fn() -> bool| loop {
-            if all.iter().all(|c| c.finish.is_some()) {
-                return Ok(None);
-            }
-            let event = events.recv_timeout(LOOK);
-            if looked.elapsed() >= LOOK {
-                looked = Instant::now();
-                if gone() {
-                    return Err(io::Error::from(io::ErrorKind::BrokenPipe));
-                }
-            }
-            match event {
-                Ok(event) => return Ok(Some(event)),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Ok(Some((0, Event::Failed("the model stopped".into()))));
-                }
-            }
         };
 
         let tools_active = ask.chat && !ask.tools.is_empty() && ask.tool_choice != ToolChoice::None;
@@ -715,14 +934,14 @@ impl Server<'_> {
 
         if !ask.stream {
             let mut failed = None;
-            while let Some((index, event)) = next(&choices.0, &|| c.gone())? {
+            while let Some((index, event)) = events.next(&choices.0, &|| c.gone())? {
                 if let Err(refusal) = choices.0[index].take(event, self.tokenizer) {
                     failed = Some(refusal);
                     break;
                 }
             }
             if let Some(refusal) = failed {
-                return self.refuse(c, &refusal, headers, r.keep);
+                return refuse(c, &refusal, headers, r.keep);
             }
             let choice = |(i, c): (usize, &Choice)| {
                 let logprobs = match ask.logprobs {
@@ -807,7 +1026,7 @@ impl Server<'_> {
                 .collect();
             out.send(&all)?;
         }
-        while let Some((index, event)) = next(&choices.0, &|| out.gone())? {
+        while let Some((index, event)) = events.next(&choices.0, &|| out.gone())? {
             let choice = &mut choices.0[index];
             let before = choice.finish;
             let text = match choice.take(event, self.tokenizer) {
@@ -881,6 +1100,37 @@ impl Server<'_> {
         }
         out.send("data: [DONE]\n\n")?;
         out.end()
+    }
+}
+
+/// The object that a body must be.
+fn object(body: &[u8]) -> Result<Map<String, Json>, Refusal> {
+    match serde_json::from_slice(body) {
+        Ok(Json::Object(body)) => Ok(body),
+        Ok(_) => bad("the body is not an object"),
+        Err(e) => bad(format!("the body is not JSON: {e}")),
+    }
+}
+
+fn flag(v: Option<&Json>, name: &str) -> Result<bool, Refusal> {
+    match v {
+        None | Some(Json::Null) => Ok(false),
+        Some(Json::Bool(b)) => Ok(*b),
+        Some(_) => bad(format!("{name} must be true or false")),
+    }
+}
+
+fn stops(v: Option<&Json>) -> Result<Vec<String>, Refusal> {
+    match v {
+        None => Ok(Vec::new()),
+        Some(Json::String(s)) => Ok(vec![s.clone()]),
+        Some(Json::Array(all)) => {
+            let texts = all.iter().map(|s| s.as_str().map(str::to_string)).collect::<Option<Vec<_>>>();
+            texts
+                .filter(|t| t.len() <= MAX_STOPS)
+                .ok_or_else(|| Refusal(400, format!("stop must be a text or a list of up to {MAX_STOPS}"), None))
+        }
+        Some(_) => bad("stop must be a text or a list of them"),
     }
 }
 
@@ -982,10 +1232,15 @@ fn parse_grammar(body: &Map<String, Json>) -> Result<Option<Grammar>, Refusal> {
     let given = |name: &str| body.get(name).filter(|v| !v.is_null());
     let gbnf = match given("grammar") {
         None => None,
-        Some(Json::String(src)) if !src.trim().is_empty() => {
-            Some(Grammar::gbnf(src).map_err(|e| Refusal(400, e.to_string(), None))?)
-        }
-        Some(_) => return bad("grammar must be a non-empty GBNF string"),
+        Some(Json::String(src)) if src.trim().is_empty() => None,
+        Some(Json::String(src)) => Some(Grammar::gbnf(src).map_err(|e| Refusal(400, e.to_string(), None))?),
+        Some(_) => return bad("grammar must be a GBNF string"),
+    };
+    // llama.cpp's own option, where an empty schema is any object.
+    let schema = match given("json_schema") {
+        None => None,
+        Some(Json::Object(s)) if s.is_empty() => Some(Grammar::json_object()),
+        Some(schema) => Some(Grammar::json_schema(schema).map_err(|e| Refusal(400, e.to_string(), None))?),
     };
     let fmt = match given("response_format") {
         None => None,
@@ -1006,10 +1261,11 @@ fn parse_grammar(body: &Map<String, Json>) -> Result<Option<Grammar>, Refusal> {
         },
         Some(_) => return bad("response_format must be an object"),
     };
-    match (gbnf, fmt) {
-        (Some(_), Some(_)) => bad("cannot combine grammar and response_format"),
-        (Some(g), None) | (None, Some(g)) => Ok(Some(g)),
-        (None, None) => Ok(None),
+    let mut all = [gbnf, schema, fmt].into_iter().flatten();
+    let one = all.next();
+    match all.next() {
+        Some(_) => bad("grammar, json_schema and response_format cannot go together"),
+        None => Ok(one),
     }
 }
 

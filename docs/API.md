@@ -1,0 +1,226 @@
+# API del servidor
+
+`inferllm-rs serve` (o `server`, con los valores por defecto de llama.cpp) habla dos API a la vez: la parte de la de OpenAI que genera texto y la propia de `llama-server`. Las opciones de la línea de comandos están en [CLI.md](CLI.md).
+
+```sh
+inferllm-rs serve -m modelo.gguf --device cuda:0 --parallel 4 -c 8192   # http://127.0.0.1:8080
+```
+
+**Regla general:** lo que una petición pide y el servidor no hace es un error, no una respuesta que parece buena. Los campos que no conoce los ignora sin avisar.
+
+## Rutas
+
+| Ruta | Método | Qué hace |
+|---|---|---|
+| `/v1/chat/completions`, `/chat/completions` | POST | [Conversación](#conversación) |
+| `/v1/completions` | POST | [Texto, forma de OpenAI](#texto-forma-de-openai) |
+| `/completion`, `/completions` | POST | [Texto, forma de llama.cpp](#texto-forma-de-llamacpp) |
+| `/infill` | POST | [Rellenar en medio de un código](#infill) |
+| `/tokenize`, `/detokenize` | POST | [Tokens](#tokens) |
+| `/apply-template` | POST | El texto que la plantilla hace de una conversación, sin generar |
+| `/v1/chat/completions/input_tokens`, `/chat/completions/input_tokens` | POST | Cuántos tokens ocupa una conversación |
+| `/` | GET | [Página web](#página-web) para conversar y gestionar los modelos |
+| `/v1/models` | GET | El modelo cargado, o una lista vacía |
+| `/models` | GET | [Todos los modelos](#modelos) que se pueden cargar, con su estado |
+| `/models/load`, `/models/unload`, `/models/search`, `/models/files`, `/models/download`, `/models/cancel`, `/models/delete` | POST | [Gestionarlos](#modelos) |
+| `/props` | GET | Valores por defecto, plantilla, contexto |
+| `/slots` | GET | Qué hace cada hueco. Con `?fail_on_no_slot=1`, 503 si no queda ninguno libre |
+| `/lora-adapters` | GET | Siempre `[]` |
+| `/health`, `/v1/health` | GET | `{"status": "ok"}`, también sin modelo cargado. Con la página web, lo único que no pide la clave |
+| `/embedding`, `/embeddings`, `/v1/embeddings`, `/rerank`, `/reranking`, `/v1/rerank`, `/v1/reranking`, `/metrics`, `/slots/N` | | 501 |
+
+`/completions` es la ruta de llama.cpp y `/v1/completions` la de OpenAI: no responden lo mismo.
+
+## Acceso
+
+- **Clave:** `Authorization: Bearer CLAVE` o `X-Api-Key: CLAVE`, si el servidor tiene una. `X-Api-Key` solo se mira si no hay `Authorization`.
+- **Navegadores:** solo se admiten páginas de esta máquina o del mismo servidor; las demás reciben 403. Si solo escucha en `127.0.0.1`, también da 403 una petición con otro nombre en `Host`.
+- **Sin HTTPS.** Para salir de la máquina, pon delante un proxy que cifre.
+
+## Página web
+
+En `/`, salvo con `--no-webui`. Conversa con el modelo cargado y gestiona los demás. Viene dentro del programa: no carga nada de internet, y su política de contenido (CSP) no deja ejecutar otro código. La barra sobre el mensaje es el contexto que ocupa la conversación. De Markdown entiende títulos, listas, tablas, código, negrita y cursiva; los enlaces y las imágenes salen como texto. `node tests/page.mjs` comprueba eso y lo que se saca de los nombres de los archivos. La conversación solo está en la página: al recargarla se pierde. Los ajustes se guardan en el navegador, y la clave, hasta cerrar la pestaña.
+
+Con `--models-dir`, en `/#buscar` se buscan y se bajan modelos de Hugging Face. Cada tira es un repositorio y cada foto una cuantización, de 8 a 2 bits: más grano es más pérdida, y las oscuras no caben enteras en el dispositivo elegido. El tamaño de las fotos se estima con el nombre y los parámetros; el del modelo elegido es el exacto, con el contexto aparte si se puede leer del archivo. La página compara eso con la **memoria total** del dispositivo, no con la libre, y deja un margen: es una guía, no una promesa. Lo que no cabe entero se puede cargar repartido, con `cuda:0+cpu` en «Opciones al cargar».
+
+## Modelos
+
+```sh
+inferllm-rs serve --models-dir ~/models --device cuda:0        # sin -m, arranca sin modelo
+curl http://127.0.0.1:8080/models/load -d '{"model": "Qwen3-0.6B-Q8_0.gguf"}'
+```
+
+Hay **uno en memoria a la vez**. Cargar otro saca antes el que hay, porque los dos no cabrían; si el nuevo falla, no queda ninguno. Los textos a medias acaban con el error `the model was unloaded`. El campo `model` de las peticiones de texto se ignora: responde el que esté cargado. Sin modelo, dan 503.
+
+`GET /models` y las rutas `load` y `unload` se llaman como en `llama-server` con varios modelos; las otras son propias. Todas las de POST responden enseguida `{"success": true}` y el trabajo sigue: el resultado se ve en `GET /models`.
+
+| Ruta | Petición |
+|---|---|
+| `/models/load` | `model`, un `id` de `GET /models`. Opcionales: `device` y `quant`, como `--device` y `--quant` (`"quant": ""` es sin cuantizar); `context`, tokens de cada texto (0, todo el del modelo); `loops`, como `--loops`. Lo que no se da es lo del servidor |
+| `/models/unload` | `{}` |
+| `/models/search` | Busca en Hugging Face repositorios con GGUF. Todo es opcional: `search`; `kind`, `model` o `adapter`; `max_parameters`; `sort`, `trending` (por defecto), `downloads`, `likes`, `modified` o `created`; y `cursor`, el `next` de la página anterior. Responde `{"models": [...], "next"}`, de 30 en 30. Cada uno lleva `repo`, `downloads`, `likes`, `modified`, `files` (los nombres de sus GGUF, sin tamaños), `parameters`, `context`, `architecture` y `supported`: si el motor tiene esa arquitectura, o `null` si no se sabe |
+| `/models/files` | `repo`, `autor/nombre` o la dirección de su página en huggingface.co. Responde `{"repo", "files": [{"file", "size", "parts"}], "token_bytes", "problem"}`, solo los GGUF. Lee el principio de uno para dar `token_bytes`, lo que ocupa cada token de contexto en la caché, y `problem`, por qué no lo puede leer el motor. Son `null` si no se sabe o no hay problema |
+| `/models/download` | `repo` y `file`, uno de los anteriores. Un archivo en partes se baja entero |
+| `/models/cancel` | `id` de la descarga. Borra lo que había bajado |
+| `/models/delete` | `model`. **Borra el archivo del disco**, sin papelera. Solo GGUF del directorio, y no el que está cargado |
+
+`GET /models` responde:
+
+| Campo | Qué es |
+|---|---|
+| `data[]` | `id`, `path`, `size`, `deletable`, `adapter` y `status`: `{"value": "loaded"}`, `loading` o `unloaded`, con `failed` y `error` si no se pudo cargar. El cargado lleva `meta`, con `n_ctx`, `n_vocab` y `setup` |
+| `downloads[]` | `id`, `repo`, `file`, `size`, `done` y `error`. Al terminar desaparece y el modelo sale en `data`. Pedir otra vez una que falló la reanuda |
+| `devices[]` | `id`, `name`, `memory` y `free` (bytes, o `null` si no se puede saber sin abrir el dispositivo). Vacío los primeros segundos: buscarlos tarda |
+| `defaults` | `device` y `context` con que se carga si no se dice otra cosa |
+| `directory` | El de `--models-dir`, o `null` |
+
+El directorio se lee sin entrar en subcarpetas, salvo las que tienen un `config.json`, que son modelos de Hugging Face.
+
+- **Descargar usa el `curl` del sistema**, solo por HTTPS desde huggingface.co, hasta 4 a la vez. Comprueba el tamaño y que sea un GGUF, no su hash. Mientras baja se llama `AUTOR--MODELO--ARCHIVO.part`. No hay repositorios que pidan permiso.
+- **Hugging Face limita las peticiones.** Al pasarse, buscar da 502 con `429` en el mensaje: hay que esperar unos minutos.
+- **Los adaptadores LoRA se buscan, se bajan y se borran, pero no se usan:** cargar uno da 400. Con `kind: "adapter"`, `supported` es siempre `false`. Un repositorio de adaptador puede traer también el modelo ya mezclado; ese sí se carga, si la arquitectura vale.
+- **`parameters` lo dice Hugging Face** de uno de los archivos del repositorio, y a veces es el de visión: un modelo de 35B puede salir como de 27M, también al filtrar con `max_parameters`.
+- **Gestionar desde otra máquina pide clave.** Si el servidor escucha fuera de `127.0.0.1` y no tiene `--api-key`, estas rutas de POST dan 403.
+
+## Opciones comunes de generar
+
+Valen en las tres rutas de texto y en `/infill`, salvo lo que diga la columna. Un `null` es como no ponerla. `--temp`, `-n` y otras opciones de `serve` cambian los valores por defecto.
+
+| Campo | Por defecto | Notas |
+|---|---|---|
+| `n_predict` | -1 en las de llama.cpp | Tokens como máximo. -1: hasta llenar el contexto. Va antes que `max_completion_tokens` y `max_tokens`, que también valen |
+| `temperature` | 0.8 | 0 elige siempre el más probable |
+| `top_k` | 40 | 0 lo apaga |
+| `top_p` | 0.95 | 1 lo apaga |
+| `min_p` | 0.05 | 0 lo apaga |
+| `seed` | al azar | -1 también es al azar. Con `n`, cada texto suma 1 |
+| `repeat_penalty` | 1.0 | También `repetition_penalty` |
+| `repeat_last_n` | 64 | Tokens que ven las penalizaciones. 0 las apaga, -1 es todo el contexto |
+| `presence_penalty`, `frequency_penalty` | 0.0 | En las rutas de OpenAI, de -2 a 2 |
+| `samplers` | todos | `["penalties", "top_k", "top_p", "min_p", "temperature"]` o una parte. Otro orden es un error |
+| `logit_bias` | | `{"ID": sesgo}`. Las de llama.cpp admiten también `[[ID o texto, sesgo], ...]` y `false` para prohibir |
+| `stop` | | Un texto o una lista de hasta 16. No sale en la respuesta |
+| `ignore_eos` | `false` | En las de llama.cpp el token de fin no se escribe nunca; en las de OpenAI, se sigue después de él |
+| `grammar` | | Gramática GBNF |
+| `json_schema` | | Esquema JSON. `{}` es cualquier objeto |
+| `response_format` | | `text`, `json_object` o `json_schema`, como en OpenAI |
+| `n` | 1 | Textos por prompt. En las de llama.cpp también `n_cmpl` |
+| `stream` | `false` | Respuesta por partes ([SSE](#streaming)) |
+
+Solo una de `grammar`, `json_schema` y `response_format`. En las rutas de OpenAI, `presence_penalty` y `frequency_penalty` ven solo la respuesta, salvo que se dé `repeat_penalty` o `repeat_last_n`: entonces ven los últimos tokens, prompt incluido, como en llama.cpp.
+
+**Son un error si se activan**, y se aceptan con el valor que las apaga: `mirostat`, `dry_multiplier`, `xtc_probability`, `typical_p`, `top_n_sigma`, `dynatemp_range`, `adaptive_target`, `min_keep`, `n_indent`, `t_max_predict_ms`, `reasoning_budget_tokens`, `grammar_lazy`, `post_sampling_probs` y `lora`.
+
+**Se ignoran**, porque no cambian el texto o no hay nada que hacer: `cache_prompt` (la caché se reutiliza siempre), `id_slot`, `n_keep`, `n_cache_reuse`, `return_progress` y `sse_ping_interval`.
+
+## Conversación
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "messages": [{"role": "user", "content": "Hola"}], "max_tokens": 100}'
+```
+
+Además de las comunes:
+
+| Campo | Notas |
+|---|---|
+| `messages` | Obligatorio. `content` es un texto o una lista de partes `{"type": "text"}`. Imágenes y sonido son un error. `developer` pasa a ser `system` |
+| `max_completion_tokens`, `max_tokens` | Sin ninguno, hasta llenar el contexto |
+| `logprobs`, `top_logprobs` | `true`, y de 0 a 20 alternativas |
+| `tools`, `tool_choice` | Funciones. `none`, `auto`, `required` o `{"type": "function", "function": {"name": ...}}`. Las dos últimas obligan con una gramática |
+| `chat_template_kwargs` | Variables de la plantilla: `{"enable_thinking": false}` |
+| `add_generation_prompt` | `true` por defecto |
+| `stream_options` | `{"include_usage": true}` |
+
+La respuesta es la de OpenAI: `choices[].message.content`, o `tool_calls` con `finish_reason: "tool_calls"`; `finish_reason` `stop` o `length`; y `usage`, con los tokens que ya estaban en la caché en `prompt_tokens_details.cached_tokens`. Con herramientas, un stream manda cada texto entero al terminar.
+
+Si el modelo no trae plantilla, estas peticiones dan 400: usa `--template ARCHIVO` al arrancar.
+
+## Texto, forma de OpenAI
+
+`POST /v1/completions`. `prompt` es un texto, una lista de tokens o una lista de cualquiera de los dos (hasta 128 textos por petición, contando `n`). `max_tokens` es 16 por defecto, como en OpenAI. `logprobs` va de 0 a 5. `echo`, `suffix` y un `best_of` mayor que `n` son un error.
+
+## Texto, forma de llama.cpp
+
+```sh
+curl http://127.0.0.1:8080/completion -d '{"prompt": "La capital de Francia es", "n_predict": 32}'
+```
+
+`prompt` es un texto, una lista que mezcla textos y tokens (un solo prompt), una lista de prompts, o `{"prompt_string": texto}`. Además de las comunes:
+
+| Campo | Notas |
+|---|---|
+| `n_probs`, `logprobs` | Alternativas de cada token, hasta 1000. Salen en `completion_probabilities` |
+| `return_tokens` | Los ids en `tokens`. En un stream van siempre |
+| `timings_per_token` | `timings` en cada parte del stream |
+| `response_fields` | Solo estos campos en la respuesta final: `["content", "generation_settings/n_predict"]` |
+
+`n_predict: 0` lee el prompt y no escribe nada.
+
+La respuesta:
+
+| Campo | Qué es |
+|---|---|
+| `content`, `tokens` | El texto y, si se piden, sus ids |
+| `stop_type` | `eos`, `limit` o `word`; con `word`, cuál en `stopping_word` |
+| `tokens_predicted`, `tokens_evaluated`, `tokens_cached` | Tokens escritos, del prompt y la suma |
+| `truncated` | Si paró por llenar el contexto |
+| `generation_settings` | Las opciones que se usaron, con la semilla |
+| `timings` | `cache_n`, `prompt_n`, `prompt_ms`, `predicted_n`, `predicted_ms` y sus velocidades |
+| `prompt`, `model`, `index`, `has_new_line`, `stop` | |
+| `id_slot` | Siempre -1 |
+
+Con varios textos, la respuesta es una lista.
+
+### `/infill`
+
+Rellena entre `input_prefix` e `input_suffix`, los dos obligatorios. `prompt` se añade tras el prefijo, e `input_extra` es una lista de `{"filename": ..., "text": ...}` con otros archivos. Admite las opciones de `/completion`. Alrededor del cursor lee como mucho 2048 tokens, o medio contexto si es menos; lo que sobra se corta. Si el modelo no tiene tokens para esto (FIM), da 501.
+
+## Tokens
+
+| Ruta | Petición | Respuesta |
+|---|---|---|
+| `/tokenize` | `content`; `add_special` (`false`), `parse_special` (`true`), `with_pieces` (`false`) | `{"tokens": [1, 2]}`, o `[{"id": 1, "piece": "a"}]`. Un trozo que no es UTF-8 sale como lista de bytes |
+| `/detokenize` | `tokens` | `{"content": texto}` |
+| `/apply-template` | Como una conversación | `{"prompt": texto}` |
+| `/v1/chat/completions/input_tokens` | Como una conversación | `{"object": "response.input_tokens", "input_tokens": 12}` |
+
+## Streaming
+
+Con `"stream": true` llegan líneas `data: {...}` separadas por una vacía.
+
+- **OpenAI:** la primera parte de una conversación lleva el `role`, la última el `finish_reason`, y cierra `data: [DONE]`.
+- **llama.cpp:** cada parte lleva `"stop": false`; la última, `"stop": true` con los datos finales y `content` vacío. No hay `[DONE]`.
+
+Un error a mitad llega como `data: {"error": ...}` y corta el stream. Si el cliente cierra la conexión, su texto se cancela.
+
+## Errores
+
+```json
+{"error": {"message": "...", "type": "invalid_request_error", "param": null, "code": null}}
+```
+
+En las rutas de OpenAI `code` es `null` o un texto (`invalid_api_key`, `context_length_exceeded`); en las de llama.cpp, el número del estado.
+
+| Estado | Cuándo |
+|---|---|
+| 400 | Opción inválida o no admitida, prompt que no cabe en el contexto |
+| 401 | Falta la clave o es otra |
+| 403 | Página web de otro sitio, otro nombre en `Host`, o gestionar modelos desde fuera sin clave |
+| 404, 405 | Ruta, modelo o descarga que no existe; método que no es el suyo |
+| 409 | Otro modelo se está cargando, borrar el cargado, descargar lo que ya está |
+| 408, 413, 431 | Petición que tarda más de 30 s en llegar, cuerpo de más de 32 MiB, cabeceras de más de 64 KiB o más de 100 |
+| 500 | Falló al generar |
+| 501 | Ruta de llama.cpp que no está, o `/infill` sin tokens FIM |
+| 502 | Hugging Face o `curl` fallan |
+| 503 | Sin modelo cargado (`model_not_loaded`), más de 512 conexiones, o `fail_on_no_slot` sin huecos |
+
+Las peticiones que no caben en `--parallel` no fallan: esperan su turno.
+
+## Diferencias con llama-server
+
+- La misma semilla no da el mismo texto: el generador de números es otro. Con `temperature: 0` sí se pueden comparar.
+- Con `--models-dir`, `llama-server` carga el modelo que nombra cada petición y puede tener varios. Aquí hay uno, y solo se cambia con `/models/load`.
+- `-c` es el contexto de **cada** texto, no el total que se reparte entre los huecos.
+- `/slots` no da los parámetros de cada texto, `/props` no se puede cambiar y los huecos no se guardan en disco.
+- Donde el README de llama.cpp y su código no coinciden, se sigue el código.

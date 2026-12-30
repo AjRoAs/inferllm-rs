@@ -10,6 +10,7 @@ use forja::{Error, Result};
 use serde_json::{Map, Value as Json};
 
 pub struct Template {
+    source: String,
     jinja: Jinja,
     /// Texts of the special tokens, by the names templates use.
     tokens: Vec<(&'static str, String)>,
@@ -30,7 +31,12 @@ impl Template {
     /// `tokens` are the values of names such as `bos_token`.
     pub fn new(source: &str, tokens: Vec<(&'static str, String)>) -> Result<Template> {
         let jinja = Jinja::new(source).map_err(err)?;
-        Ok(Template { jinja, tokens })
+        Ok(Template { source: source.into(), jinja, tokens })
+    }
+
+    /// The Jinja text.
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
     /// The text of a conversation: a list of objects with `role` and `content`. `extra` adds or

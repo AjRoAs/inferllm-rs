@@ -1,7 +1,7 @@
 //! A conversation: the messages so far, the template that turns them into text and the cache of
 //! what the model has already read.
 
-use crate::{Model, Sampler, Session, Template, Tokenizer, generate};
+use crate::{Grammar, Model, Sampler, Session, Template, Tokenizer, generate_with};
 use forja::{Error, Result};
 use serde_json::{Map, Value as Json, json};
 
@@ -15,6 +15,8 @@ pub struct Chat<'a> {
     pub messages: Vec<Json>,
     /// Variables for the template, such as `enable_thinking`.
     pub vars: Map<String, Json>,
+    /// What every answer has to follow.
+    pub grammar: Option<Grammar>,
 }
 
 /// What one answer took.
@@ -44,6 +46,7 @@ impl<'a> Chat<'a> {
             seen: Vec::new(),
             messages: Vec::new(),
             vars: Map::new(),
+            grammar: None,
         }
     }
 
@@ -88,12 +91,14 @@ impl<'a> Chat<'a> {
         let same = self.seen.iter().zip(&ids).take_while(|(a, b)| a == b);
         let kept = same.count().min(ids.len() - 1);
         let kept = self.session.truncate(kept);
-        let out = generate(
+        let out = generate_with(
             self.model,
             &mut self.session,
             self.tokenizer,
             sampler,
-            &ids[kept..],
+            self.grammar.as_ref(),
+            &ids,
+            kept,
             max.min(context - ids.len()),
             each,
         );

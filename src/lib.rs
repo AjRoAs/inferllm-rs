@@ -6,6 +6,7 @@
 pub mod batch;
 pub mod chat;
 mod delta;
+mod dory;
 pub mod grammar;
 mod http;
 mod jinja;
@@ -41,26 +42,55 @@ pub fn generate(
     sampler: &mut Sampler,
     prompt: &[u32],
     max: usize,
+    each: impl FnMut(u32),
+) -> Vec<u32> {
+    generate_with(model, session, tokenizer, sampler, None, prompt, 0, max, each)
+}
+
+/// [`generate`] after a `text` whose first `read` tokens are in `session` already, and only what
+/// `grammar` takes.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_with(
+    model: &Model,
+    session: &mut Session,
+    tokenizer: &Tokenizer,
+    sampler: &mut Sampler,
+    grammar: Option<&Grammar>,
+    text: &[u32],
+    read: usize,
+    max: usize,
     mut each: impl FnMut(u32),
 ) -> Vec<u32> {
-    let mut out = Vec::new();
-    if max == 0 || prompt.is_empty() {
-        return out;
+    if max == 0 || text.len() <= read {
+        return Vec::new();
     }
+    let mut state = grammar.map(Grammar::state);
+    // The model may have more logits than there are tokens: those have no bytes.
+    let bytes = |id: usize| tokenizer.bytes(id as u32, false);
+    let vocab: Vec<Vec<u8>> = state.iter().flat_map(|_| (0..model.vocabulary()).map(bytes)).collect();
+    let mut tokens = text.to_vec();
     forja::no_grad(|| {
-        let mut logits = model.forward(prompt, session);
+        let mut logits = model.forward(&text[read..], session);
         loop {
-            let id = sampler.sample(&logits.to_vec());
+            let mask = state.as_ref().map(|s| s.allowed_tokens(&vocab, |id| tokenizer.is_end(id)));
+            let seen = sampler.sees(&tokens, text.len());
+            let id = sampler.sample_with(&logits.to_vec(), seen, mask.as_deref()).0;
             if tokenizer.is_end(id) {
                 break;
             }
-            out.push(id);
+            tokens.push(id);
             each(id);
-            if out.len() == max {
+            if let Some(state) = &mut state {
+                state.advance(&vocab[id as usize]);
+                if state.can_finish() && state.first_bytes().is_empty() {
+                    break;
+                }
+            }
+            if tokens.len() - text.len() == max {
                 break;
             }
             logits = model.forward(&[id], session);
         }
     });
-    out
+    tokens.split_off(text.len())
 }

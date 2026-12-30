@@ -1,0 +1,145 @@
+# Línea de comandos
+
+```
+inferllm-rs ORDEN -m MODELO [opciones]
+```
+
+Las opciones van como `--nombre valor` o `--nombre=valor`; repetidas, cuenta la última. **Una opción desconocida, o que la orden no usa, es un error.** `--help`, solo o tras la orden, da un resumen; `--version`, la versión.
+
+## Órdenes
+
+| Orden | Qué hace |
+|---|---|
+| `generate` | Sigue un texto |
+| `chat` | Conversa: un mensaje por línea de la entrada, o solo el de `-p` |
+| `serve` | Servidor HTTP: [API.md](API.md) |
+| `completion`, `cli`, `server` | `generate`, `chat` y `serve` con los valores por defecto de llama.cpp. También `llama-completion`, `llama-cli` y `llama-server` |
+| `template` | El texto que la plantilla hace de `--messages ARCHIVO.json` |
+| `tokenize` | Los tokens de un texto |
+| `bench` | Tokens por segundo, como `llama-bench` |
+| `perplexity`, `imatrix` | Como `llama-perplexity` y `llama-imatrix` |
+| `convert` | Escribe un GGUF, cuantizado o no |
+| `gptq`, `awq` | Calibra un directorio de Hugging Face |
+| `margin`, `logprobs` | Compara con el texto de otro programa |
+
+## Pasar de llama.cpp
+
+Cambia el programa por la orden y deja las opciones:
+
+```sh
+llama-server -m m.gguf -ngl 99 -c 8192 --jinja       # antes
+inferllm-rs server -m m.gguf -ngl 99 -c 8192 --jinja # ahora
+```
+
+Los nombres de llama.cpp cambian lo que pasa cuando algo **no se dice**:
+
+| | `generate`, `chat`, `serve` | `completion`, `cli`, `server` |
+|---|---|---|
+| `--temp` | 0 (el más probable); en `serve`, 0.8 | 0.8 |
+| `--seed` | 1; en `serve`, al azar | al azar |
+| `-n` | 64 en `generate`, 1024 en `chat` | -1, hasta llenar el contexto |
+| `-c` | en `serve`, 8192 | el del modelo |
+| `\n` en `-p` | tal cual, salvo con `-e` | salto de línea, salvo con `--no-escape` |
+| `-f` | el archivo entero | sin su último salto de línea |
+
+Diferencias que quedan:
+
+- **Sin `--device` ni `-ngl` se usa la CPU.** llama.cpp usa la GPU si puede: aquí, `-ngl 99`.
+- `-c` en `server` es de cada texto, no el total entre los huecos. En `cli` limita cada respuesta y guarda sitio, pero la conversación puede crecer hasta el contexto del modelo.
+- `cli -p MENSAJE` responde una vez y termina.
+- `-no-cnv` no vale en `cli`: para seguir un texto está `completion`.
+- La caché es `f32`, no `f16`. `-ctk` y `-ctv` tienen que ser iguales.
+- `--chat-template` toma una plantilla de Jinja, no el nombre de una de llama.cpp.
+- No se leen las variables `LLAMA_ARG_*`, solo `LLAMA_API_KEY`. No hay `-hf`: el modelo tiene que estar en el disco.
+- `Vulkan0` no vale como dispositivo: la numeración es otra. Usa los ids de forja, `gpu:0`.
+
+## Opciones
+
+Entre paréntesis, los otros nombres que valen.
+
+### Modelo y dispositivo (todas las órdenes)
+
+| Opción | Qué hace |
+|---|---|
+| `-m` (`--model`) | Archivo GGUF o directorio de Hugging Face |
+| `--device` (`-dev`) | `cpu`, `gpu:0`, `cuda:0`, `best`, `auto`, `cuda:0+cpu`, `20@cuda:0+cpu`. También `CUDA0`, `CUDA0,CUDA1`, `ROCm0` y `none` |
+| `-ngl` (`--gpu-layers`, `--n-gpu-layers`) | Capas en la GPU, como en llama.cpp, donde la salida cuenta como una. 0 y 1: todo en la CPU. Más de las que hay: todas y la salida, con la tabla de entrada en la CPU. 99 o más, `all`, `auto` o -1: todo en la GPU. Sin `--device`, en el mejor dispositivo |
+| `--dtype` | `f32`, `f16`, `bf16`, `tf32` |
+| `--quant` | Cuantiza al cargar: `q4_k`, `q4_k,output=q8_0` |
+| `--imatrix` | Matriz de importancia para `--quant` |
+| `-t` (`--threads`) | Hilos de la CPU |
+
+### Texto
+
+| Opción | Órdenes | Qué hace |
+|---|---|---|
+| `-p` (`--prompt`) | `generate` `chat` `tokenize` `margin` `logprobs` | El texto. En `bench`, cuántos tokens leer |
+| `-f` (`--file`) | las mismas, `perplexity` `imatrix` `gptq` `awq` | El texto, de un archivo. Va antes que `-p` |
+| `-e` (`--escape`), `--no-escape` | `generate` `chat` `tokenize` | Si `\n`, `\t`, `\xHH`... se interpretan |
+| `-n` (`--predict`, `--n-predict`) | `generate` `chat` `serve` `bench` | Tokens como máximo. -1: hasta llenar el contexto |
+| `-c` (`--ctx-size`, `--ctx`) | casi todas | Contexto. En `serve`, de cada texto; 0 es el del modelo. La memoria se toma según crecen los textos. En `perplexity` y las que calibran, tamaño del trozo (512) |
+| `--loops` | las que cargan un modelo para usarlo | Vueltas de las capas que se repiten (`dory2`), de 1 al máximo del modelo. Sin ella, las del archivo. En los demás modelos es un error |
+| `--cache` | `generate` `chat` `serve` `bench` | `f32` o `f16` (también `-ctk` y `-ctv`, juntas) |
+| `--no-display-prompt`, `--ids` | `generate` | No repite el prompt; escribe los ids en la salida de errores |
+| `--draft` (`-md`, `--model-draft`), `--draft-tokens` (`--draft-max`, `--draft-n`) | `generate` | Modelo pequeño que adelanta tokens, y cuántos (4). No va con gramática, `--repeat-penalty` ni `--repeat-last-n` |
+| `--rope-scaling`, `--rope-scale`, `--rope-orig-ctx` (`--yarn-orig-ctx`) | `generate` `chat` `margin` `logprobs` | `none`, `linear`, `yarn` o `ntk`, el factor y el contexto original |
+
+### Muestreo (`generate`, `chat`, `serve`)
+
+En `serve` son los valores de las peticiones que no los dan. Uno inválido impide arrancar.
+
+| Opción | Por defecto |
+|---|---|
+| `--temp` (`--temperature`) | ver arriba |
+| `--top-k`, `--top-p`, `--min-p` | 40, 0.95, 0.05 |
+| `--seed` (`-s`) | ver arriba. -1: al azar |
+| `--repeat-penalty`, `--repeat-last-n` | 1.0, 64 |
+| `--presence-penalty`, `--frequency-penalty` | 0.0 |
+| `--samplers` | `penalties;top_k;top_p;min_p;temperature`. Se pueden quitar, no cambiar de orden |
+
+Solo en `generate` y `chat`:
+
+| Opción | Qué hace |
+|---|---|
+| `--logit-bias` (`-l`) | `ID+SESGO` o `ID-SESGO`. Se puede repetir |
+| `--ignore-eos` | No escribe nunca el token de fin |
+| `--grammar`, `--grammar-file` | Gramática GBNF |
+| `--json-schema` (`-j`), `--json-schema-file` (`-jf`) | Esquema JSON. `{}` es cualquier objeto |
+
+### Conversación
+
+| Opción | Órdenes | Qué hace |
+|---|---|---|
+| `--system` (`-sys`, `--system-prompt`), `--system-file` (`-sysf`, `--system-prompt-file`) | `chat` | Mensaje de sistema |
+| `--vars` (`--chat-template-kwargs`) | `chat` `serve` `template` | Variables de la plantilla: `'{"enable_thinking": false}'` |
+| `--chat-template` | `chat` `serve` | Plantilla de Jinja en lugar de la del modelo |
+| `--template` (`--chat-template-file`) | `chat` `serve` `template` | Lo mismo, de un archivo |
+| `--messages`, `--no-generation-prompt` | `template` | Lista de mensajes en JSON; sin abrir la respuesta |
+
+### Servidor
+
+| Opción | Por defecto | Qué hace |
+|---|---|---|
+| `--host`, `--port` | `127.0.0.1`, 8080 | Dónde escucha |
+| `--parallel` (`-np`) | 4 | Textos a la vez; el resto espera. En `bench`, cuántos medir |
+| `--api-key`, `--api-key-file` | | Una sola clave. Mejor en `INFERLLM_API_KEY` o `LLAMA_API_KEY`: la línea de comandos la ven otros usuarios de la máquina |
+| `--alias` (`-a`) | nombre del archivo | Nombre del modelo en las respuestas |
+| `--models-dir` | | Carpeta con los modelos que se pueden cargar, descargar y borrar desde la página o la [API](API.md#modelos). Con ella `-m` no hace falta: arranca sin modelo |
+| `--no-webui` | | Sin la página web de `/` |
+
+### Medir y cuantizar
+
+| Opción | Órdenes | Qué hace |
+|---|---|---|
+| `-r` (`--repetitions`) | `bench` | Rondas (3) |
+| `-o` (`--output`, `--output-file`) | `convert` `imatrix` `gptq` `awq` | Dónde escribir |
+| `--chunks` (`--samples`) | `perplexity` `imatrix` `gptq` `awq` | Trozos de texto. -1: todos. En `gptq` y `awq`, 128 |
+| `--process-output` | `imatrix` | Incluye la matriz de salida |
+| `--bits`, `--group`, `--asym`, `--sym` | `gptq` `awq` | 4 bits, grupos de 128; `gptq` es simétrico y `awq` no |
+| `--order`, `--damp` | `gptq` | `groups`, `energy` o `natural`; 0.05 |
+| `--ref`, `--ref-ids` | `margin` `logprobs` | El texto que escribió el otro programa, o sus ids |
+| `-k` | `logprobs` | Alternativas por posición (10) |
+
+### Se aceptan y no hacen nada
+
+Cambian cómo calcula llama.cpp, no lo que escribe, o piden lo que aquí es siempre así: `-b`, `-ub`, `-tb`, `-fa`, `--cache-reuse`, `--numa`, `--prio`, `--poll`, `--jinja`, `--mmap`, `--no-mmap`, `--mlock`, `--warmup`, `--no-warmup`, `-cb`, `--no-context-shift`, `--slots`, `--simple-io`, `--perf`, `--no-perf`, `--log-disable`, `-lv`, `-v`; `-cnv` en `cli` y `-no-cnv` en `completion`.

@@ -11,10 +11,16 @@
 //! with the template of the model, one message per line of the input, or only the one of `-p`.
 //! `--vars` gives the template variables, such as `{"enable_thinking": false}`.
 //!
-//! `inferllm-rs serve -m MODEL [--host 127.0.0.1] [--port 8080] [--parallel 4] [-c 8192]
-//! [--api-key KEY] [--cache f16|f32]`: OpenAI's `/v1/chat/completions` and `/v1/completions`, only
-//! for this machine unless `--host` says otherwise. `-c` is for each text. The key can come in
-//! `INFERLLM_API_KEY`, which other users of the machine do not see.
+//! `inferllm-rs serve -m MODEL|--models-dir DIR [--host 127.0.0.1] [--port 8080] [--parallel 4]
+//! [-c 8192] [--api-key KEY] [--cache f16|f32] [--no-webui]`: a page to talk with the model and to
+//! choose, download and delete those of the directory, OpenAI's `/v1/chat/completions` and `/v1/completions`, and the
+//! API of llama.cpp's server (`/completion`, `/infill`, `/tokenize`, `/props`...), only for this
+//! machine unless `--host` says otherwise. `-c` is for each text. The key can come in
+//! `INFERLLM_API_KEY`, which other users of the machine do not see. `docs/API.md` describes it all.
+//!
+//! `completion`, `cli` and `server` are `generate`, `chat` and `serve` with the defaults of
+//! `llama-completion`, `llama-cli` and `llama-server`, whose options every command takes: see [`args`]
+//! and `docs/CLI.md`.
 //!
 //! `inferllm-rs template -m MODEL|--template FILE --messages FILE.json [--vars JSON]
 //! [--no-generation-prompt]`: the text that the template makes of a list of messages.
@@ -22,6 +28,9 @@
 //! Longer contexts: `--rope-scaling none|linear|yarn|ntk --rope-scale FACTOR [--rope-orig-ctx N]`
 //! in place of what the file says. `ntk` stretches as much as `-c N` positions need, by default the
 //! prompt and `-n`.
+//!
+//! `--loops N`: how many times the layers that repeat run, for a model that has them (`dory2`). More
+//! is slower, and in general better.
 //!
 //! `inferllm-rs tokenize -m MODEL -p TEXT`
 //!
@@ -50,18 +59,30 @@
 //!
 //! `--device cuda:0+cpu` puts on the CPU the layers that the GPU has no memory for.
 
+mod args;
 mod bench;
 
+use args::{Args, unescape};
 use forja::calibrate::{Gptq, Groups, Order};
 use forja::io::Recipe;
 use forja::{DType, Setup};
 use inferllm_rs::quantize::{Method, quantize};
+use inferllm_rs::server::Wish;
 use inferllm_rs::{
-    Chat, Model, RopeScaling, Sampler, Source, Template, TextStream, Tokenizer, generate,
-    generate_speculative, server, text,
+    Chat, Grammar, Model, RopeScaling, Sampler, Source, Template, TextStream, Tokenizer, generate_speculative,
+    generate_with, sample, server, text,
 };
+use serde_json::{Map, Value as Json};
 use std::io::{BufRead, IsTerminal, Write};
 use std::time::Instant;
+
+const COMMANDS: [&str; 13] = [
+    "generate", "chat", "serve", "template", "tokenize", "margin", "logprobs", "bench", "convert", "perplexity",
+    "imatrix", "gptq", "awq",
+];
+const USAGE: &str = "usage: inferllm-rs \
+    generate|chat|serve|template|tokenize|margin|logprobs|bench|convert|perplexity|imatrix|gptq|awq -m MODEL ...\n\
+    or completion|cli|server, the same as the first three with the defaults of llama.cpp";
 
 fn main() {
     if let Err(e) = run() {
@@ -203,54 +224,229 @@ fn chat(
     Ok(())
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let mut setup = Setup::from_args(&mut args)?;
-    let command = args.first().map(String::as_str).unwrap_or("");
-    let flag = |names: &[&str]| {
-        args.iter()
-            .position(|a| names.contains(&a.as_str()))
-            .and_then(|i| args.get(i + 1))
-            .cloned()
+/// The sampler that the options ask for. Greedy without them, and as llama.cpp's for its commands.
+fn sampler(args: &Args, tokenizer: &Tokenizer) -> Result<Sampler, Box<dyn std::error::Error>> {
+    let seed = match args.number::<i64>("--seed")? {
+        None if !args.llama => 1,
+        // The two ways that llama.cpp has to ask for any.
+        None | Some(-1 | 0xffff_ffff) => sample::random_seed(),
+        Some(seed) => seed as u64,
     };
-    let has = |name: &str| args.iter().any(|a| a == name);
-    let vars = match flag(&["--vars"]) {
+    let mut sampler = Sampler::new(
+        args.number("--temp")?.unwrap_or(if args.llama { 0.8 } else { 0.0 }),
+        args.number::<i64>("--top-k")?.unwrap_or(40).max(0) as usize,
+        args.number("--top-p")?.unwrap_or(0.95),
+        args.number("--min-p")?.unwrap_or(0.05),
+        seed,
+    );
+    sampler.presence_penalty = args.number("--presence-penalty")?.unwrap_or(0.0);
+    sampler.frequency_penalty = args.number("--frequency-penalty")?.unwrap_or(0.0);
+    sampler.repeat_penalty = args.number("--repeat-penalty")?.unwrap_or(1.0);
+    if sampler.repeat_penalty.is_nan() || sampler.repeat_penalty <= 0.0 {
+        return Err("--repeat-penalty must be over 0".into());
+    }
+    let last = args.number::<i64>("--repeat-last-n")?;
+    let penalizes = ["--presence-penalty", "--frequency-penalty"].iter().any(|name| args.has(name));
+    if last.is_some() || args.has("--repeat-penalty") || (args.llama && penalizes) {
+        // -1 is the whole text.
+        sampler.last = Some(usize::try_from(last.unwrap_or(64)).unwrap_or(usize::MAX));
+    }
+    for bias in args.each("--logit-bias") {
+        // `15043+1` or `15043-1`.
+        let parts = bias.find(['+', '-']).map(|at| bias.split_at(at));
+        let parts = parts.and_then(|(id, bias)| Some((id.parse::<u32>().ok()?, bias.parse::<f32>().ok()?)));
+        let Some((id, bias)) = parts.filter(|&(id, _)| (id as usize) < tokenizer.vocab_size()) else {
+            return Err(format!("--logit-bias {bias}: write TOKEN+BIAS or TOKEN-BIAS").into());
+        };
+        *sampler.logit_bias.entry(id).or_insert(0.0) += bias;
+    }
+    if args.has("--ignore-eos") {
+        sampler.logit_bias.extend(tokenizer.ends().map(|id| (id, f32::NEG_INFINITY)));
+    }
+    if let Some(names) = args.get("--samplers") {
+        sampler.keep(&names.split(';').collect::<Vec<_>>())?;
+    }
+    Ok(sampler)
+}
+
+/// What the text has to follow.
+fn grammar(args: &Args) -> Result<Option<Grammar>, Box<dyn std::error::Error>> {
+    let gbnf = args.text("--grammar", "--grammar-file")?;
+    let schema = args.text("--json-schema", "--json-schema-file")?;
+    Ok(match (gbnf, schema) {
+        (None, None) => None,
+        (Some(text), None) => Some(Grammar::gbnf(&text)?),
+        (None, Some(text)) => {
+            let schema: Json = serde_json::from_str(&text).map_err(|e| format!("--json-schema: {e}"))?;
+            // For llama.cpp, any object.
+            let empty = schema.as_object().is_some_and(Map::is_empty);
+            Some(if empty { Grammar::json_object() } else { Grammar::json_schema(&schema)? })
+        }
+        (Some(_), Some(_)) => return Err("--grammar and --json-schema cannot go together".into()),
+    })
+}
+
+/// What the server does with the requests that do not say it, by the names of their options.
+fn defaults(args: &Args, vars: Map<String, Json>) -> Result<Map<String, Json>, Box<dyn std::error::Error>> {
+    let mut out = Map::new();
+    for (option, name) in [
+        ("--temp", "temperature"),
+        ("--top-p", "top_p"),
+        ("--min-p", "min_p"),
+        ("--repeat-penalty", "repeat_penalty"),
+        ("--presence-penalty", "presence_penalty"),
+        ("--frequency-penalty", "frequency_penalty"),
+    ] {
+        out.extend(args.number::<f64>(option)?.map(|v| (name.to_string(), v.into())));
+    }
+    for (option, name) in
+        [("--seed", "seed"), ("-n", "n_predict"), ("--repeat-last-n", "repeat_last_n"), ("--top-k", "top_k")]
+    {
+        let value = args.number::<i64>(option)?.map(|v| match name {
+            "top_k" => v.max(0),
+            // Every negative one is "no limit", and the two ways of asking for any seed are one.
+            "n_predict" => v.max(-1),
+            "seed" if v == 0xffff_ffff => -1,
+            _ => v,
+        });
+        out.extend(value.map(|v| (name.to_string(), v.into())));
+    }
+    if let Some(names) = args.get("--samplers") {
+        out.insert("samplers".into(), names.split(';').collect());
+    }
+    if !vars.is_empty() {
+        out.insert("chat_template_kwargs".into(), vars.into());
+    }
+    Ok(out)
+}
+
+fn serve(
+    args: &Args,
+    cache: Option<DType>,
+    vars: Map<String, Json>,
+    template: Option<String>,
+    loops: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let models = args.get("--models-dir").map(std::path::PathBuf::from);
+    if let Some(dir) = models.as_ref().filter(|dir| !dir.is_dir()) {
+        return Err(format!("--models-dir {}: there is no such directory", dir.display()).into());
+    }
+    let own = ["--alias", "--loops", "--template", "--chat-template"].into_iter().find(|name| args.has(name));
+    let first = match (args.get("-m"), own) {
+        (Some(path), _) => {
+            Some(Wish { path: path.into(), name: args.get("--alias").map(str::to_string), loops, template, ..Wish::default() })
+        }
+        (None, _) if models.is_none() => return Err("missing -m MODEL, or --models-dir DIR to choose one later".into()),
+        (None, Some(name)) => return Err(format!("{name} is for the model of -m").into()),
+        (None, None) => None,
+    };
+    let options = server::Options {
+        setup: args.setup(|| forja::Device::best().id())?,
+        models,
+        page: !args.has("--no-webui"),
+        // llama.cpp writes "choose for me" as -1.
+        parallel: args.number::<i64>("--parallel")?.filter(|&n| n != -1).unwrap_or(4).max(1) as usize,
+        context: match args.number::<usize>("-c")? {
+            None if !args.llama => Some(8192),
+            given => given.filter(|&n| n > 0),
+        },
+        cache,
+        key: args
+            .text("--api-key", "--api-key-file")?
+            .map(|key| key.trim().to_string())
+            .or_else(|| ["INFERLLM_API_KEY", "LLAMA_API_KEY"].iter().find_map(|name| std::env::var(name).ok())),
+        defaults: defaults(args, vars)?,
+    };
+    if options.key.as_ref().is_some_and(|key| key.is_empty() || key.contains(char::is_whitespace)) {
+        return Err("the API key must be one, without spaces".into());
+    }
+    let host = args.get("--host").unwrap_or("127.0.0.1");
+    let listener = std::net::TcpListener::bind((host, args.number::<u16>("--port")?.unwrap_or(8080)))?;
+    let address = listener.local_addr()?;
+    let first = first.map(|wish| options.load(&wish)).transpose()?;
+    if !address.ip().is_loopback() && options.key.is_none() {
+        eprintln!("warning: anyone who reaches {address} can use the model: see --api-key");
+    }
+    let about = first.as_ref().map_or("no model yet", |l| l.describe());
+    let page = if options.page { "" } else { "/v1" };
+    eprintln!("{about}, {} texts at once: http://{address}{page}", options.parallel);
+    Ok(server::serve(&listener, &options, first)?)
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    if all.first().is_some_and(|a| a == "--version") {
+        println!("inferllm-rs {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    // Alone or after the command.
+    if all.is_empty() || all.iter().take(2).any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {
+        println!("{USAGE}\n\n{}\ndocs/CLI.md has every option, and the names that llama.cpp gives them.", Setup::HELP);
+        return Ok(());
+    }
+    let args = Args::parse(all)?;
+    let command = args.command.as_str();
+    if !COMMANDS.contains(&command) {
+        return Err(USAGE.into());
+    }
+    if let Some(threads) = args.number::<i64>("-t")?.filter(|&n| n > 0) {
+        // SAFETY: nothing has started another thread yet. The pool of forja reads it when it starts.
+        unsafe { std::env::set_var("RAYON_NUM_THREADS", threads.to_string()) };
+    }
+    let mut setup = Setup::from_args(&mut args.setup(|| forja::Device::best().id())?)?;
+    let flag = |name: &str| args.get(name).map(str::to_string);
+    let has = |name: &str| args.has(name);
+    let vars = match flag("--vars") {
         Some(text) => serde_json::from_str(&text).map_err(|e| format!("--vars: {e}"))?,
         None => serde_json::Map::new(),
     };
     if command == "template" {
-        let template = match flag(&["--template"]) {
+        let template = match flag("--template") {
             Some(file) => Template::new(&std::fs::read_to_string(file)?, Vec::new())?,
             None => {
-                let path = flag(&["-m", "--model"]).ok_or("missing -m or --template")?;
+                let path = flag("-m").ok_or("missing -m or --template")?;
                 Source::open(&path, &setup)?.template()?
             }
         };
-        let file = flag(&["--messages"]).ok_or("missing --messages FILE.json")?;
+        let file = flag("--messages").ok_or("missing --messages FILE.json")?;
         let messages = serde_json::from_str(&std::fs::read_to_string(file)?)?;
         let answer = !has("--no-generation-prompt");
         print!("{}", template.render(&messages, &vars, answer)?);
         return Ok(());
     }
-    let path = flag(&["-m", "--model"]).ok_or("missing -m MODEL, a GGUF file or a directory of Hugging Face")?;
-    let num = |names: &[&str], default: f64| -> Result<f64, Box<dyn std::error::Error>> {
-        Ok(flag(names)
-            .map(|v| v.parse())
-            .transpose()?
-            .unwrap_or(default))
+    // The user's template, or the one of the model.
+    let own = args.text("--chat-template", "--template")?;
+    // llama.cpp also takes the names of its built-in ones.
+    if let Some(text) = own.as_ref().filter(|text| !text.contains("{%") && !text.contains("{{")) {
+        return Err(format!("chat template {text:?}: it must be Jinja, names are not supported").into());
+    }
+    let cache = match args.cache()? {
+        "f32" => None,
+        "f16" => Some(DType::F16),
+        other => return Err(format!("cache type {other}").into()),
     };
-    let cache = match flag(&["--cache"]).as_deref() {
-        None | Some("f32") => None,
-        Some("f16") => Some(DType::F16),
-        Some(other) => return Err(format!("cache type {other}").into()),
+    let loops = args.number::<usize>("--loops")?;
+    if command == "serve" {
+        return serve(&args, cache, vars, own, loops);
+    }
+    let path = flag("-m").ok_or("missing -m MODEL, a GGUF file or a directory of Hugging Face")?;
+    let num = |name: &str, default: f64| -> Result<f64, Box<dyn std::error::Error>> {
+        Ok(args.number(name)?.unwrap_or(default))
     };
     if matches!(command, "gptq" | "awq") && setup.recipe.is_empty() {
         // Half precision weights are read again in every product, and there are many.
         setup.recipe = Recipe::new().float(DType::F32)?;
     }
-    let source = Source::open(&path, &setup)?;
+    let mut source = Source::open(&path, &setup)?;
+    if let Some(loops) = loops {
+        source.set_loops(loops)?;
+    }
+    let template = |source: &Source| match &own {
+        Some(text) => source.template_of(text),
+        None => source.template(),
+    };
     if command == "convert" {
-        let out = flag(&["-o"]).ok_or("missing -o OUT.gguf")?;
+        let out = flag("-o").ok_or("missing -o OUT.gguf")?;
         let summary = source.weights.summary();
         source.save(&out)?;
         for (storage, (tensors, bytes)) in summary {
@@ -260,10 +456,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if command == "bench" {
         let options = bench::Options {
-            prompt: num(&["-p"], 512.0)? as usize,
-            tokens: num(&["-n"], 128.0)? as usize,
-            rounds: num(&["-r"], 3.0)?.max(1.0) as usize,
-            parallel: num(&["--parallel"], 0.0)? as usize,
+            prompt: num("-p", 512.0)? as usize,
+            tokens: num("-n", 128.0)? as usize,
+            rounds: num("-r", 3.0)?.max(1.0) as usize,
+            parallel: num("--parallel", 0.0)? as usize,
             cache,
         };
         println!("{}", setup.describe());
@@ -272,12 +468,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if matches!(command, "perplexity" | "imatrix" | "gptq" | "awq") {
-        let file = flag(&["-f", "--file"]).ok_or("missing -f TEXT.txt")?;
+        let file = flag("-f").ok_or("missing -f TEXT.txt")?;
         let text = std::fs::read_to_string(&file)?;
-        let size = num(&["--ctx"], 512.0)? as usize;
+        let size = num("-c", 512.0)? as usize;
+        if size < 2 {
+            return Err("-c must be 2 or more: it is the size of the chunks".into());
+        }
         let calibrates = matches!(command, "gptq" | "awq");
         let default = if calibrates { 128.0 } else { f64::INFINITY };
-        let most = num(&["--chunks", "--samples"], default)? as usize;
+        // llama.cpp writes "all of them" as -1.
+        let most = Some(num("--chunks", default)?).filter(|&n| n >= 0.0).unwrap_or(f64::INFINITY) as usize;
         let chunks = text::chunks(&source.tokenizer()?, &text, size, most)?;
         let (start, count) = (Instant::now(), chunks.len());
         eprintln!("{}, {count} chunks of {size} tokens", setup.describe());
@@ -300,7 +500,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("perplexity: {:.4} +/- {:.4} ({} tokens)", p.value, p.error, p.tokens);
             return Ok(());
         }
-        let out = flag(&["-o"]).ok_or("missing -o")?;
+        let out = flag("-o").ok_or("missing -o")?;
         if command == "imatrix" {
             let output = has("--process-output");
             let mut matrix =
@@ -311,18 +511,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         let groups = Groups {
-            bits: num(&["--bits"], 4.0)? as usize,
-            size: num(&["--group"], 128.0)?.max(0.0) as usize,
+            bits: num("--bits", 4.0)? as usize,
+            size: num("--group", 128.0)?.max(0.0) as usize,
             symmetric: if command == "gptq" { !has("--asym") } else { has("--sym") },
         };
         let method = if command == "gptq" {
-            let order = match flag(&["--order"]).as_deref() {
+            let order = match flag("--order").as_deref() {
                 None | Some("groups") => Order::Groups,
                 Some("energy") => Order::Energy,
                 Some("natural") => Order::Natural,
                 Some(other) => return Err(format!("--order {other}").into()),
             };
-            let damp = num(&["--damp"], 0.05)?;
+            let damp = num("--damp", 0.05)?;
             Method::Gptq(Gptq { groups, order, damp })
         } else {
             Method::Awq(groups)
@@ -333,36 +533,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("\nwritten to {out}");
         return Ok(());
     }
-    if command == "serve" {
-        let (tokenizer, template) = (source.tokenizer()?, source.template());
-        if let Err(e) = &template {
-            eprintln!("only /v1/completions: {e}");
-        }
-        let parallel = num(&["--parallel"], 4.0)?.max(1.0) as usize;
-        let context = num(&["-c"], 8192.0)? as usize;
-        let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned());
-        let options = server::Options {
-            name: name.map_or("model".into(), |n| n.trim_end_matches(".gguf").to_string()),
-            parallel,
-            context,
-            cache,
-            key: flag(&["--api-key"]).or_else(|| std::env::var("INFERLLM_API_KEY").ok()),
-        };
-        let host = flag(&["--host"]).unwrap_or("127.0.0.1".into());
-        let listener = std::net::TcpListener::bind((host.as_str(), num(&["--port"], 8080.0)? as u16))?;
-        let address = listener.local_addr()?;
-        let model = source.place(&setup, parallel * context, cache)?.load()?;
-        if !address.ip().is_loopback() && options.key.is_none() {
-            eprintln!("warning: anyone who reaches {address} can use the model: see --api-key");
-        }
-        eprintln!("{}, {parallel} texts at once: http://{address}/v1", setup.describe());
-        setup.run(|| server::serve(&listener, &model, &tokenizer, template.as_ref().ok(), &options))?;
-        return Ok(());
-    }
-    let given = match flag(&["-f", "--file"]) {
+    let mut given = match flag("-f") {
         Some(file) => Some(std::fs::read_to_string(file)?),
-        None => flag(&["-p", "--prompt"]),
+        None => flag("-p"),
     };
+    if args.llama && has("-f") {
+        // An editor's last end of line is not of the text.
+        given = given.map(|text| text.strip_suffix('\n').map_or(text.clone(), str::to_string));
+    }
+    let escape = has("-e") || (args.llama && !has("--no-escape"));
+    if escape {
+        given = given.map(|text| unescape(&text));
+    }
     let prompt = match &given {
         None if command == "chat" => "",
         None => return Err("missing -p PROMPT or -f FILE".into()),
@@ -370,49 +552,51 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let tokenizer = source.tokenizer()?;
     let ids = tokenizer.encode(prompt, true);
-    match command {
-        "tokenize" => {
-            for id in ids {
-                println!(
-                    "{id:>7} -> {:?}",
-                    String::from_utf8_lossy(&tokenizer.bytes(id, true))
-                );
-            }
-            return Ok(());
-        }
-        "generate" | "chat" | "margin" | "logprobs" => {}
-        _ => {
-            return Err(
-                "usage: inferllm-rs generate|chat|serve|template|tokenize|margin|logprobs|bench|convert|perplexity|imatrix|gptq|awq -m MODEL ...".into(),
+    if command == "tokenize" {
+        for id in ids {
+            println!(
+                "{id:>7} -> {:?}",
+                String::from_utf8_lossy(&tokenizer.bytes(id, true))
             );
         }
+        return Ok(());
     }
-    let n = num(&["-n"], if command == "chat" { 1024.0 } else { 64.0 })? as usize;
-    let mut sampler = Sampler::new(
-        num(&["--temp"], 0.0)? as f32,
-        num(&["--top-k"], 40.0)? as usize,
-        num(&["--top-p"], 0.95)? as f32,
-        num(&["--min-p"], 0.05)? as f32,
-        num(&["--seed"], 1.0)? as u64,
-    );
+    let context = num("-c", 0.0)? as usize;
+    let limit = if context > 0 { context } else { source.config()?.context };
+    let wanted = match args.number::<i64>("-n")? {
+        Some(n) => n,
+        None if args.llama => -1,
+        None if command == "chat" => 1024,
+        None => 64,
+    };
+    let room = limit.saturating_sub(ids.len());
+    // Without a number, until the context is full. For llama.cpp, never more than that.
+    let n = usize::try_from(wanted).map_or(room, |n| if args.llama { n.min(room) } else { n });
+    if room == 0 && (wanted < 0 || args.llama) {
+        return Err(format!("the prompt has {} tokens and the context is {limit}", ids.len()).into());
+    }
+    let mut sampler = sampler(&args, &tokenizer)?;
+    let grammar = grammar(&args)?;
+    if has("--draft") && (grammar.is_some() || sampler.last.is_some()) {
+        return Err("--draft does not go with a grammar, --repeat-penalty or --repeat-last-n".into());
+    }
 
-    let reference: Option<Vec<u32>> = match flag(&["--ref-ids"]) {
+    let reference: Option<Vec<u32>> = match flag("--ref-ids") {
         Some(ids) => Some(ids.split_whitespace().map(str::parse).collect::<Result<_, _>>()?),
-        None => flag(&["--ref"]).map(|text| tokenizer.encode_raw(&text, false)),
+        None => flag("--ref").map(|text| tokenizer.encode_raw(&text, false)),
     };
     let after = reference.as_ref().map_or(n, Vec::len);
-    let context = num(&["-c"], 0.0)? as usize;
     let t0 = Instant::now();
     let source = source.place(&setup, context.max(ids.len() + after), cache)?;
     let mut model = source.load()?;
     let loaded = t0.elapsed();
-    let factor = num(&["--rope-scale"], 1.0)? as f32;
-    let trained = flag(&["--rope-orig-ctx"]).map(|v| v.parse()).transpose()?;
+    let factor = num("--rope-scale", 1.0)? as f32;
+    let trained = flag("--rope-orig-ctx").map(|v| v.parse()).transpose()?;
     if !(factor.is_finite() && factor >= 1.0) || trained == Some(0) {
         return Err("--rope-scale must be 1 or more, and --rope-orig-ctx positive".into());
     }
-    let length = num(&["-c"], (ids.len() + n) as f64)? as usize;
-    if let Some(kind) = flag(&["--rope-scaling"]) {
+    let length = num("-c", (ids.len() + n) as f64)? as usize;
+    if let Some(kind) = flag("--rope-scaling") {
         model.config.scale_rope(match kind.as_str() {
             "none" => RopeScaling::None,
             "linear" => RopeScaling::Linear(factor),
@@ -434,20 +618,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return setup.run(|| margin(&model, &mut session, &tokenizer, &ids, &ids_after));
     }
     if command == "logprobs" {
-        let k = num(&["-k"], 10.0)? as usize;
+        let k = num("-k", 10.0)? as usize;
         setup.run(|| logprobs(&model, &mut session, &ids, &reference.unwrap_or_default(), k));
         return Ok(());
     }
     if command == "chat" {
-        let template = source.template()?;
+        let template = template(&source)?;
         let mut talk = Chat::new(&model, &tokenizer, &template, session);
         talk.vars = vars;
-        if let Some(system) = flag(&["--system"]) {
-            talk.push("system", &system);
+        talk.grammar = grammar;
+        if let Some(system) = args.text("--system", "--system-file")? {
+            talk.push("system", &if escape { unescape(&system) } else { system });
         }
         return setup.run(|| chat(&mut talk, &tokenizer, &mut sampler, n, given));
     }
-    session.reserve(ids.len() + n);
+    // Without a limit, it grows as it is needed.
+    let reserved = ids.len() + if wanted < 0 { n.min(4096) } else { n };
+    session.reserve(reserved);
     if !has("--no-display-prompt") {
         print!("{prompt}");
         std::io::stdout().flush()?;
@@ -455,13 +642,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut printer = Printer::default();
     let mut first = None;
     let t1 = Instant::now();
-    let (out, spec_stats) = if let Some(draft_path) = flag(&["--draft"]) {
-        let lookahead = num(&["--draft-tokens"], 4.0)?.max(1.0) as usize;
+    let (out, spec_stats) = if let Some(draft_path) = flag("--draft") {
+        let lookahead = num("--draft-tokens", 4.0)?.max(1.0) as usize;
         let draft_source = Source::open(&draft_path, &setup)?
             .place(&setup, context.max(ids.len() + n + lookahead), cache)?;
         let draft = draft_source.load()?;
         let mut draft_session = draft.session(cache);
-        draft_session.reserve(ids.len() + n + lookahead);
+        draft_session.reserve(reserved + lookahead);
         let (out, stats) = setup.run(|| {
             generate_speculative(
                 &model,
@@ -482,7 +669,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         (out, Some(stats))
     } else {
         let out = setup.run(|| {
-            generate(&model, &mut session, &tokenizer, &mut sampler, &ids, n, |id| {
+            generate_with(&model, &mut session, &tokenizer, &mut sampler, grammar.as_ref(), &ids, 0, n, |id| {
                 first.get_or_insert_with(|| t1.elapsed());
                 printer.push(&tokenizer.bytes(id, false));
             })

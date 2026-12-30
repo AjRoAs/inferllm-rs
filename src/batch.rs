@@ -45,6 +45,17 @@ pub enum Event {
     Failed(String),
 }
 
+/// How far a text that has a slot is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Working {
+    pub id: u64,
+    /// Tokens of the prompt.
+    pub prompt: usize,
+    pub generated: usize,
+    /// Tokens that it can still have.
+    pub left: usize,
+}
+
 struct Job {
     id: u64,
     /// The prompt and what has been generated.
@@ -144,6 +155,17 @@ impl<'a> Batch<'a> {
         self.context
     }
 
+    /// What each slot is doing.
+    pub fn working(&self) -> Vec<Option<Working>> {
+        let one = |j: &Job| Working {
+            id: j.id,
+            prompt: j.prompt_len,
+            generated: j.tokens.len() - j.prompt_len,
+            left: j.limit - j.tokens.len(),
+        };
+        self.slots.iter().map(|s| s.job.as_ref().map(one)).collect()
+    }
+
     /// Whether there is nothing to do.
     pub fn is_idle(&self) -> bool {
         self.waiting.is_empty() && self.slots.iter().all(|s| s.job.is_none())
@@ -187,7 +209,7 @@ impl<'a> Batch<'a> {
     /// Whether the model has linear attention or Mamba layers, whose state has no positions: it
     /// does not fit in a pool, so each sequence goes on with its own.
     fn linear(&self) -> bool {
-        self.model.config.delta.is_some() || self.model.config.mamba.is_some()
+        !self.empty.can_rewind()
     }
 
     /// Gives slots to the texts that wait, in order.
@@ -314,8 +336,8 @@ impl<'a> Batch<'a> {
                 let vocab = self.vocab.as_ref().expect("built above");
                 st.allowed_tokens(vocab, |id| !job.ignore_end && self.tokenizer.is_end(id))
             });
-            let generated = &job.tokens[job.prompt_len..];
-            let (id, logprob) = job.sampler.sample_with(row, generated, mask.as_deref());
+            let seen = job.sampler.sees(&job.tokens, job.prompt_len);
+            let (id, logprob) = job.sampler.sample_with(row, seen, mask.as_deref());
             let last = if self.tokenizer.is_end(id) && !job.ignore_end {
                 Some(Event::End)
             } else {

@@ -427,6 +427,46 @@ Qwen2.5-0.5B-Instruct, 4 bits, grupos de 128; GPTQ simétrico con amortiguación
 - **Servidor (`tests/server.rs`, `src/grammar.rs`):** `logprobs` y `top_logprobs` (en `/v1/completions` y `/v1/chat/completions`, con y sin streaming), `presence_penalty`, `frequency_penalty`, `logit_bias`, salida restringida byte a byte (GBNF, `response_format: json_object` y `json_schema`) y `tools` / `tool_choice` (`none`, `auto`, `required`, función concreta, `role: "tool"` y `finish_reason: "tool_calls"`). 10 de 10 pruebas HTTP reales pasan.
 - **Decodificación especulativa (`tests/speculate.rs`, `inferllm-rs generate --draft MODEL [--draft-tokens 4]`):** a `temperature == 0`, secuencia idéntica token a token a `generate` en CPU y CUDA tanto con borrador propio (100 % de aceptación y menos pasos del modelo objetivo) como con un borrador menor de 1 capa con rechazos frecuentes y rebobinado de caché KV. Rechaza limpiamente modelos cuya sesión no puede rebobinar (Mamba / DeltaNet).
 
+## Dory 2.0 (`dory2`)
+
+30 de diciembre de 2026. NVIDIA-Nemotron-Labs-Dory2.0-4B en BF16, contra el pull request 32766 de llama.cpp (commit 9873889, CPU), que es la única referencia que lee este archivo.
+
+- **Modelo pequeño con pesos al azar** (`scripts/gen_small_dory.py`, `tests/small_models.rs`): menos de 1e-4 de diferencia en los logits con el grafo en `f64`, con 1 y 3 vueltas, en CPU y CUDA. llama.cpp, con cachés en `f32`, queda a 1,4e-4 en log-probabilidades de ese mismo grafo.
+- **Modelo real**, 4 vueltas, tres prompts y 52 posiciones, diferencia entre las 10 log-probabilidades más altas (las mayores de -7):
+
+| | Misma elección | Media | Peor |
+|---|---|---|---|
+| BF16 en CPU | 51 de 52 | 0,007 a 0,010 | 0,048 |
+| `--quant q8_0` en CUDA | 51 de 52 | 0,019 a 0,032 | 0,127 |
+
+El segundo prompt solo tiene 4 posiciones, todas seguras (diferencia 0), y no entra en las medias. No se ha comprobado de dónde sale la diferencia en BF16.
+
+**Con los kernels propios** (`src/dory/kernels.c` y WGSL), 30 de diciembre de 2026, `Q8_0`, 15 prompts de 5 a 690 tokens y 48 tokens greedy por prompt, contra `llama-server` en CUDA con cachés en `f32`:
+
+| | Textos iguales | Diferencia de log-probabilidad, mediana | p95 |
+|---|---|---|---|
+| inferllm-rs en CUDA y en Vulkan | 14 de 15 | 0,031 | 0,139 |
+| llama.cpp con sus cachés por defecto | 12 de 15 | 0,029 | 0,130 |
+
+El texto que cambia sale de dos candidatos a 0,04. CUDA y Vulkan dan los mismos 15 textos con kernels distintos.
+
+**Velocidad** en una RTX 5070 Laptop de 8 GB, Windows, mismo archivo `Q8_0` (hecho con `llama-quantize`), 4 vueltas, `-p 512 -n 48 -r 2`, caché `f16` en los dos, por turnos, `llama-bench` del pull request 32766. Mediana de 3 rondas en CUDA y de 2 en Vulkan. **El portátil iba con batería**, con la GPU en su límite de 55 W: valen las proporciones, no las cifras. En tokens por segundo:
+
+| | inferllm-rs, leer | llama.cpp, leer | Proporción | inferllm-rs, generar | llama.cpp, generar | Proporción |
+|---|---|---|---|---|---|---|
+| CUDA, antes de los kernels | 415 | 1216 | 0,34 | 11,5 | 27,1 | 0,42 |
+| CUDA | 1168 | **1281** | 0,91 | 24,1 | 24,3 | 0,99 |
+| Vulkan, antes de los kernels | 149 | 98 | 1,52 | 16,9 | 7,2 | 2,3 |
+| Vulkan | **173** | 86 | 2,0 | **23,5** | 8,2 | 2,9 |
+
+Las filas de «antes» son de otra tanda, con caché `f32`. Con menos vueltas, en CUDA y una sola ronda sin comparar: 2141 y 38,5 con dos, 3202 y 53,2 con una.
+
+- **Qué lo frenaba:** cada token eran unos 3800 lanzamientos, y en Windows cada uno le cuesta a la CPU entre 4 y 18 µs. Ahora son unos 970.
+- **Leer en CUDA:** los productos de matrices son unos 310 de los 430 ms de kernels de un prompt. Usan 23 bits por activación, y llama.cpp redondea más. Es el [límite de los otros modelos](../../forja-rs/docs/TECHO-PROMPTS-CUDA.md): para pasar de ahí hay que bajar esa precisión.
+- **Vulkan:** ese pull request no cambia su backend de Vulkan, y las 56 operaciones GDP de cada token caen a la CPU: el grafo se parte en 114 trozos (`GGML_SCHED_DEBUG=2`). La ventaja puede desaparecer cuando lo añadan.
+- **BF16** carga en esa GPU, pero casi sin sitio para textos: con 100 tokens responde, y con 500 el servidor da un 500 `out of memory` tras 30 a 50 s y sigue en pie. Usa `--quant q8_0`.
+- **Sin medir:** `q4_k` con estos kernels, y nada con el portátil enchufado.
+
 ## Cómo repetirlo
 
 ```sh
@@ -446,6 +486,11 @@ python scripts/compare_server.py target/release/inferllm-rs $M/Qwen3-0.6B-F32.gg
 python scripts/bench_server.py LLAMA_DIR target/release/inferllm-rs $M/Qwen3-0.6B-Q8_0.gguf --device cuda:0 --cache f16 --prompt 100
 python scripts/bench_batch.py LLAMA_DIR target/release/inferllm-rs $M/Qwen3-0.6B-Q8_0.gguf --device cuda:0
 INFERLLM_MODELS=$M cargo test --release -- --ignored     # 24 tokens de cada modelo f32
+# Dory 2.0, con el llama-server del pull request 32766 (-dev none -fa off -ctk f32 -ctv f32 -c 4096) en el puerto 8081
+python scripts/logprob_agreement.py target/release/inferllm-rs $M/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf http://127.0.0.1:8081
+target/release/inferllm-rs bench -m $M/NVIDIA-Nemotron-Labs-Dory2.0-4B-Q8_0.gguf --device cuda:0 --cache f16 --loops 4 -p 512 -n 48 -r 2
+cargo run --release --example profile -- $M/NVIDIA-Nemotron-Labs-Dory2.0-4B-Q8_0.gguf --device cuda:0 512 16    # tiempo por kernel
+python scripts/build_ptx.py CARPETA_DE_NVRTC_12                                      # tras cambiar src/dory/kernels.c
 # Cuantización. W: WikiText-2 raw (huggingface.co/datasets/ggml-org/ci); HF: Qwen/Qwen2.5-0.5B-Instruct
 head -c 2000000 $W/wiki.train.raw > cal.txt
 PYTHON=venv/bin/python scripts/quant_gguf.sh LLAMA_DIR target/release/inferllm-rs $M/Qwen3-0.6B-F32.gguf cal.txt $W/wiki.test.raw OUT
