@@ -756,7 +756,7 @@ impl Server<'_> {
         sampler.frequency_penalty = frequency_penalty;
         sampler.logit_bias = logit_bias;
         sampler.top_logprobs = logprobs;
-        llama::tune(body, &mut sampler, self.context)?;
+        llama::tune(body, &mut sampler, self.context, &self.face.wish.loras)?;
         Ok(Ask {
             chat,
             prompts,

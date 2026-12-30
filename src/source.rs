@@ -12,7 +12,7 @@ use crate::mamba::MambaState;
 use crate::model::{HEAD, Layer, Shares, TABLE};
 use crate::{Config, Model, Template, Tokenizer};
 use forja::io::gguf::{self, Value};
-use forja::io::{Remap, Storage, Weight, Weights};
+use forja::io::{Adapter, Remap, Storage, Weight, Weights};
 use forja::nn::KvCache;
 use forja::placement::Blocks;
 use forja::{DType, Device, Error, Result, Setup, Tensor};
@@ -25,6 +25,14 @@ pub type Metadata = BTreeMap<String, Value>;
 /// The key for the divisors of the rotary frequencies, which GGUF has as a tensor instead.
 pub const ROPE_FACTORS: &str = "rope_freqs";
 const ROPE_FACTORS_TENSOR: &str = "rope_freqs.weight";
+
+/// A LoRA adapter to open with a model: a GGUF file of llama.cpp, or a directory of PEFT.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lora {
+    pub path: PathBuf,
+    /// What multiplies its change, besides the scale that it has: 1 is as it was trained.
+    pub strength: f32,
+}
 
 pub struct Source {
     /// By the names of GGUF, so `--quant output=q8_0` works with both formats.
@@ -361,9 +369,49 @@ impl Source {
     /// Opens a GGUF file, or the directory of a model of Hugging Face or a file of weights in it,
     /// with the device and the types of `setup`.
     pub fn open(path: impl AsRef<Path>, setup: &Setup) -> Result<Source> {
+        Source::open_with(path, setup, &[], false)
+    }
+
+    /// [`Source::open`] with adapters, whose names must be those of the files of the model: PEFT for a directory
+    /// of Hugging Face, llama.cpp for a GGUF model.
+    ///
+    /// They stay beside the weights, which are used as they are stored. With `merge` they are added to them before
+    /// quantizing, as is needed to write the model, and it is an error over GPTQ and AWQ.
+    pub fn open_with(path: impl AsRef<Path>, setup: &Setup, loras: &[Lora], merge: bool) -> Result<Source> {
         let path = path.as_ref();
-        let weights = setup.open(path)?;
+        let mut weights = setup.open(path)?;
+        // What the adapters change of the table of embeddings and of the output matrix.
+        let (mut table, mut head) = (false, false);
+        for lora in loras {
+            let of = |e: Error| {
+                let why = if let Error::Format(why) = e { why } else { e.to_string() };
+                bad(format!("{}: {why}", lora.path.display()))
+            };
+            let adapter = Adapter::open(&lora.path).map_err(of)?;
+            let hugging_face = weights.gguf().is_none();
+            for name in adapter.pairs.keys().chain(adapter.whole.keys()) {
+                if hugging_face == (name.starts_with("blk.") || [TABLE, HEAD].contains(&name.as_str())) {
+                    return Err(of(bad(
+                        "a GGUF model needs an adapter in GGUF, and a directory of Hugging Face one of PEFT: \
+                         convert_lora_to_gguf.py of llama.cpp converts them",
+                    )));
+                }
+                table |= [TABLE, "embed_tokens.weight", "backbone.embeddings.weight"].iter().any(|t| name.ends_with(t));
+                head |= name == HEAD || name.ends_with("lm_head.weight");
+            }
+            weights = match merge {
+                true => weights.lora(&adapter, lora.strength),
+                false => weights.lora_apart(&adapter, lora.strength),
+            }
+            .map_err(of)?;
+        }
+        // PEFT changes only the table, and llama.cpp does not take it.
+        let shared = |weights: &Weights| match table && !weights.contains(HEAD) {
+            true => Err(bad("an adapter of the table of embeddings, which is also the output matrix, is not supported")),
+            false => Ok(()),
+        };
         if let Some(g) = weights.gguf() {
+            shared(&weights)?;
             let metadata = g.metadata.clone();
             return Ok(Source {
                 weights,
@@ -384,9 +432,11 @@ impl Source {
         let mut metadata = config::model_metadata(&config)?;
         let arch = metadata["general.architecture"].as_str().unwrap_or_default().to_string();
         let moe = metadata.contains_key(&format!("{arch}.expert_count"));
-        let tied = config["tie_word_embeddings"] == true && repeats_the_table(path, &arch)?;
+        // If an adapter changes one of the two, they are no longer the same.
+        let tied = config["tie_word_embeddings"] == true && !table && !head && repeats_the_table(path, &arch)?;
         let weights = weights.remap(names(tied, &arch, moe)?)?;
         check(&weights, &config, &arch)?;
+        shared(&weights)?;
         let optional = |name: &str| {
             let path = dir.join(name);
             if path.is_file() {

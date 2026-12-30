@@ -121,9 +121,9 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 
 ## Fase 5: LoRA
 
-1. En forja: leer adaptadores en GGUF y de PEFT, y fundirlos al cargar. Ya está en su [PENDIENTE](../../forja-rs/docs/PENDIENTE.md).
-2. Aquí: `--lora`, `--lora-scaled` y `/lora-adapters`, con los nombres de llama.cpp.
-3. En forja: LoRA sin fundir dentro de `Weight`, para un adaptador distinto en cada petición, como vLLM.
+1. Hecho en forja: leer adaptadores en GGUF y de PEFT, fundirlos o dejarlos aparte del peso.
+2. Hecho aquí: `--lora`, `--lora-scaled` y `/lora-adapters` en GET, con los nombres de llama.cpp.
+3. Falta: cambiar la fuerza en marcha (POST de `/lora-adapters`) y un adaptador distinto en cada petición, como vLLM.
 4. aLoRA, y los adaptadores internos de `graniteswitch`.
 
 Sobre GPTQ y AWQ, fundir es un error; sin fundir, sí se puede.
@@ -165,7 +165,7 @@ Las imágenes y el audio son entrada no fiable: límite de bytes, de píxeles y 
 | Pieza | Fase | Estado en forja |
 |---|---|---|
 | `route` con sigmoide, sesgo y las variantes raras | 3 | Pendiente, apuntado |
-| Leer, fundir y aplicar LoRA | 5 | Pendiente, apuntado |
+| Leer, fundir y aplicar LoRA | 5 | Hecho |
 | Redimensionar como Pillow; mel y fbank | 9 | Pendiente, apuntado; hay código en `view-rs` y `transcribe-rs` |
 | Atención MLA con su caché | 7 | No está |
 | Mamba 2 | 7 | No está; Mamba 1 sí |

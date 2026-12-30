@@ -3,7 +3,8 @@
 mod small;
 
 use inferllm_rs::server::{Options, Wish, serve};
-use inferllm_rs::{Sampler, Source, Tokenizer, generate};
+use forja::{Device, Rng, Tensor, io};
+use inferllm_rs::{Lora, Sampler, Source, Tokenizer, generate};
 use serde_json::{Value as Json, json};
 use small::{Dir, setup, write};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -27,6 +28,26 @@ fn start(name: &'static str, parallel: usize, key: Option<&str>) -> (SocketAddr,
 }
 
 fn start_with(name: &'static str, parallel: usize, key: Option<&str>, defaults: Json) -> (SocketAddr, Want) {
+    start_all(name, parallel, key, defaults, None)
+}
+
+/// A PEFT adapter of one matrix for the model that is in `dir`.
+fn adapter(dir: &Dir, strength: f32) -> Vec<Lora> {
+    let path = dir.0.join("adapter");
+    std::fs::create_dir_all(&path).unwrap();
+    let (mut rng, cpu) = (Rng::new(4), Device::cpu());
+    let mut half = |n: &str, shape: &[usize]| {
+        (format!("base_model.model.model.layers.1.mlp.down_proj.lora_{n}.weight"), Tensor::randn(shape, &mut rng, &cpu))
+    };
+    let tensors = [half("A", &[2, 128]), half("B", &[64, 2])].into();
+    io::save(path.join("adapter_model.safetensors"), &tensors).unwrap();
+    let config = json!({"peft_type": "LORA", "r": 2, "lora_alpha": 2, "target_modules": ["down_proj"]});
+    std::fs::write(path.join("adapter_config.json"), config.to_string()).unwrap();
+    vec![Lora { path, strength }]
+}
+
+/// With an adapter of that strength, if any.
+fn start_all(name: &'static str, parallel: usize, key: Option<&str>, defaults: Json, lora: Option<f32>) -> (SocketAddr, Want) {
     let defaults = defaults.as_object().unwrap().clone();
     let key = key.map(str::to_string);
     let (address, where_) = channel();
@@ -37,6 +58,7 @@ fn start_with(name: &'static str, parallel: usize, key: Option<&str>, defaults: 
             path: dir.0.clone(),
             name: Some("small".into()),
             template: Some(TEMPLATE.into()),
+            loras: lora.map_or(Vec::new(), |strength| adapter(&dir, strength)),
             ..Wish::default()
         };
         let options = Options { setup: device(), parallel, context: Some(512), key, defaults, ..Options::default() };
@@ -49,7 +71,8 @@ fn start_with(name: &'static str, parallel: usize, key: Option<&str>, defaults: 
     let address = where_.recv().unwrap();
     let dir = Dir::new(&format!("{name}-alone"));
     write(&dir, 2);
-    let source = Source::open(&dir.0, &setup()).unwrap();
+    let loras = lora.map_or(Vec::new(), |strength| adapter(&dir, strength));
+    let source = Source::open_with(&dir.0, &setup(), &loras, false).unwrap();
     let (model, tokenizer): (_, Tokenizer) = (source.load().unwrap(), source.tokenizer().unwrap());
     let want = move |prompt: &str, max: usize| {
         let ids = tokenizer.encode(prompt, true);
@@ -763,6 +786,27 @@ fn completions_of_llama() {
         let answer = ask(wrong.clone());
         assert_eq!(answer.status, 400, "{wrong}: {}", answer.body);
         assert_eq!(answer.json()["error"]["code"], 400);
+    }
+}
+
+/// Every text has the adapters that the server started with, and asking for others is an error.
+#[test]
+fn adapters() {
+    let (address, want) = start_all("adapters", 2, None, json!({}), Some(0.5));
+    let (_, plain) = start("no-adapters", 1, None);
+    assert_ne!(want("hello", 20), plain("hello", 20));
+    let all = send(address, &request("GET", "/lora-adapters", "", "")).json();
+    assert_eq!((all.as_array().unwrap().len(), &all[0]["id"], &all[0]["scale"]), (1, &json!(0), &json!(0.5)));
+    let ask = |lora: Json| {
+        post(address, "/completion", json!({"prompt": "hello", "n_predict": 20, "temperature": 0, "lora": lora}))
+    };
+    for same in [json!(null), json!([]), json!([{"id": 0, "scale": 0.5}])] {
+        let answer = ask(same.clone()).json();
+        assert_eq!(answer["content"], want("hello", 20), "{same}");
+        assert_eq!(answer["generation_settings"]["lora"], json!([{"id": 0, "scale": 0.5}]));
+    }
+    for other in [json!([{"id": 0, "scale": 1}]), json!([{"id": 0}]), json!([{"id": 1, "scale": 0}]), json!([{"id": 1, "scale": 0.5}]), json!({})] {
+        assert_eq!(ask(other.clone()).status, 400, "{other}");
     }
 }
 
