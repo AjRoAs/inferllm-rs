@@ -1,5 +1,6 @@
 //! An HTTP server with the part of OpenAI's API that generates text: `/v1/chat/completions` and
-//! `/v1/completions`, whole or in streaming, and `/v1/models` and `/health`. The paths that only
+//! `/v1/completions`, whole or in streaming, and `/v1/models` and `/health`. Anthropic's `/v1/messages` is in
+//! [`anthropic`]. The paths that only
 //! llama.cpp's server has, such as `/completion`, are in [`llama`]; the models that it can load, in
 //! [`manage`], and `/` is a page to talk with the model and to choose it.
 //!
@@ -11,6 +12,7 @@
 //! other places are refused, and so are those for another name than this machine's, which is how a
 //! page of outside pretends to be local.
 
+mod anthropic;
 mod llama;
 mod manage;
 
@@ -482,7 +484,7 @@ impl Host<'_> {
     fn defaults_fit(&self, face: &Arc<manage::Face>) -> Result<(), String> {
         let server = self.server(face);
         let native = server.native(&self.options.defaults, Vec::new()).map(|_| ());
-        let all = native.and_then(|_| server.ask(br#"{"prompt": [0]}"#, false).map(|_| ()));
+        let all = native.and_then(|_| server.ask(&server.body(br#"{"prompt": [0]}"#)?, false).map(|_| ()));
         all.map_err(|Refusal(_, why, _)| format!("the options by default: {why}"))
     }
 
@@ -567,7 +569,7 @@ impl Host<'_> {
         }
         if r.method == "OPTIONS" {
             headers.push(("Access-Control-Allow-Methods", "GET, POST, OPTIONS"));
-            headers.push(("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Api-Key"));
+            headers.push(("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Api-Key, Anthropic-Version, Anthropic-Beta"));
             return c.answer(204, &headers, b"", r.keep);
         }
         if let Some((_, kind, text)) = PAGE.iter().find(|(path, ..)| self.options.page && *path == r.path)
@@ -591,6 +593,7 @@ impl Host<'_> {
         let method = match path {
             "/health" | "/v1/models" => Some("GET"),
             "/v1/completions" | "/v1/chat/completions" => Some("POST"),
+            path if anthropic::is(path) => Some("POST"),
             path => llama::method(path, &r.method).or(manage::method(path)),
         };
         let refusal = match path {
@@ -627,7 +630,11 @@ impl Host<'_> {
             },
             other => Refusal(404, format!("there is no {other}"), None),
         };
-        let body = if llama::method(path, &r.method).is_some() { refusal.numbered() } else { refusal.json() };
+        let body = match path {
+            _ if anthropic::is(path) => refusal.anthropic(),
+            _ if llama::method(path, &r.method).is_some() => refusal.numbered(),
+            _ => refusal.json(),
+        };
         refuse_with(c, refusal.0, &body, &headers, r.keep)
     }
 
@@ -651,8 +658,11 @@ impl Server<'_> {
     /// Answers what needs a model.
     fn write(&self, c: &mut Connection, r: &Request, path: &str, headers: &[(&str, &str)]) -> Result<Reply, Refusal> {
         let chat = path == "/v1/chat/completions";
+        if anthropic::is(path) {
+            return self.anthropic(c, r, path, headers);
+        }
         if chat || path == "/v1/completions" {
-            let ask = self.ask(&r.body, chat)?;
+            let ask = self.ask(&self.body(&r.body)?, chat)?;
             return Ok(Reply::Sent(self.generate(c, r, headers, ask)));
         }
         Ok(match self.llama(path, r)? {
@@ -663,7 +673,10 @@ impl Server<'_> {
 
     /// The body of a request to generate, with the defaults of the server for what it does not say.
     fn body(&self, body: &[u8]) -> Result<Map<String, Json>, Refusal> {
-        let mut body = object(body)?;
+        Ok(self.with_defaults(object(body)?))
+    }
+
+    fn with_defaults(&self, mut body: Map<String, Json>) -> Map<String, Json> {
         for (name, value) in &self.options.defaults {
             let others: &[&str] = match name.as_str() {
                 "n_predict" => &["max_tokens", "max_completion_tokens"],
@@ -675,12 +688,11 @@ impl Server<'_> {
                 body.insert(name.clone(), value.clone());
             }
         }
-        Ok(body)
+        body
     }
 
     /// Reads the body of a request to generate.
-    fn ask(&self, body: &[u8], chat: bool) -> Result<Ask, Refusal> {
-        let body = &self.body(body)?;
+    fn ask(&self, body: &Map<String, Json>, chat: bool) -> Result<Ask, Refusal> {
         let given = |name: &str| body.get(name).filter(|v| !v.is_null());
         unsupported(body, chat)?;
 
@@ -847,7 +859,19 @@ impl Server<'_> {
             None | Some(Json::Null) => true,
             given => flag(given, "add_generation_prompt")?,
         };
-        let text = template.render(&Json::Array(messages), &vars, answer);
+        // Most templates write the arguments of a call as JSON, and would write a text between quotes. The others
+        // join them to a text, which fails with an object.
+        let mut read = messages.clone();
+        for call in read.iter_mut().filter_map(|m| m.get_mut("tool_calls")?.as_array_mut()).flatten() {
+            let args = call.pointer_mut("/function/arguments");
+            if let Some(args) = args
+                && let Some(object) = args.as_str().and_then(|a| serde_json::from_str(a).ok()).filter(Json::is_object)
+            {
+                *args = object;
+            }
+        }
+        let text = template.render(&Json::Array(read), &vars, answer);
+        let text = text.or_else(|_| template.render(&Json::Array(messages), &vars, answer));
         text.map_err(|e| Refusal(400, e.to_string(), None))
     }
 

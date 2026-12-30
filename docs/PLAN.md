@@ -95,7 +95,6 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 |---|---|---|
 | Draft en `serve` (hoy solo en `generate`) | llama.cpp, vLLM | Con el lote continuo; la fase 8 añade los demás métodos |
 | `/v1/responses` | los tres | Sobre la misma conversación que `/v1/chat/completions` |
-| `/v1/messages` y `count_tokens` | los tres | API de Anthropic |
 | `/metrics` | los tres | Formato de Prometheus, nombres de llama.cpp |
 | Guardar y recuperar huecos en disco | llama.cpp, Strata | El archivo es entrada no fiable: versión, huella del modelo y tamaños comprobados |
 | Reutilizar un trozo del medio del prompt | llama.cpp (`n_cache_reuse`) | No sirve con estados recurrentes |

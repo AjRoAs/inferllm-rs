@@ -11,7 +11,8 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
-const TEMPLATE: &str = "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}\
+const TEMPLATE: &str = "{% for m in messages %}<{{ m.role }}>{{ m.content }}\
+    {% for c in m.tool_calls %}{{ c.function.arguments | tojson }}{% endfor %}{% endfor %}\
     {% if short %}s{% endif %}{% if add_generation_prompt %}<a>{% endif %}";
 
 /// What the model writes after some text, alone.
@@ -690,6 +691,144 @@ fn tools_and_tool_choice() {
     );
     assert_eq!(followup.status, 200, "{}", followup.body);
     assert!(followup.json()["choices"][0]["message"].get("tool_calls").is_none());
+}
+
+/// The message that the events of a stream make, put together as Anthropic's clients do.
+fn together(answer: &Answer) -> Json {
+    let mut all = Json::Null;
+    let mut open = None;
+    let mut input = String::new();
+    let mut events = answer.body.split_terminator("\n\n").map(|event| {
+        let (name, data) = event.split_once('\n').unwrap();
+        let data: Json = serde_json::from_str(data.strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(name.strip_prefix("event: "), data["type"].as_str());
+        data
+    });
+    for event in events.by_ref() {
+        match event["type"].as_str().unwrap() {
+            "message_start" => {
+                assert!(all.is_null());
+                all = event["message"].clone();
+            }
+            "content_block_start" => {
+                assert_eq!(open.replace(event["index"].clone()), None);
+                let content = all["content"].as_array_mut().unwrap();
+                assert_eq!(event["index"], content.len());
+                content.push(event["content_block"].clone());
+            }
+            "content_block_delta" => {
+                assert_eq!(open.as_ref(), Some(&event["index"]));
+                let block = all["content"].as_array_mut().unwrap().last_mut().unwrap();
+                let delta = &event["delta"];
+                match delta["type"].as_str().unwrap() {
+                    "text_delta" => block["text"] = (block["text"].as_str().unwrap().to_string() + delta["text"].as_str().unwrap()).into(),
+                    "input_json_delta" => input += delta["partial_json"].as_str().unwrap(),
+                    other => panic!("{other}"),
+                }
+            }
+            "content_block_stop" => {
+                assert_eq!(open.take(), Some(event["index"].clone()));
+                if !input.is_empty() {
+                    all["content"].as_array_mut().unwrap().last_mut().unwrap()["input"] = serde_json::from_str(&std::mem::take(&mut input)).unwrap();
+                }
+            }
+            "message_delta" => {
+                for name in ["stop_reason", "stop_sequence"] {
+                    all[name] = event["delta"][name].clone();
+                }
+                all["usage"] = event["usage"].clone();
+            }
+            "message_stop" => break,
+            other => panic!("{other}"),
+        }
+    }
+    assert!(events.next().is_none() && open.is_none());
+    all
+}
+
+#[test]
+fn messages_of_anthropic() {
+    let (address, want) = start("anthropic", 2, None);
+    // Whole and in parts it is the same.
+    let ask = |body: Json| {
+        let answer = post(address, "/v1/messages", body.clone());
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        let whole = answer.json();
+        let mut body = body;
+        body["stream"] = true.into();
+        let mut parts = together(&post(address, "/v1/messages", body));
+        assert_ne!(whole["id"], parts["id"]);
+        assert_eq!(whole["usage"]["output_tokens"], parts["usage"]["output_tokens"]);
+        for name in ["id", "usage"] {
+            parts[name] = whole[name].clone();
+        }
+        for (a, b) in whole["content"].as_array().unwrap().iter().zip(parts["content"].as_array_mut().unwrap()) {
+            if a["type"] == "tool_use" {
+                assert_ne!(a["id"], b["id"]);
+                b["id"] = a["id"].clone();
+            }
+        }
+        assert_eq!(whole, parts);
+        whole
+    };
+    let base = json!({"model": "any", "max_tokens": 12, "temperature": 0, "system": [{"type": "text", "text": "be"}],
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]});
+    let with = |more: Json| {
+        let mut body = base.clone();
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        body
+    };
+    let text = want("<system>be<user>hi<a>", 12);
+    let first = ask(base.clone());
+    assert_eq!(first["content"], json!([{"type": "text", "text": text}]));
+    assert_eq!((&first["type"], &first["role"], &first["model"]), (&json!("message"), &json!("assistant"), &json!("small")));
+    assert_eq!((&first["stop_reason"], &first["stop_sequence"]), (&json!("max_tokens"), &Json::Null));
+    let count = post(address, "/v1/messages/count_tokens", base.clone()).json();
+    let usage = &ask(base.clone())["usage"];
+    let read = usage["input_tokens"].as_u64().unwrap() + usage["cache_read_input_tokens"].as_u64().unwrap();
+    assert_eq!((count, usage["output_tokens"].as_u64()), (json!({"input_tokens": read}), Some(12)));
+    assert_ne!(usage["cache_read_input_tokens"], 0);
+
+    // Its first three characters may be the same, and then nothing is left.
+    let word: String = text.chars().skip(5).take(3).collect();
+    let stopped = ask(with(json!({"stop_sequences": [word]})));
+    assert_eq!((&stopped["stop_reason"], &stopped["stop_sequence"]), (&json!("stop_sequence"), &json!(word)));
+    assert_eq!(stopped["content"][0]["text"].as_str().unwrap_or(""), &text[..text.find(&word).unwrap()]);
+
+    let tools = json!([{"name": "get_weather", "description": "Get weather", "input_schema": {"type": "object",
+        "properties": {"unit": {"type": "string", "enum": ["c", "f"]}}, "required": ["unit"], "additionalProperties": false}}]);
+    // With tools at hand, a text is still a text.
+    assert_eq!(ask(with(json!({"tools": tools})))["content"], first["content"]);
+    let mut called = Json::Null;
+    for choice in [json!({"type": "any"}), json!({"type": "tool", "name": "get_weather"})] {
+        called = ask(with(json!({"tools": tools, "tool_choice": choice, "max_tokens": 64})));
+        assert_eq!(called["stop_reason"], "tool_use");
+        assert_eq!((called["content"].as_array().unwrap().len(), &called["content"][0]["name"]), (1, &json!("get_weather")));
+        assert!(["c", "f"].iter().any(|unit| called["content"][0]["input"] == json!({"unit": unit})), "{called}");
+    }
+    let result = json!({"type": "tool_result", "tool_use_id": called["content"][0]["id"], "content": "22"});
+    let next = with(json!({"tools": tools, "messages": [{"role": "user", "content": "hi"},
+        {"role": "assistant", "content": called["content"]}, {"role": "user", "content": [result, {"type": "text", "text": "so"}]}]}));
+    // The template gets the arguments as an object, not as a text.
+    let unit = called["content"][0]["input"]["unit"].as_str().unwrap();
+    let text = format!("<system>be<user>hi<assistant>{{\"unit\": \"{unit}\"}}<tool>22<user>so<a>");
+    assert_eq!(ask(next)["content"][0]["text"], want(&text, 12));
+
+    for (path, wrong, status) in [
+        ("/v1/messages", json!({"messages": [{"role": "user", "content": [{"type": "image"}]}]}), 400),
+        ("/v1/messages", with(json!({"max_tokens": 0})), 400),
+        ("/v1/messages/count_tokens", json!({}), 400),
+    ] {
+        let answer = post(address, path, wrong);
+        assert_eq!((answer.status, &answer.json()["type"]), (status, &json!("error")), "{}", answer.body);
+        assert_eq!(answer.json()["error"]["type"], "invalid_request_error");
+    }
+    assert_eq!(send(address, &request("GET", "/v1/messages", "", "")).status, 405);
+    let (closed, _) = start("anthropic-key", 1, Some("secret"));
+    let wrong = post(closed, "/v1/messages?beta=true", base.clone());
+    assert_eq!((wrong.status, &wrong.json()["error"]["type"]), (401, &json!("authentication_error")));
+    let text = request("POST", "/v1/messages?beta=true", "X-Api-Key: secret\r\n", &base.to_string());
+    assert_eq!(send(closed, &text).status, 200);
 }
 
 /// The parts of a stream of llama.cpp, which has no `[DONE]`.
