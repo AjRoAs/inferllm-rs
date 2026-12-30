@@ -265,6 +265,7 @@ fn wrong_requests_are_refused() {
         ("/v1/completions", json!({"prompt": "a", "presence_penalty": 3.0})),
         ("/v1/completions", json!({"prompt": "a", "frequency_penalty": -2.5})),
         ("/v1/completions", json!({"prompt": "a", "grammar": "root ::= missing"})),
+        ("/v1/completions", json!({"prompt": "a", "grammar": "root ::= root \"a\""})),
         (chat, json!({"messages": []})),
         (chat, json!({"messages": ["x"]})),
         (chat, json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}]})),
@@ -577,6 +578,12 @@ fn constrained_json_schema_and_grammar() {
     assert!(matches!(head, "yes" | "no"), "{out:?}");
     assert_eq!(tail.len(), 2, "{out:?}");
     assert!(tail.bytes().all(|b| b.is_ascii_digit()), "{out:?}");
+
+    // 4. The only token that the grammar takes is forbidden: an error, not another token.
+    let stuck = json!({"prompt": "a", "n_predict": 4, "grammar": "root ::= \"yz\"", "logit_bias": [[122, false]]});
+    let stuck = post(address, "/completion", stuck);
+    assert_eq!(stuck.status, 500, "{}", stuck.body);
+    assert!(stuck.body.contains("no token of the model can come next"), "{}", stuck.body);
 }
 
 #[test]

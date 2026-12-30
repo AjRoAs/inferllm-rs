@@ -427,6 +427,20 @@ Qwen2.5-0.5B-Instruct, 4 bits, grupos de 128; GPTQ simétrico con amortiguación
 - **Servidor (`tests/server.rs`, `crates/inferllm-core/src/grammar.rs`):** `logprobs` y `top_logprobs` (en `/v1/completions` y `/v1/chat/completions`, con y sin streaming), `presence_penalty`, `frequency_penalty`, `logit_bias`, salida restringida byte a byte (GBNF, `response_format: json_object` y `json_schema`) y `tools` / `tool_choice` (`none`, `auto`, `required`, función concreta, `role: "tool"` y `finish_reason: "tool_calls"`). 10 de 10 pruebas HTTP reales pasan.
 - **Decodificación especulativa (`tests/speculate.rs`, `inferllm-rs generate --draft MODEL [--draft-tokens 4]`):** a `temperature == 0`, secuencia idéntica token a token a `generate` en CPU y CUDA tanto con borrador propio (100 % de aceptación y menos pasos del modelo objetivo) como con un borrador menor de 1 capa con rechazos frecuentes y rebobinado de caché KV. Rechaza limpiamente modelos cuya sesión no puede rebobinar (Mamba / DeltaNet).
 
+### Salida con formato: máscara por estado
+
+30 de diciembre de 2026, RTX 5070 Laptop, Dory 2.0 `q8_0`, `--loops 1`, vocabulario de 131.072 tokens, temperatura 0. Una petición cada vez, sin repetir rondas.
+
+| | Antes | Ahora |
+|---|---:|---:|
+| 4 tokens con `json_object` | 18,4 a 25,9 s | 0,12 s |
+| 200 tokens con `json_schema` | sin respuesta | 3,99 s |
+| 200 tokens libres | | 3,87 s |
+| Máscara dentro de una cadena, solo CPU | 8,6 a 11,7 s | 11,6 ms la peor, la primera vez; luego está guardada |
+
+- **Las máscaras son las mismas:** ninguna diferencia con las de antes en 1 de cada 37 tokens del vocabulario, cada 6 bytes de un texto, con `json_object` y con un esquema.
+- **Las cadenas largas salían mal:** a partir de unos 120 a 130 caracteres la gramática se quedaba sin salida, y entonces se muestreaba sin ella. Ahora no crece con el texto, y quedarse sin salida es un error.
+
 ## Qwen2-MoE y Qwen3-MoE
 
 30 de diciembre de 2026, en la CPU de una máquina virtual con 4 hilos.

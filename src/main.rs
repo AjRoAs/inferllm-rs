@@ -677,7 +677,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 first.get_or_insert_with(|| t1.elapsed());
                 printer.push(&tokenizer.bytes(id, false));
             })
-        });
+        })?;
         (out, None)
     };
     printer.end();

@@ -98,6 +98,7 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 - **Qwen3.5 no puede volver atrás:** su atención lineal guarda un resumen, no cada posición. `Session::truncate` a un punto anterior olvida todo, y `chat` vuelve a leer la conversación. Sus capas que adivinan varios tokens (`mtp`) no se usan, y GPTQ y AWQ no lo admiten.
 - **Dory 2.0** tampoco puede volver atrás, por lo mismo. No se reparte entre dispositivos, `gptq` y `awq` no lo admiten, y solo funciona con una caché por vuelta (`recurrent_kv_cache_mode = per_loop`).
 - **Gemma 2 y 3 27B** tienen otra escala de atención, puesta según llama.cpp, pero no se han probado.
+- **Gramáticas GBNF con recursión por la izquierda** (`root ::= root "a" | "b"`): se ignoran las alternativas que la usan. Solo es un error si no queda ninguna.
 - **NTK** solo está comprobado contra las frecuencias de transformers: llama.cpp no lo tiene.
 - **Jinja:** faltan `include`, `call`, herencia y bucles recursivos. `| safe` no escapa el texto que se le suma, como sí hace Jinja2.
 - De Hugging Face, lo que no se reconoce es un error al abrir, no un texto malo: otros tipos de modelo o de RoPE, ventanas de atención, otro pre-tokenizador, bitsandbytes de 8 bits o tensores de más.

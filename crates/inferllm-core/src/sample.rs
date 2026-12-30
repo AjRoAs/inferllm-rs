@@ -145,10 +145,8 @@ impl Sampler {
                 }
             }
         }
-        if let Some(allowed) = mask
-            && allowed.len() == adjusted.len()
-            && allowed.iter().any(|&ok| ok)
-        {
+        if let Some(allowed) = mask {
+            assert_eq!(allowed.len(), adjusted.len(), "a mask of another vocabulary");
             for (l, &ok) in adjusted.iter_mut().zip(allowed) {
                 if !ok {
                     *l = f32::NEG_INFINITY;
@@ -218,7 +216,8 @@ impl Sampler {
     }
 
     /// Samples a token taking `generated` (for penalties) and an optional grammar `mask` into account,
-    /// returning log-probabilities when [`Sampler::top_logprobs`] is set.
+    /// returning log-probabilities when [`Sampler::top_logprobs`] is set. Without any token that is
+    /// both possible and in `mask`, the one returned is not in it: whoever gives one has to look.
     pub fn sample_with(
         &mut self,
         logits: &[f32],

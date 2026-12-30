@@ -42,11 +42,11 @@ pub fn generate(
     max: usize,
     each: impl FnMut(u32),
 ) -> Vec<u32> {
-    generate_with(model, session, tokenizer, sampler, None, prompt, 0, max, each)
+    generate_with(model, session, tokenizer, sampler, None, prompt, 0, max, each).expect("only a grammar fails")
 }
 
 /// [`generate`] after a `text` whose first `read` tokens are in `session` already, and only what
-/// `grammar` takes.
+/// `grammar` takes: an error if no token can come next.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_with(
     model: &Model,
@@ -58,9 +58,9 @@ pub fn generate_with(
     read: usize,
     max: usize,
     mut each: impl FnMut(u32),
-) -> Vec<u32> {
+) -> forja::Result<Vec<u32>> {
     if max == 0 || text.len() <= read {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut state = grammar.map(Grammar::state);
     // The model may have more logits than there are tokens: those have no bytes.
@@ -70,9 +70,12 @@ pub fn generate_with(
     forja::no_grad(|| {
         let mut logits = model.forward(&text[read..], session);
         loop {
-            let mask = state.as_ref().map(|s| s.allowed_tokens(&vocab, |id| tokenizer.is_end(id)));
+            let mask = state.as_mut().map(|s| s.allowed_tokens(&vocab, |id| tokenizer.is_end(id)));
             let seen = sampler.sees(&tokens, text.len());
-            let id = sampler.sample_with(&logits.to_vec(), seen, mask.as_deref()).0;
+            let id = sampler.sample_with(&logits.to_vec(), seen, mask).0;
+            if mask.is_some_and(|mask| !mask[id as usize]) {
+                return Err(forja::Error::Format(grammar::NO_TOKEN.into()));
+            }
             if tokenizer.is_end(id) {
                 break;
             }
@@ -89,6 +92,7 @@ pub fn generate_with(
             }
             logits = model.forward(&[id], session);
         }
-    });
-    tokens.split_off(text.len())
+        Ok(())
+    })?;
+    Ok(tokens.split_off(text.len()))
 }
