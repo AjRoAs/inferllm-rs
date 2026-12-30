@@ -546,14 +546,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "inferllm-core"
+version = "0.1.0"
+dependencies = [
+ "forja-rs",
+ "jiff",
+ "serde_json",
+ "unicode-properties",
+]
+
+[[package]]
 name = "inferllm-rs"
 version = "0.1.0"
 dependencies = [
  "forja-rs",
  "httparse",
- "jiff",
+ "inferllm-core",
  "serde_json",
- "unicode-properties",
 ]
 
 [[package]]

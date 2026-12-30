@@ -1,3 +1,8 @@
+[workspace]
+members = ["crates/*"]
+# So that cargo test at the root also runs those of the crates.
+default-members = [".", "crates/*"]
+
 [package]
 name = "inferllm-rs"
 version = "0.1.0"
@@ -7,9 +12,8 @@ description = "Text generation with GGUF and Hugging Face language models on for
 [dependencies]
 forja = { package = "forja-rs", path = "../forja-rs" }
 httparse = "1"
-jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+inferllm-core = { path = "crates/inferllm-core" }
 serde_json = { version = "1", features = ["preserve_order"] }
-unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 
 [profile.release]
 lto = "thin"

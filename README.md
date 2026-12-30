@@ -28,15 +28,15 @@ Todas las opciones: [docs/CLI.md](docs/CLI.md). La API del servidor: [docs/API.m
 ## Qué incluye
 
 - **Modelos:** arquitecturas `llama` (LLaMA y Mistral), `mistral3` (Ministral 3), `qwen2`, `qwen3`, `qwen35` (Qwen3.5, con atención lineal en tres de cada cuatro capas), `hunyuan-dense` (Hy-MT2), `gemma`, `gemma2`, `gemma3`, Mixtral y Qwen2/3-MoE, `mamba` y `dory2` (Nemotron Labs Dory 2.0, que repite sus capas centrales; `--loops N` dice cuántas veces). Biases en las proyecciones (Qwen2), RMSNorm por cabeza en `q` y `k` (Qwen3, Gemma 3), RMSNorm después de cada bloque, ventana deslizante y tope de puntuaciones (Gemma 2 y 3), GQA, embeddings atados. Pesos en cualquier tipo que forja lea: `f32`, `f16`, `bf16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, de `Q2_K` a `Q6_K`, los `IQ`, `TQ1_0`, `TQ2_0` y `MXFP4`.
-- **Directorios de Hugging Face** (`src/source.rs`): `config.json`, `tokenizer.json` y los pesos en safetensors o `pytorch_model.bin`, enteros o partidos. Pesos sin cuantizar o en GPTQ, AWQ, bitsandbytes de 4 bits, NVFP4 y MXFP8, que se usan sin abrirlos. Por dentro todo toma los nombres de GGUF, así que las reglas de `--quant` son las mismas (`output=q8_0`).
+- **Directorios de Hugging Face** (`crates/inferllm-core/src/source.rs`): `config.json`, `tokenizer.json` y los pesos en safetensors o `pytorch_model.bin`, enteros o partidos. Pesos sin cuantizar o en GPTQ, AWQ, bitsandbytes de 4 bits, NVFP4 y MXFP8, que se usan sin abrirlos. Por dentro todo toma los nombres de GGUF, así que las reglas de `--quant` son las mismas (`output=q8_0`).
 - **Perplejidad y matriz de importancia:** `perplexity` e `imatrix`, con los mismos fragmentos y el mismo cálculo que `llama-perplexity` y `llama-imatrix`. `--imatrix ARCHIVO` la usa al cuantizar, en cualquier orden.
 - **Calibrar GPTQ y AWQ:** `gptq` y `awq` leen un directorio de Hugging Face y escriben otro que transformers carga. Por defecto, 4 bits en grupos de 128 y 128 fragmentos de 512 tokens.
 - **Opciones comunes de forja** (`forja::Setup`): `--device`, `--dtype f32|f16|bf16`, `--imatrix` y `--quant FORMATOS`, que cuantiza al cargar cualquier matriz, con reglas por nombre. `convert` guarda el resultado en GGUF, también desde un directorio de Hugging Face; los formatos que GGUF no tiene (`mxfp8`, `nvfp4`, `nf4`) solo se usan al cargar.
 - **Repartir el modelo:** `--device cuda:0+cpu` deja en la CPU las capas que no caben en la GPU, `--device 20@cuda:0+cpu` fija cuántas van a la GPU (`-ngl 21` en llama.cpp) y `--device auto` lo decide midiendo. Funciona con cualquier combinación de dispositivos, en todas las órdenes salvo `convert`, y da el mismo texto que un solo dispositivo ([resultados](docs/RESULTADOS.md#modelo-repartido-entre-dispositivos)). En `chat`, `-c N` guarda sitio para una conversación de N tokens.
 - **Tokenizador:** BPE a nivel de byte (`tokenizer.ggml.model = gpt2`, o `tokenizer.json`) con los pre-tokenizadores `qwen2`, `qwen35`, `llama3`, `hunyuan-dense` y `tekken`. SentencePiece (LLaMA 2, Mistral, Gemma) desde GGUF (`tokenizer.ggml.model = llama`) o `tokenizer.json`, con las puntuaciones de `tokenizer.model` si está. Tokens especiales y de usuario como llama.cpp.
-- **Plantillas de chat** (`src/jinja.rs`, `src/template.rs`): la de `tokenizer.chat_template`, con el resultado de `apply_chat_template` de transformers. Admite herramientas, razonamiento y contenido por partes.
+- **Plantillas de chat** (`crates/inferllm-core/src/jinja.rs`, `crates/inferllm-core/src/template.rs`): la de `tokenizer.chat_template`, con el resultado de `apply_chat_template` de transformers. Admite herramientas, razonamiento y contenido por partes.
 - **Conversación** (`chat`): cada mensaje lee solo lo nuevo; el resto sigue en la caché.
-- **Varios textos a la vez** (`src/batch.rs`): secuencias de distinta longitud que entran y salen entre un paso y el siguiente, cada una con su caché. Un prompt largo se lee por partes y no para a los demás. Un prompt que empieza como algo ya leído sigue desde ahí. Si falta memoria en el dispositivo, los textos se turnan. Cada uno sale igual que solo ([resultados](docs/RESULTADOS.md#varias-peticiones-a-la-vez)).
+- **Varios textos a la vez** (`crates/inferllm-core/src/batch.rs`): secuencias de distinta longitud que entran y salen entre un paso y el siguiente, cada una con su caché. Un prompt largo se lee por partes y no para a los demás. Un prompt que empieza como algo ya leído sigue desde ahí. Si falta memoria en el dispositivo, los textos se turnan. Cada uno sale igual que solo ([resultados](docs/RESULTADOS.md#varias-peticiones-a-la-vez)).
 - **Servidor** (`serve`, `src/server.rs`): `/v1/chat/completions` y `/v1/completions`, enteros o en streaming, `/v1/models` y `/health`. Admite `n`, varios prompts, `stop`, `seed`, `temperature`, `top_p`, `top_k`, `min_p`, penalizaciones, `logit_bias`, `logprobs`, `response_format`, gramáticas GBNF, herramientas, `stream_options` y `chat_template_kwargs`. `--parallel N` textos a la vez (4), de `-c` tokens cada uno (8192); el resto espera. Solo escucha en `127.0.0.1` salvo con `--host`, y rechaza las peticiones de páginas web de otros sitios. `--api-key`, o `INFERLLM_API_KEY`, pide una clave.
 - **Página web y gestor de modelos** (`src/server/page/`, `src/server/manage.rs`): en `/`, una conversación con el modelo cargado. Con `--models-dir CARPETA`, también carga, cambia, borra y trae modelos GGUF de Hugging Face, desde la página o la [API](docs/API.md#modelos). El buscador compara las cuantizaciones y dice cuáles caben en cada dispositivo. También baja adaptadores LoRA, pero el motor no los aplica. Uno en memoria a la vez. Descarga con el `curl` del sistema.
 - **API de llama.cpp** (`src/server/llama.rs`): `/completion` (y `/completions`), `/infill`, `/tokenize`, `/detokenize`, `/apply-template`, `/props`, `/slots` y `/v1/chat/completions/input_tokens`, con los nombres, los valores por defecto y las respuestas de `llama-server`, y sus otros nombres para las rutas de OpenAI (`/chat/completions`, `/models`, `/v1/health`). La clave también vale en `X-Api-Key`. Sigue el código de llama.cpp, no su README, donde no coinciden. `n_predict`, `repeat_penalty`, `repeat_last_n`, `samplers` y `json_schema` valen también en las rutas de OpenAI.
@@ -57,9 +57,20 @@ Viene dentro del archivo del modelo, así que el intérprete de Jinja es propio 
 
 Lo comprueba el test `hostile_templates_fail`, con unas 60 plantillas hechas para romperlo.
 
-## Por qué es un crate aparte
+## Los dos crates
 
-forja no lleva productos (regla 1 de su hoja de ruta). El tokenizador y el formato de chat solo sirven para texto, y el muestreo trabaja con los logits en la CPU, sin nada que pida un backend. Si transcribe-rs u otro producto necesita el tokenizador o el muestreo, puede depender de este crate.
+| Crate | Qué lleva |
+|---|---|
+| `crates/inferllm-core` | El motor: modelos, pesos, tokenizador, plantillas, muestreo, gramáticas, lotes y cuantización. Lo usan `speak-rs` y `view-rs` |
+| `inferllm-rs`, en la raíz | El servidor, la página web y la línea de comandos. Reexporta el motor entero |
+
+Otro proyecto que solo necesite el motor:
+
+```toml
+inferllm-core = { path = "../inferllm-rs/crates/inferllm-core" }
+```
+
+No está en forja porque forja no lleva productos (regla 1 de su hoja de ruta): el tokenizador y el formato de chat solo sirven para texto, y el muestreo trabaja con los logits en la CPU.
 
 ## Comparación con llama.cpp
 

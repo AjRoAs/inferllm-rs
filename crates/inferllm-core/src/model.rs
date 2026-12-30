@@ -108,7 +108,7 @@ pub(crate) const HEAD: &str = "output.weight";
 
 /// Whether the rotary positions of an architecture are interleaved, and whether it is one of Gemma.
 /// `None` if it is not supported.
-pub(crate) fn kind(arch: &str) -> Option<(bool, bool)> {
+pub fn kind(arch: &str) -> Option<(bool, bool)> {
     match arch {
         "llama" | "mistral3" => Some((true, false)),
         "qwen2" | "qwen3" | "qwen35" | "hunyuan-dense" | "mamba" | "dory2" => Some((false, false)),
@@ -120,7 +120,7 @@ pub(crate) fn kind(arch: &str) -> Option<(bool, bool)> {
 impl Config {
     /// Bytes that each token of a text takes in a cache stored as `cache`, `None` if they do not fit in a
     /// number. The windows of some layers are not discounted.
-    pub(crate) fn token_bytes(&self, cache: DType) -> Option<usize> {
+    pub fn token_bytes(&self, cache: DType) -> Option<usize> {
         let layers = match (&self.looped, &self.delta) {
             (Some(shape), _) => shape.caches()[0],
             (None, Some((_, linear))) => linear.iter().filter(|&&on| !on).count(),

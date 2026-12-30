@@ -1,4 +1,4 @@
-"""Prints the pre-tokenizer test cases of src/tokenizer.rs: each text split by llama.cpp's regexes
+"""Prints the pre-tokenizer test cases of crates/inferllm-core/src/tokenizer.rs: each text split by llama.cpp's regexes
 for each `tokenizer.ggml.pre`, run by the `regex` module (which has \\p{L} and look-ahead).
 
 Usage: python scripts/gen_split_cases.py   (needs regex)

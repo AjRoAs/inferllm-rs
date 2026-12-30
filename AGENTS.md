@@ -3,18 +3,21 @@
 inferllm-rs runs language models (GGUF files and Hugging Face directories) on forja-rs, which must be checked
 out at `../forja-rs`.
 
+`crates/inferllm-core` has the models, tokenizers, templates and sampling; the package at the root, the server and the
+command line. `speak-rs` and `view-rs` depend on the first one by path: check that they still build after changing its API.
+
 ## Rules
 
 1. **Only what is specific to language models lives here:** architectures, tokenizers, chat templates, sampling,
    the server. Kernels, weight readers, quantizers and generic layers belong in forja: look there first.
 2. **An error, not bad text.** Whatever a model file or a request asks for and is not supported must fail.
 3. **Compare with a reference** (llama.cpp or transformers). Never loosen a tolerance to pass: find the cause.
-4. **Model files, templates and requests are untrusted.** Keep the budgets and depth limits of `src/jinja.rs` and
+4. **Model files, templates and requests are untrusted.** Keep the budgets and depth limits of `crates/inferllm-core/src/jinja.rs` and
    the size limits of `src/http.rs`.
 5. **No new dependencies** without asking.
 
 Code, comments and commit messages are in English. `README.md` and `docs/` are in Spanish.
-The first lines of each file in `src/`, `tests/` and `scripts/` say what it is for.
+The first lines of each file in `src/`, `crates/*/src/`, `tests/` and `scripts/` say what it is for.
 
 ## Build and test
 
@@ -30,7 +33,7 @@ cargo test --profile quick                         # everything that needs no do
   `tests/hugging_face_tokenizer.rs` needs its own variables, given in its first lines.
 - Never measure speed with `quick`: use `--release`.
 - `tests/data` is written by `scripts/gen_*.py`. Change the script, not the data.
-- `assets/dory.ptx` is written by `scripts/build_ptx.py`, which needs NVRTC 12, after any change in `src/dory/kernels.c`.
+- `crates/inferllm-core/assets/dory.ptx` is written by `scripts/build_ptx.py`, which needs NVRTC 12, after any change in `crates/inferllm-core/src/dory/kernels.c`.
   That file is also compiled as OpenCL C: test it on `opencl:0` too.
 
 ## Traps
