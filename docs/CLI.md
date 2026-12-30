@@ -64,7 +64,7 @@ Entre paréntesis, los otros nombres que valen.
 | `-m` (`--model`) | Archivo GGUF o directorio de Hugging Face |
 | `--device` (`-dev`) | `cpu`, `gpu:0`, `cuda:0`, `best`, `auto`, `cuda:0+cpu`, `20@cuda:0+cpu`. También `CUDA0`, `CUDA0,CUDA1`, `ROCm0` y `none` |
 | `-ngl` (`--gpu-layers`, `--n-gpu-layers`) | Capas en la GPU, como en llama.cpp, donde la salida cuenta como una. 0 y 1: todo en la CPU. Más de las que hay: todas y la salida, con la tabla de entrada en la CPU. 99 o más, `all`, `auto` o -1: todo en la GPU. Sin `--device`, en el mejor dispositivo |
-| `--dtype` | `f32`, `f16`, `bf16`, `tf32` |
+| `--dtype` | `f32`, `f16`, `bf16`, `tf32`. Con `tf32` las GPU de NVIDIA (CUDA y Vulkan) leen antes los prompts, a cambio de redondear las activaciones: [medidas](RESULTADOS.md#dory-20-dory2) |
 | `--quant` | Cuantiza al cargar: `q4_k`, `q4_k,output=q8_0` |
 | `--imatrix` | Matriz de importancia para `--quant` |
 | `-t` (`--threads`) | Hilos de la CPU |

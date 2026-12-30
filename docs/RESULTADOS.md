@@ -222,7 +222,7 @@ La de CPU es la residente, con las páginas del archivo que llama.cpp proyecta e
 
 #### Menos bits por activación
 
-llama.cpp redondea las activaciones a 8 bits; forja usa unos 23, en tres bytes. Esto es lo que cambiaría con menos, **medido en un prototipo que no está en forja**:
+llama.cpp redondea las activaciones a 8 bits; forja usa unos 23, en tres bytes. Esto es lo que cambiaría con menos, **medido en un prototipo**. La opción de dos bytes está ahora en forja, apagada: es `--dtype tf32`, y con estos tres modelos no se ha vuelto a medir:
 
 | Modelo | Bytes | Tokens/s | Frente a llama.cpp | Perplejidad |
 |---|---:|---:|---:|---:|
@@ -450,22 +450,31 @@ El segundo prompt solo tiene 4 posiciones, todas seguras (diferencia 0), y no en
 
 El texto que cambia sale de dos candidatos a 0,04. CUDA y Vulkan dan los mismos 15 textos con kernels distintos.
 
-**Velocidad** en una RTX 5070 Laptop de 8 GB, Windows, mismo archivo `Q8_0` (hecho con `llama-quantize`), 4 vueltas, `-p 512 -n 48 -r 2`, caché `f16` en los dos, por turnos, `llama-bench` del pull request 32766. Mediana de 3 rondas en CUDA y de 2 en Vulkan. **El portátil iba con batería**, con la GPU en su límite de 55 W: valen las proporciones, no las cifras. En tokens por segundo:
+**Velocidad** en una RTX 5070 Laptop de 8 GB enchufada (límite de 85 W), Windows, mismo archivo `Q8_0` (hecho con `llama-quantize`), 4 vueltas, `-p 512 -n 48 -r 2`, caché `f16` en los dos, por turnos, `llama-bench` del pull request 32766. Mediana de 3 rondas en CUDA y de 2 en Vulkan, en tokens por segundo, y entre paréntesis la proporción con llama.cpp:
 
-| | inferllm-rs, leer | llama.cpp, leer | Proporción | inferllm-rs, generar | llama.cpp, generar | Proporción |
-|---|---|---|---|---|---|---|
-| CUDA, antes de los kernels | 415 | 1216 | 0,34 | 11,5 | 27,1 | 0,42 |
-| CUDA | 1168 | **1281** | 0,91 | 24,1 | 24,3 | 0,99 |
-| Vulkan, antes de los kernels | 149 | 98 | 1,52 | 16,9 | 7,2 | 2,3 |
-| Vulkan | **173** | 86 | 2,0 | **23,5** | 8,2 | 2,9 |
+| | Leer 512 | Generar |
+|---|---|---|
+| CUDA | 1512 (0,93) | 30,5 (1,03) |
+| CUDA, `--dtype tf32` | **1902** (1,17) | **30,6** (1,03) |
+| CUDA, llama.cpp | 1624 | 29,7 |
+| Vulkan | 208 (2,0) | 28,6 (3,7) |
+| Vulkan, `--dtype tf32` | **604** (5,8) | **28,9** (3,8) |
+| Vulkan, llama.cpp | 104 | 7,7 |
 
-Las filas de «antes» son de otra tanda, con caché `f32`. Con menos vueltas, en CUDA y una sola ronda sin comparar: 2141 y 38,5 con dos, 3202 y 53,2 con una.
+Antes de los kernels propios, en CUDA la proporción era 0,34 al leer y 0,42 al generar. La diferencia al generar en CUDA es menor que la que hay entre rondas (de 27,2 a 29,9 en llama.cpp): es un empate. Con batería (55 W) salía 0,91 al leer y 0,99 al generar, sin `tf32`.
+
+**`--dtype tf32`** está apagado por defecto. Redondea las activaciones al leer: en CUDA a 15 bits, con más de 64 tokens; en Vulkan a `f16`. No se nota en la calidad:
+
+| | Exacto | `tf32` |
+|---|---|---|
+| Perplejidad en CUDA y en Vulkan, 40 trozos de 512 tokens de documentación en inglés (±0,38) | 13,6096 | 13,6098 |
+| Textos iguales a los de llama.cpp, en CUDA | 14 de 15 | 14 de 15 |
 
 - **Qué lo frenaba:** cada token eran unos 3800 lanzamientos, y en Windows cada uno le cuesta a la CPU entre 4 y 18 µs. Ahora son unos 970.
-- **Leer en CUDA:** los productos de matrices son unos 310 de los 430 ms de kernels de un prompt. Usan 23 bits por activación, y llama.cpp redondea más. Es el [límite de los otros modelos](../../forja-rs/docs/TECHO-PROMPTS-CUDA.md): para pasar de ahí hay que bajar esa precisión.
+- **Leer en CUDA:** los productos de matrices son unos 310 de los 430 ms de kernels de un prompt. Usan 23 bits por activación, y llama.cpp redondea más. Es el [límite de los otros modelos](../../forja-rs/docs/TECHO-PROMPTS-CUDA.md), y lo que quita `tf32`.
 - **Vulkan:** ese pull request no cambia su backend de Vulkan, y las 56 operaciones GDP de cada token caen a la CPU: el grafo se parte en 114 trozos (`GGML_SCHED_DEBUG=2`). La ventaja puede desaparecer cuando lo añadan.
 - **BF16** carga en esa GPU, pero casi sin sitio para textos: con 100 tokens responde, y con 500 el servidor da un 500 `out of memory` tras 30 a 50 s y sigue en pie. Usa `--quant q8_0`.
-- **Sin medir:** `q4_k` con estos kernels, y nada con el portátil enchufado.
+- **Sin medir:** `q4_k` con estos kernels, HIP, y llama.cpp con 1 o 2 vueltas.
 
 ## Cómo repetirlo
 
