@@ -1,6 +1,6 @@
 # Arquitecturas: un archivo cada una
 
-Es el diseño de la fase 1 del [plan](PLAN.md). **Todavía no está hecho.** Hoy el nombre de la arquitectura se consulta en seis archivos de `src/`, en unas 80 líneas: la mitad, en `src/source/config.rs`.
+Es el diseño de la fase 1 del [plan](PLAN.md). **Todavía no está hecho.** Hoy el nombre de la arquitectura se consulta en seis archivos de `src/`, en unas 80 líneas: la mitad, en `crates/inferllm-core/src/source/config.rs`.
 
 ## ¿Se puede?
 
@@ -17,8 +17,8 @@ Un archivo de llama.cpp tiene una mediana de 200 líneas porque repite el grafo 
 ## Diseño
 
 ```text
-src/arch.rs            el descriptor y el registro
-src/arch/olmo2.rs      una arquitectura
+crates/inferllm-core/src/arch.rs        el descriptor y el registro
+crates/inferllm-core/src/arch/olmo2.rs  una arquitectura
 ```
 
 Un descriptor dice:
@@ -150,7 +150,7 @@ Un archivo externo puede cargar bien y dar textos malos: por ejemplo, si normali
 ## Añadir una de serie
 
 1. Leer su grafo en transformers y en llama.cpp. Si pide una pieza que no hay, primero la pieza: el núcleo en forja, y aquí su variante.
-2. Escribir `src/arch/NOMBRE.rs` y su línea en el registro.
+2. Escribir `crates/inferllm-core/src/arch/NOMBRE.rs` y su línea en el registro.
 3. Añadir su configuración al generador de modelos pequeños y ejecutarlo.
 4. Compararla: logits de la referencia en `f64`, la caché contra el texto de una vez y varios textos a la vez.
 5. Comprobar su `pre` y su plantilla de chat.

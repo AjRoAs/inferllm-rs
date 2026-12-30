@@ -738,7 +738,7 @@ mod tests {
     fn samplers_are_those_of_llama_cpp() {
         use forja::io::gguf::Value;
         use serde_json::Value as Json;
-        let file: Json = serde_json::from_str(include_str!("../tests/data/samplers.json")).unwrap();
+        let file: Json = serde_json::from_str(include_str!("../../../tests/data/samplers.json")).unwrap();
         let of = |v: &Json| -> Vec<f32> { serde_json::from_value(v.clone()).unwrap() };
         let texts = |v: &Json| -> Vec<String> { serde_json::from_value(v.clone()).unwrap() };
         let ids = |v: &Json| -> Vec<u32> { serde_json::from_value(v.clone()).unwrap() };
@@ -799,7 +799,7 @@ mod tests {
     /// first byte as text, which it is not.
     #[test]
     fn breakers_of_several_bytes() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/small-qwen3moe");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/small-qwen3moe");
         let tokenizer = crate::Source::open(dir, &Default::default()).unwrap().tokenizer().unwrap();
         let text = tokenizer.encode_raw("qrñstqrñst", false);
         let mut s = Sampler::greedy();

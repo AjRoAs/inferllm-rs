@@ -1,0 +1,11 @@
+[package]
+name = "inferllm-core"
+version = "0.1.0"
+edition = "2024"
+description = "Language models on forja: weights, tokenizers, chat templates and sampling"
+
+[dependencies]
+forja = { package = "forja-rs", path = "../../../forja-rs" }
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }

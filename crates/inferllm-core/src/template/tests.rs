@@ -13,7 +13,7 @@ fn render(source: &str) -> Result<String> {
 #[test]
 fn renders_as_jinja2() {
     let cases: Vec<(String, String)> =
-        serde_json::from_str(include_str!("../../tests/data/jinja.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../tests/data/jinja.json")).unwrap();
     assert!(cases.len() > 100);
     let mut wrong = Vec::new();
     for (source, want) in cases {

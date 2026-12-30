@@ -424,7 +424,7 @@ Qwen2.5-0.5B-Instruct, 4 bits, grupos de 128; GPTQ simétrico con amortiguación
 29 de diciembre de 2026 (rama `stage5-pesos-llm`).
 
 - **Arquitecturas (`tests/small_models.rs`, `tests/batch.rs`, `scripts/gen_stage5_models.py`):** modelos pequeños con pesos aleatorios de Mixtral (`mixtral`, 4 expertos, `top_k = 2`, GQA 4/2) y Mamba (`mamba`, `d_model = 48`, `d_state = 8`, `d_conv = 4`) comparados contra `transformers` 5.x en `f64` (pasada entera, sesión por tramos, `truncate`, conversión a GGUF y `Batch`). Diferencia máxima `< 1e-4` en CPU y `< 2e-4` en CUDA en ambos.
-- **Servidor (`tests/server.rs`, `src/grammar.rs`):** `logprobs` y `top_logprobs` (en `/v1/completions` y `/v1/chat/completions`, con y sin streaming), `presence_penalty`, `frequency_penalty`, `logit_bias`, salida restringida byte a byte (GBNF, `response_format: json_object` y `json_schema`) y `tools` / `tool_choice` (`none`, `auto`, `required`, función concreta, `role: "tool"` y `finish_reason: "tool_calls"`). 10 de 10 pruebas HTTP reales pasan.
+- **Servidor (`tests/server.rs`, `crates/inferllm-core/src/grammar.rs`):** `logprobs` y `top_logprobs` (en `/v1/completions` y `/v1/chat/completions`, con y sin streaming), `presence_penalty`, `frequency_penalty`, `logit_bias`, salida restringida byte a byte (GBNF, `response_format: json_object` y `json_schema`) y `tools` / `tool_choice` (`none`, `auto`, `required`, función concreta, `role: "tool"` y `finish_reason: "tool_calls"`). 10 de 10 pruebas HTTP reales pasan.
 - **Decodificación especulativa (`tests/speculate.rs`, `inferllm-rs generate --draft MODEL [--draft-tokens 4]`):** a `temperature == 0`, secuencia idéntica token a token a `generate` en CPU y CUDA tanto con borrador propio (100 % de aceptación y menos pasos del modelo objetivo) como con un borrador menor de 1 capa con rechazos frecuentes y rebobinado de caché KV. Rechaza limpiamente modelos cuya sesión no puede rebobinar (Mamba / DeltaNet).
 
 ## Qwen2-MoE y Qwen3-MoE
@@ -451,7 +451,7 @@ Sin probar: GPU y modelos reales.
 
 El segundo prompt solo tiene 4 posiciones, todas seguras (diferencia 0), y no entra en las medias. No se ha comprobado de dónde sale la diferencia en BF16.
 
-**Con los kernels propios** (`src/dory/kernels.c` y WGSL), 30 de diciembre de 2026, `Q8_0`, 15 prompts de 5 a 690 tokens y 48 tokens greedy por prompt, contra `llama-server` en CUDA con cachés en `f32`:
+**Con los kernels propios** (`crates/inferllm-core/src/dory/kernels.c` y WGSL), 30 de diciembre de 2026, `Q8_0`, 15 prompts de 5 a 690 tokens y 48 tokens greedy por prompt, contra `llama-server` en CUDA con cachés en `f32`:
 
 | | Textos iguales | Diferencia de log-probabilidad, mediana | p95 |
 |---|---|---|---|
@@ -509,7 +509,7 @@ INFERLLM_MODELS=$M cargo test --release -- --ignored     # 24 tokens de cada mod
 python scripts/logprob_agreement.py target/release/inferllm-rs $M/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf http://127.0.0.1:8081
 target/release/inferllm-rs bench -m $M/NVIDIA-Nemotron-Labs-Dory2.0-4B-Q8_0.gguf --device cuda:0 --cache f16 --loops 4 -p 512 -n 48 -r 2
 cargo run --release --example profile -- $M/NVIDIA-Nemotron-Labs-Dory2.0-4B-Q8_0.gguf --device cuda:0 512 16    # tiempo por kernel
-python scripts/build_ptx.py CARPETA_DE_NVRTC_12                                      # tras cambiar src/dory/kernels.c
+python scripts/build_ptx.py CARPETA_DE_NVRTC_12                                      # tras cambiar crates/inferllm-core/src/dory/kernels.c
 # Cuantización. W: WikiText-2 raw (huggingface.co/datasets/ggml-org/ci); HF: Qwen/Qwen2.5-0.5B-Instruct
 head -c 2000000 $W/wiki.train.raw > cal.txt
 PYTHON=venv/bin/python scripts/quant_gguf.sh LLAMA_DIR target/release/inferllm-rs $M/Qwen3-0.6B-F32.gguf cal.txt $W/wiki.test.raw OUT

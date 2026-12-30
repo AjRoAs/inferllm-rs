@@ -42,20 +42,13 @@ Las fases 2 y 4 no dependen de la 1. La 3 y la 4 son las que más modelos y más
 | `crates/inferllm-translate` | Lo demás de `translate-rs`: Marian, T5, búsqueda por haces, documento, glosario y números: 3.200 líneas | `inferllm-rs` |
 | `inferllm-rs` (la raíz) | `server`, `http`, `main`, `args`, `bench`: 4.500 líneas | Nadie: es el programa |
 
-Se probó el 30-12-2026 en una copia: compila todo, también `speak-rs` y `view-rs`, y pasan los 113 tests del workspace en CPU. No se probó en GPU, ni con modelos reales, ni la velocidad. Solo hizo falta esto:
+**Hecho (30-12-2026):** `inferllm-core`, y `speak-rs` y `view-rs` lo usan sin el servidor.
 
-- `model::kind` pasa a ser pública: es lo único interno del motor que usa el servidor.
-- `assets/dory.ptx` se muda con el motor, y cambian la ruta de `jinja.json` en `src/template/tests.rs` y la de `tests/data` en `tests/tiny.rs` de translate. Al mover el PTX hay que cambiar también `scripts/build_ptx.py`.
-- `httparse` se queda en la raíz; `jiff` y `unicode-properties` se van con el motor. No entra ningún crate externo nuevo salvo `regex-lite` y `rayon`, que forja ya usa.
-- `speak-rs` y `view-rs` cambian una línea de `Cargo.toml` y nada de código: `inferllm-rs = { package = "inferllm-core", path = "../inferllm-rs/crates/inferllm-core" }`.
+**Falta absorber `translate-rs`,** en este orden:
 
-**Orden:**
-
-1. Commit de lo que está a medias: mover archivos con cambios sin guardar es pedir perderlos.
-2. Mover el motor, y cambiar esa línea en `speak-rs` y `view-rs` a la vez.
-3. Traer `translate-rs` con su historia (`git subtree`) y sus scripts, docs y datos de prueba.
-4. `inferllm-rs translate`, con las opciones de hoy. `TRANSLATE_RS_MODELS` y la carpeta de modelos no cambian.
-5. Archivar el repo `translate-rs`, solo cuando lo anterior esté comprobado.
+1. Traerlo con su historia (`git subtree`) y sus scripts, docs y datos de prueba. Sus tests leen los de aquí: cambia la ruta en `tests/tiny.rs`. Con él vienen `regex-lite` y `rayon`, que forja ya usa.
+2. `inferllm-rs translate`, con las opciones de hoy. `TRANSLATE_RS_MODELS` y la carpeta de modelos no cambian.
+3. Archivar el repo `translate-rs`, solo cuando lo anterior esté comprobado.
 
 **Lo que se gana con translate-rs dentro:** los lotes de Index-Translate y Hy-MT2 (`batch` ya existe aquí), una ruta de traducción en el servidor y el Unigram que pide la fase 2. Son trabajo aparte, después de mover. Marian y T5 siguen con su propio transformer hasta que la oleada 4 traiga la atención cruzada.
 
@@ -72,7 +65,7 @@ El diseño está en [ARQUITECTURAS.md](ARQUITECTURAS.md#diseño). Pasos, cada un
 
 - `speak-rs`, `view-rs` e `inferllm-translate` dependen del motor: usan `Config::from_hugging_face`, `Model::with_config`, `gguf_names`, `advance`, `advance_at`, `output`, `Session`, `Sampler`, `Source`, `Template` y `Tokenizer`, y los tests de `inferllm-translate` leen `tests/data`. Se compilan los tres antes de dar la fase por hecha.
 - El camino rápido, `attention_of` y `Weight::swiglu` en una pasada. Se mide con `--release` antes y después.
-- Dory sigue con su grafo propio en `src/dory.rs`. El registro solo lo nombra.
+- Dory sigue con su grafo propio en `crates/inferllm-core/src/dory.rs`. El registro solo lo nombra.
 
 ## Fase 1b: arquitectura externa
 
@@ -93,7 +86,7 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 - **Pre-tokenizadores de BPE:** llama.cpp conoce 104 nombres, repartidos en 66 casos; aquí hay 5 divisiones. Se hace una tabla de nombre a expresión, no una función por modelo.
 - **Tipos de vocabulario que faltan:** WordPiece (BERT), Unigram (T5), RWKV y PLaMo 2 y 3.
 - **NFC** donde `tokenizer.json` lo pide.
-- **Plantillas:** `include`, `call`, herencia y bucles recursivos de Jinja, dentro de los límites de `src/jinja.rs`.
+- **Plantillas:** `include`, `call`, herencia y bucles recursivos de Jinja, dentro de los límites de `crates/inferllm-core/src/jinja.rs`.
 - **Llamadas a herramientas y razonamiento por familia:** llama.cpp tiene lectores propios para unas 20 familias (gpt-oss, DeepSeek, Kimi, Gemma 4, MiniMax, Ministral 3...). Cada uno va en el archivo de su arquitectura si solo lo usa ella.
 
 ## Fase 4: servidor
