@@ -9,7 +9,7 @@ use forja::DType;
 use forja::nn::KvPool;
 use inferllm_rs::batch::{Batch, Event, Request};
 use inferllm_rs::model::{BATCH, Next, Part};
-use inferllm_rs::{Sampler, Source, generate};
+use inferllm_rs::{Chat, Model, Sampler, Source, Template, Tokenizer, generate};
 use texts::{All, Got, alone, finish, greedy, open, step, tokens};
 
 /// The logits of sequences of different lengths, together and alone.
@@ -93,7 +93,7 @@ fn every_text_is_the_one_it_gives_alone() {
             let (prompt, sampler) = (prompt.clone(), sampler.clone());
             ids.push(
                 batch
-                    .submit(Request { prompt, max: *max, sampler, ignore_end: false, grammar: None, strengths: None })
+                    .submit(Request { prompt, max: *max, sampler, ignore_end: false, grammar: None, strengths: None, mark: None })
                     .unwrap(),
             );
             (0..2).for_each(|_| step(&mut batch, &mut all));
@@ -248,6 +248,121 @@ fn other_kinds_of_layers() {
         let linear = matches!(name, "small-qwen35" | "small-mamba" | "small-dory/model.gguf");
         let kept = if linear { [111, 0] } else { [111, 60] };
         assert_eq!([got[0].cached, got[1].cached], kept, "{name}");
+    }
+}
+
+/// Models whose state is a summary of what was read, which cannot go back to any position.
+const LINEAR: [&str; 3] = ["small-qwen35", "small-mamba", "small-dory/model.gguf"];
+
+fn linear(name: &str) -> (Model, Tokenizer) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
+    let source = Source::open(dir, &small::setup()).unwrap();
+    let mut model = source.load().unwrap();
+    model.config.context = 1 << 20;
+    (model, source.tokenizer().unwrap())
+}
+
+fn small_tokens(model: &Model, n: usize, seed: u64) -> Vec<u32> {
+    tokens(n, seed).iter().map(|t| t % model.vocabulary() as u32).collect()
+}
+
+/// Going back to a point gives the bits of never having gone on.
+#[test]
+fn a_state_goes_back_to_where_it_was_kept() {
+    for name in LINEAR {
+        let (model, _) = linear(name);
+        let (text, other) = (small_tokens(&model, 120, 1), small_tokens(&model, 30, 2));
+        let run = |tokens: &[u32], s: &mut _| forja::no_grad(|| model.forward(tokens, s)).to_vec();
+        let mut session = model.session(None);
+        assert_eq!((session.stop(Some(50), 120), session.stop(None, 120), session.stop(None, 5000)), (50, 120, 4096));
+        for (from, to) in [(0, 50), (50, 90), (90, 120)] {
+            run(&text[from..to], &mut session);
+            session.keep(Some(if to == 120 { 7 } else { to }));
+        }
+        // One goes on in the same memory, and the other in a copy of it.
+        let mut copy = session.clone();
+        for (session, back, left) in [(&mut copy, 119, 90), (&mut session, 89, 50)] {
+            assert_eq!((session.reachable(back), session.truncate(back), session.len()), (left, left, left), "{name}");
+            let mut fresh = model.session(None);
+            run(&text[..50], &mut fresh);
+            if left == 90 {
+                run(&text[50..90], &mut fresh);
+            }
+            for _ in 0..2 {
+                assert_eq!(run(&other, session), run(&other, &mut fresh), "{name}, back to {left}");
+            }
+        }
+        assert_eq!((session.truncate(49), session.reachable(60)), (0, 0));
+        assert_eq!(run(&other, &mut session), run(&other, &mut model.session(None)));
+
+        // The first point and the last ones stay.
+        let mut session = model.session(None);
+        for i in 0..12 {
+            run(&text[i..i + 1], &mut session);
+            session.keep(Some(i + 1));
+        }
+        assert_eq!([12, 11, 6, 5, 1].map(|n| session.reachable(n)), [12, 11, 6, 1, 1]);
+    }
+}
+
+#[test]
+fn a_conversation_that_changes_is_not_read_again() {
+    for name in LINEAR {
+        let (model, tokenizer) = linear(name);
+        let mut batch = Batch::new(&model, &tokenizer, 2, 9000, None);
+        let mut all = All::new();
+        // The cuts are those of the batch: with others the last bits change.
+        let want = |prompt: &[u32], cuts: &[usize]| {
+            let (mut session, mut at) = (model.session(None), 0);
+            for &cut in cuts {
+                forja::no_grad(|| model.forward(&prompt[at..cut], &mut session));
+                at = cut;
+            }
+            let (mut next, mut out) = (prompt[at..].to_vec(), Vec::new());
+            for _ in 0..8 {
+                out.push(Sampler::greedy().sample(&forja::no_grad(|| model.forward(&next, &mut session)).to_vec()));
+                next = out[out.len() - 1..].to_vec();
+            }
+            out
+        };
+        let ask = |prompt: &[u32], mark| Request { ignore_end: true, mark, ..greedy(prompt.to_vec(), 8) };
+        let start = small_tokens(&model, 100, 1);
+        // Two alike: the second waits for the first to get to the mark.
+        let ids = [0, 1].map(|_| batch.submit(ask(&start, Some(90))).unwrap());
+        finish(&mut batch, &mut all);
+        assert_eq!(ids.map(|id| all[&id].cached), [0, 90], "{name}");
+        ids.iter().for_each(|id| assert_eq!(all[id].tokens, want(&start, &[90]), "{name}"));
+        // The next turn is not what was written, and the one after it changes that one.
+        let next = [&start[..93], &small_tokens(&model, 60, 2)].concat();
+        let last = [&next[..141], &small_tokens(&model, 20, 3)].concat();
+        for (prompt, mark, cached, cuts) in [(&next, 140, 90, &[90, 140][..]), (&last, 155, 140, &[90, 140, 155])] {
+            let id = batch.submit(ask(prompt, Some(mark))).unwrap();
+            finish(&mut batch, &mut all);
+            assert_eq!((all[&id].cached, &all[&id].tokens), (cached, &want(prompt, cuts)), "{name}");
+        }
+        // Without a mark, those of every few thousand tokens.
+        let long = small_tokens(&model, 8300, 4);
+        for (end, cached) in [(8300, 0), (8250, 8192), (5000, 4096)] {
+            let id = batch.submit(ask(&long[..end], None)).unwrap();
+            finish(&mut batch, &mut all);
+            assert_eq!(all[&id].cached, cached, "{name}");
+        }
+    }
+}
+
+/// A template that takes out of the answers what is not the last one, in [`Chat`].
+#[test]
+fn a_chat_with_a_linear_state_reads_only_what_is_new() {
+    let template = "{% for m in messages %}[{{ m.role }}]{% if m.role == 'user' %}{{ m.content }}{% endif %}{% endfor %}\
+        {% if add_generation_prompt %}[assistant]{% endif %}";
+    let template = Template::new(template, Vec::new()).unwrap();
+    let (model, tokenizer) = linear("small-qwen35");
+    let mut chat = Chat::new(&model, &tokenizer, &template, model.session(None));
+    let mut before = 0;
+    for text in ["hello there", "and what else", "nothing"] {
+        let turn = chat.send(text, &mut Sampler::greedy(), 6, |_| {}).unwrap();
+        assert_eq!(turn.prompt - turn.read, before);
+        before = turn.prompt - tokenizer.encode_chat("[assistant]").len();
     }
 }
 

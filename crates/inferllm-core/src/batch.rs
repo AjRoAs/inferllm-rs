@@ -34,6 +34,9 @@ pub struct Request {
     pub grammar: Option<Grammar>,
     /// The strength of each adapter of the model for this text. By default, those it was loaded with.
     pub strengths: Option<Vec<f32>>,
+    /// Up to where another prompt will most likely be the same: see [`mark`]. A model that cannot go back to any
+    /// position keeps its state there.
+    pub mark: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +87,7 @@ struct Job {
     limit: usize,
     sampler: Sampler,
     ignore_end: bool,
+    mark: Option<usize>,
     grammar: Option<GrammarState>,
     started: bool,
     strengths: Vec<f32>,
@@ -125,8 +129,14 @@ impl Slot {
 }
 
 /// How many tokens two texts have in common from the start.
-fn common(a: &[u32], b: &[u32]) -> usize {
+pub(crate) fn common(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(a, b)| a == b).count()
+}
+
+/// The [`Request::mark`] of a conversation, from its tokens and those that it has without the beginning of an answer.
+/// What follows can change in the next turn: many templates take the thinking out of the answers of before.
+pub fn mark(prompt: &[u32], without: &[u32]) -> Option<usize> {
+    Some(common(prompt, without).min(prompt.len().saturating_sub(1))).filter(|&n| n > 0)
 }
 
 /// See the [module](self).
@@ -235,6 +245,7 @@ impl<'a> Batch<'a> {
             tokens: r.prompt,
             sampler: r.sampler,
             ignore_end: r.ignore_end,
+            mark: r.mark,
             grammar: r.grammar.map(|g| g.state()),
             started: false,
             strengths,
@@ -269,11 +280,11 @@ impl<'a> Batch<'a> {
             // The last token always goes through the model: its logits are needed.
             let usable = &tokens[..tokens.len() - 1];
             let linear = self.linear();
-            // Linear attention cannot go back: either all that was read is the beginning, or none.
-            let have = |s: &Slot| match common(&s.seen, usable) {
+            let have = |s: &Slot| match (&s.cache, common(&s.seen, usable)) {
                 _ if s.strengths != *strengths => 0,
-                n if linear && n < s.seen.len() => 0,
-                n => n,
+                // Linear attention goes back only to some positions.
+                (Cache::Own(session), n) => session.reachable(n),
+                (Cache::Pooled(_), n) => n,
             };
             let (source, kept) = (self.slots.iter().map(have).enumerate())
                 .max_by_key(|&(i, n)| (n, self.slots[i].job.is_none(), std::cmp::Reverse(i)))
@@ -281,8 +292,11 @@ impl<'a> Batch<'a> {
             // Another text is reading the same beginning: wait for it instead of reading it twice.
             let reading = self.slots.iter().filter(|s| s.left() > 1);
             let alike = reading.filter_map(|s| s.job.as_ref()).filter(|j| j.strengths == *strengths);
-            let soon = alike.map(|j| common(&j.tokens, usable));
-            if !linear && soon.max().is_some_and(|n| n >= kept + WORTH) {
+            let soon = alike.map(|j| match common(&j.tokens, usable) {
+                n if linear => j.mark.filter(|&m| m <= n).unwrap_or(0),
+                n => n,
+            });
+            if soon.max().is_some_and(|n| n >= kept + WORTH) {
                 next += 1;
                 continue;
             }
@@ -350,7 +364,11 @@ impl<'a> Batch<'a> {
         let mut room = BATCH.max(self.slots.len());
         let mut takes = vec![0; self.slots.len()];
         for i in order {
-            takes[i] = self.slots[i].left().min(room);
+            let slot = &self.slots[i];
+            takes[i] = slot.left().min(room);
+            if let (Cache::Own(session), Some(job)) = (&slot.cache, &slot.job) {
+                takes[i] = takes[i].min(session.stop(job.mark, job.tokens.len()) - slot.seen.len());
+            }
             room -= takes[i];
         }
         let mut pass = Pass::default();
@@ -485,6 +503,9 @@ impl<'a> Batch<'a> {
         let logits = logits.map(|t| t.to_vec()).unwrap_or_default();
         for (slot, &take) in self.slots.iter_mut().zip(takes) {
             slot.advance(take);
+            if let (Cache::Own(session), Some(job), 1..) = (&mut slot.cache, &slot.job, take) {
+                session.keep(job.mark);
+            }
         }
         (ready, logits)
     }

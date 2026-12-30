@@ -21,7 +21,7 @@ mod responses;
 
 pub use manage::{Loaded, Wish};
 
-use crate::batch::{Batch, Event, Request as Text, Working};
+use crate::batch::{self, Batch, Event, Request as Text, Working};
 use crate::grammar::Grammar;
 use crate::http::{Bad, Connection, Request};
 use crate::sample::random_seed;
@@ -331,6 +331,7 @@ struct Ask {
     usage: bool,
     /// Of each adapter of the model.
     strengths: Vec<f32>,
+    mark: Option<usize>,
 }
 
 /// One of the texts of an answer.
@@ -785,6 +786,14 @@ impl Server<'_> {
             }
             self.fits(prompt.len())?;
         }
+        let mark = if chat && self.face.linear {
+            let mut body = body.clone();
+            body.insert("add_generation_prompt".into(), false.into());
+            let without = self.conversation(&body, &raw_tools, &tool_choice).ok();
+            without.and_then(|without| batch::mark(&prompts[0], &without))
+        } else {
+            None
+        };
         let n = whole("n", 1, 1)?;
         if n.saturating_mul(prompts.len()) > MAX_CHOICES {
             return bad(format!("more than {MAX_CHOICES} texts in a request"));
@@ -824,6 +833,7 @@ impl Server<'_> {
             stream: flag(given("stream"), "stream")?,
             usage: flag(given("stream_options").and_then(|o| o.get("include_usage")), "include_usage")?,
             strengths,
+            mark,
         })
     }
 
@@ -954,6 +964,7 @@ impl Server<'_> {
                     ignore_end: ask.ignore_end,
                     grammar: ask.grammar.clone(),
                     strengths: Some(ask.strengths.clone()),
+                    mark: ask.mark,
                 };
                 choices.0.push(Choice {
                     stream: TextStream::new(ask.stops.clone()),

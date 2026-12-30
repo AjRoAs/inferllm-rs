@@ -67,6 +67,8 @@ pub(super) struct Face {
     /// Bytes of the longest token.
     pub longest: usize,
     pub context: usize,
+    /// Whether it goes back only to some positions: see [`Text::mark`].
+    pub linear: bool,
     /// The device and the types.
     pub about: String,
     pub wish: Wish,
@@ -125,6 +127,7 @@ impl Options {
             vocabulary: model.vocabulary(),
             longest: tokenizer.longest(),
             context,
+            linear: !model.session(None).can_rewind(),
             about: setup.describe(),
             wish: wish.clone(),
             strengths: Mutex::new(wish.loras.iter().map(|l| l.strength).collect()),

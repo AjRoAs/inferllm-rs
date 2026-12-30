@@ -99,7 +99,7 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 | Falta | Lo tienen | Notas |
 |---|---|---|
 | Draft en `serve` (hoy solo en `generate`) | llama.cpp, vLLM | Con el lote continuo; la fase 8 añade los demás métodos |
-| [Volver atrás con estados recurrentes](#volver-atrás-con-estados-recurrentes) | llama.cpp (`--ctx-checkpoints`), inferrax | Lo primero de esta fase: hoy Qwen3.5 y Dory releen toda la conversación |
+| Estados recurrentes: punto de control también al acabar el sistema y las herramientas | | Los que hay están al final del último mensaje y cada 4096 tokens: otra conversación con el mismo sistema lo relee si es más corto. `/completion` solo tiene los de cada 4096 |
 | Streaming con `tools` activas | llama.cpp, vLLM, inferrax | Hoy no sale nada hasta el final, ni el texto normal. Hay que separar texto y llamada según llegan. Una marca solo cuenta si el modelo generó su token especial: citada como texto no es una llamada (bloomery) |
 | Aparcar en RAM la conversación desalojada | llama.cpp (`--cache-ram`, 8 GiB por defecto), RustingStrata, bloomery | Hoy se pierde: basta la petición de título de un agente para releer el chat largo |
 | Sin memoria, que falle solo la petición que no cabe | bloomery | Antes, vaciar los huecos libres. Hoy `recover` borra todas las cachés |
@@ -113,15 +113,6 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 | Beam search, embeddings como prompt | vLLM | Al final: poco uso |
 | Embeddings, rerank y clasificación | llama.cpp, vLLM | Fase 6 |
 | `/v1/audio/*`, `/v1/realtime`, `/tts`, `/v1/images/generations` | según el motor | Fase 9 |
-
-### Volver atrás con estados recurrentes
-
-Un prompt que no sigue a todo lo ya leído obliga a releer desde el principio. Pasa en cada turno si la plantilla quita el razonamiento anterior.
-
-1. **Guardar puntos de control** mientras se lee el prompt: solo el estado recurrente (`deltas`, `mambas`) y la posición. La caché KV se trunca, no se copia: una copia viva obligaría a duplicarla al crecer.
-2. **Dónde:** al final del prefijo común entre la conversación con y sin `add_generation_prompt`, que no depende de la plantilla, y cada 4096 tokens en prompts largos. La lectura por partes tiene que cortar ahí.
-3. **Cuáles se quedan:** el primero, que suele cubrir el sistema y las herramientas, y los últimos, con un tope por hueco. llama.cpp guarda 32, separados 8192 tokens.
-4. **Hecho cuando** volver a un punto y seguir da los mismos logits que leerlo todo, con los modelos pequeños de `qwen35`, `mamba` y Dory, y está medido cuánto ocupa cada punto. Se compara con los mismos cortes: partir la lectura en otro sitio ya mueve los logits con pesos cuantizados.
 
 ### Huecos en disco
 

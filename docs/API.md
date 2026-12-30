@@ -286,6 +286,15 @@ En las rutas de OpenAI `code` es `null` o un texto (`invalid_api_key`, `context_
 
 Las peticiones que no caben en `--parallel` no fallan: esperan su turno.
 
+## Caché de los modelos recurrentes
+
+Qwen3.5, Dory 2.0 y Mamba resumen lo leído en un estado y no pueden volver a cualquier posición. El servidor guarda copias del estado y sigue desde la última que valga:
+
+- **Al final de la conversación recibida,** antes de lo que abre la respuesta. Así no se relee aunque la plantilla quite el razonamiento de la respuesta en el turno siguiente. Vale en las tres formas de conversación.
+- **Cada 4096 tokens.** Son las únicas en `/completion`, `/infill` y `/v1/completions`.
+
+Hay 8 por hueco como mucho: se quedan la primera y las últimas. Están en la memoria del dispositivo. En Qwen3.5, cada una ocupa 1,07 MiB por capa de atención lineal con 16 cabezas de 128 × 128: unos 19 MiB con 18 de esas capas (calculado, no medido). La lectura se corta en esas posiciones, y eso cuesta un paso más por petición.
+
 ## Métricas
 
 `/metrics` está siempre, sin `--metrics`, y pide la clave si hay una. Los totales son desde que arrancó el servidor, aunque cambie el modelo. Todos los nombres llevan delante `llamacpp:`.

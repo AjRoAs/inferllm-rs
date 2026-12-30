@@ -392,6 +392,7 @@ impl Server<'_> {
         });
         Ok(Native {
             ask: Ask {
+                mark: None,
                 chat: false,
                 prompts,
                 n,

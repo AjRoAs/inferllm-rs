@@ -866,6 +866,36 @@ fn metrics_of_prometheus() {
     assert!(of("prompt_seconds_total") > 0.0 && of("tokens_predicted_seconds_total") > 0.0);
 }
 
+/// A model that cannot go back to any position goes back to the end of the last message of the user.
+#[test]
+fn conversations_with_a_linear_state() {
+    let (address, where_) = channel();
+    std::thread::spawn(move || {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/small-qwen35");
+        let wish = Wish { path, template: Some(TEMPLATE.into()), ..Wish::default() };
+        let options = Options { setup: device(), parallel: 1, context: Some(512), ..Options::default() };
+        let first = options.load(&wish).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        address.send(listener.local_addr().unwrap()).unwrap();
+        serve(&listener, &options, Some(first)).unwrap();
+    });
+    let address = where_.recv().unwrap();
+    let user = json!({"role": "user", "content": "tell me something long enough"});
+    let next = json!([user, {"role": "assistant", "content": "not what it wrote"}, {"role": "user", "content": "more"}]);
+    let mut kept = 0;
+    for messages in [json!([user]), next] {
+        let body = json!({"messages": messages, "max_tokens": 5, "temperature": 0, "add_generation_prompt": false});
+        let count = post(address, "/v1/chat/completions/input_tokens", body.clone()).json()["input_tokens"].clone();
+        let mut body = body;
+        body["add_generation_prompt"] = true.into();
+        let answer = post(address, "/v1/chat/completions", body);
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        assert_eq!(answer.json()["usage"]["prompt_tokens_details"]["cached_tokens"], kept);
+        kept = count.as_u64().unwrap();
+        assert!(kept > 16);
+    }
+}
+
 /// The response that ends a stream of `/v1/responses`, which must be the one that its events tell.
 fn told(answer: &Answer) -> Json {
     let (mut output, mut text, mut last) = (Vec::new(), String::new(), Json::Null);

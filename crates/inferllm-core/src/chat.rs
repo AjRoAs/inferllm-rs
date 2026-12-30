@@ -1,6 +1,8 @@
 //! A conversation: the messages so far, the template that turns them into text and the cache of
 //! what the model has already read.
 
+use crate::batch::{common, mark};
+use crate::model::{BATCH, Part};
 use crate::{Grammar, Model, Sampler, Session, Template, Tokenizer, generate_with};
 use forja::{Error, Result};
 use serde_json::{Map, Value as Json, json};
@@ -76,6 +78,23 @@ impl<'a> Chat<'a> {
         turn
     }
 
+    /// Reads `ids` up to the last position to come back to, and keeps the state there.
+    fn read(&mut self, ids: &[u32], mark: Option<usize>) {
+        loop {
+            let from = self.session.len();
+            let to = self.session.stop(mark, ids.len());
+            if to == ids.len() {
+                return;
+            }
+            for tokens in ids[from..to].chunks(BATCH) {
+                let part = Part { tokens, session: &mut self.session, logits: false };
+                forja::no_grad(|| self.model.forward_batch(None, &mut [part]));
+                self.seen.extend(tokens);
+            }
+            self.session.keep(mark);
+        }
+    }
+
     fn answer(&mut self, sampler: &mut Sampler, max: usize, each: impl FnMut(u32)) -> Result<Turn> {
         let messages = Json::Array(self.messages.clone());
         let text = self.template.render(&messages, &self.vars, true)?;
@@ -88,11 +107,14 @@ impl<'a> Chat<'a> {
             )));
         }
         // What the cache already has, except for the last token: its logits are needed.
-        let same = self.seen.iter().zip(&ids).take_while(|(a, b)| a == b);
-        let kept = same.count().min(ids.len() - 1);
-        let kept = self.session.truncate(kept);
+        let kept = self.session.truncate(common(&self.seen, &ids[..ids.len() - 1]));
         // If it fails, only these are still in the cache.
         self.seen.truncate(kept);
+        if !self.session.can_rewind() {
+            let without = self.template.render(&messages, &self.vars, false).ok();
+            self.read(&ids, without.and_then(|text| mark(&ids, &self.tokenizer.encode_chat(&text))));
+        }
+        let read = self.session.len();
         let out = generate_with(
             self.model,
             &mut self.session,
@@ -100,7 +122,7 @@ impl<'a> Chat<'a> {
             sampler,
             self.grammar.as_ref(),
             &ids,
-            kept,
+            read,
             max.min(context - ids.len()),
             each,
         )?;

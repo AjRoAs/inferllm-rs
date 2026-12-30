@@ -861,9 +861,25 @@ pub struct Session {
     pub(crate) deltas: Vec<DeltaState>,
     /// Of the layers with Mamba.
     mambas: Vec<MambaState>,
+    /// What `deltas` and `mambas` were at some positions, the first ones first.
+    points: Vec<Point>,
     /// Tokens read so far (for architectures without `KvCache` layers, such as pure Mamba).
     pos: usize,
 }
+
+/// Where a [`Session`] with linear attention or Mamba can go back to. The tensors are those of the session: they never
+/// change, each step makes others.
+#[derive(Clone)]
+struct Point {
+    len: usize,
+    deltas: Vec<DeltaState>,
+    mambas: Vec<MambaState>,
+}
+
+/// Points that a session has at most: each one takes memory of the device.
+const POINTS: usize = 8;
+/// Tokens between those that do not depend on the text.
+const APART: usize = 4096;
 
 /// Positions whose tables a [`Session`] keeps.
 const KEPT: usize = 32;
@@ -877,6 +893,7 @@ impl Session {
             places: HashMap::new(),
             deltas: Vec::new(),
             mambas: Vec::new(),
+            points: Vec::new(),
             pos,
         }
     }
@@ -900,20 +917,55 @@ impl Session {
     pub fn caches(&self) -> &[KvCache] {
         &self.caches
     }
-    /// Whether this session can rewind to an earlier position without resetting.
+    /// Whether this session can rewind to any earlier position.
     pub fn can_rewind(&self) -> bool {
         self.deltas.is_empty() && self.mambas.is_empty()
     }
-    /// Forgets everything after the first `len` positions and returns how many are left: none if
-    /// the model has linear attention or Mamba, which cannot go back.
+    /// How many positions [`Session::truncate`] would leave.
+    pub fn reachable(&self, len: usize) -> usize {
+        if self.can_rewind() || len >= self.len() {
+            return len.min(self.len());
+        }
+        self.points.iter().map(|p| p.len).rfind(|&at| at <= len).unwrap_or(0)
+    }
+    /// Until where to read of a text of `end` tokens before calling [`Session::keep`], which `mark` says as well.
+    pub fn stop(&self, mark: Option<usize>, end: usize) -> usize {
+        if self.can_rewind() {
+            return end;
+        }
+        let len = self.len();
+        let next = (len / APART + 1) * APART;
+        mark.filter(|&m| m > len).map_or(next, |m| m.min(next)).min(end)
+    }
+    /// Keeps the state of now to come back to it, if the model has linear attention or Mamba and this is `mark` or one
+    /// of the positions that are always kept. The first one and the last ones stay.
+    pub fn keep(&mut self, mark: Option<usize>) {
+        let len = self.len();
+        let wanted = len > 0 && (mark == Some(len) || len.is_multiple_of(APART));
+        if self.can_rewind() || !wanted || self.points.last().is_some_and(|p| p.len >= len) {
+            return;
+        }
+        if self.points.len() == POINTS {
+            self.points.remove(1);
+        }
+        self.points.push(Point { len, deltas: self.deltas.clone(), mambas: self.mambas.clone() });
+    }
+    /// Forgets everything after the first `len` positions and returns how many are left. With linear attention or Mamba
+    /// it goes back to the last position not after `len` that [`Session::keep`] kept, or to none.
     pub fn truncate(&mut self, len: usize) -> usize {
-        let len = match self.can_rewind() || len >= self.len() {
-            true => len.min(self.len()),
-            false => 0,
-        };
-        if len == 0 {
-            self.deltas.fill(DeltaState::default());
-            self.mambas.fill(MambaState::default());
+        let len = self.reachable(len);
+        if len < self.len() {
+            self.points.retain(|p| p.len <= len);
+            match self.points.last() {
+                Some(point) if len > 0 => {
+                    self.deltas.clone_from(&point.deltas);
+                    self.mambas.clone_from(&point.mambas);
+                }
+                _ => {
+                    self.deltas.fill(DeltaState::default());
+                    self.mambas.fill(MambaState::default());
+                }
+            }
         }
         self.caches.iter_mut().for_each(|c| c.truncate(len));
         self.pos = len;
@@ -1378,6 +1430,7 @@ impl Model {
             } else {
                 Vec::new()
             },
+            points: Vec::new(),
             pos: 0,
         }
     }
