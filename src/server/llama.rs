@@ -122,7 +122,7 @@ impl Server<'_> {
             "modalities": {"vision": false, "video": false, "audio": false},
             "endpoint_slots": true,
             "endpoint_props": false,
-            "endpoint_metrics": false,
+            "endpoint_metrics": true,
             "chat_template": self.template.map_or("", Template::source),
             "chat_template_caps": {},
             "bos_token": token(self.tokenizer.bos),

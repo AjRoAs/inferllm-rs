@@ -157,6 +157,7 @@ const IDLE: &[Opt] = &[
     flag(&["-no-cnv", "--no-conversation"], &["generate"]),
     flag(&["--no-context-shift"], ALL),
     flag(&["--slots"], ALL),
+    flag(&["--metrics"], ALL),
     flag(&["--simple-io"], ALL),
     flag(&["--perf"], ALL),
     flag(&["--no-perf"], ALL),

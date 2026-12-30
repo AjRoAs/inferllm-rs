@@ -61,6 +61,19 @@ pub struct Working {
     pub left: usize,
 }
 
+/// What a step ran through the model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pass {
+    /// Tokens of prompts.
+    pub read: usize,
+    /// Texts that went on writing: those that had a token of their own already.
+    pub writing: usize,
+    /// Texts with a slot. Without any, nothing ran.
+    pub busy: usize,
+    /// Tokens of the longest of them.
+    pub longest: usize,
+}
+
 struct Job {
     id: u64,
     /// The prompt and what has been generated.
@@ -131,6 +144,7 @@ pub struct Batch<'a> {
     waiting: VecDeque<Job>,
     context: usize,
     clock: u64,
+    last: Pass,
 }
 
 impl<'a> Batch<'a> {
@@ -157,6 +171,7 @@ impl<'a> Batch<'a> {
             waiting: VecDeque::new(),
             context: context.min(model.config.context),
             clock: 0,
+            last: Pass::default(),
         }
     }
 
@@ -174,6 +189,16 @@ impl<'a> Batch<'a> {
             left: j.limit - j.tokens.len(),
         };
         self.slots.iter().map(|s| s.job.as_ref().map(one)).collect()
+    }
+
+    /// How many texts wait for a slot.
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
+    }
+
+    /// What the last step ran, nothing if it failed.
+    pub fn last(&self) -> Pass {
+        self.last
     }
 
     /// Whether there is nothing to do.
@@ -310,6 +335,7 @@ impl<'a> Batch<'a> {
     /// [`forja::no_grad`].
     pub fn step(&mut self) -> Vec<(u64, Event)> {
         let mut events = Vec::new();
+        self.last = Pass::default();
         self.admit(&mut events);
 
         // Those with one token go first, then the prompts, the oldest first.
@@ -327,8 +353,19 @@ impl<'a> Batch<'a> {
             takes[i] = self.slots[i].left().min(room);
             room -= takes[i];
         }
+        let mut pass = Pass::default();
+        for (slot, &take) in self.slots.iter().zip(&takes) {
+            let Some(job) = &slot.job else { continue };
+            pass.read += take.min(job.prompt_len.saturating_sub(slot.seen.len()));
+            pass.writing += usize::from(take > 0 && slot.seen.len() >= job.prompt_len);
+            pass.busy += 1;
+            pass.longest = pass.longest.max(slot.seen.len() + take);
+        }
         let (ready, logits) = match forja::attempt(|| self.run(&takes)) {
-            Ok(done) => done,
+            Ok(done) => {
+                self.last = pass;
+                done
+            }
             Err(e) => {
                 self.recover(e, &mut events);
                 return events;

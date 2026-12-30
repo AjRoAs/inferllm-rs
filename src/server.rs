@@ -2,7 +2,7 @@
 //! `/v1/completions`, whole or in streaming, and `/v1/models` and `/health`. OpenAI's
 //! `/v1/responses` is in [`responses`], and Anthropic's `/v1/messages` in [`anthropic`]. The paths that only
 //! llama.cpp's server has, such as `/completion`, are in [`llama`]; the models that it can load, in
-//! [`manage`], and `/` is a page to talk with the model and to choose it.
+//! [`manage`]; `/metrics`, in [`metrics`], and `/` is a page to talk with the model and to choose it.
 //!
 //! One thread runs the model, on a [`Batch`] of all the texts at once; each connection has another
 //! one, which does the templates, the tokens and the JSON. What a request asks for and this server
@@ -15,6 +15,7 @@
 mod anthropic;
 mod llama;
 mod manage;
+mod metrics;
 mod parts;
 mod responses;
 
@@ -103,6 +104,7 @@ struct Host<'a> {
     started: u64,
     answers: AtomicU64,
     connections: AtomicUsize,
+    metrics: Mutex<metrics::Metrics>,
     orders: Sender<Order>,
     /// The model that the server started with.
     start: Option<Wish>,
@@ -169,6 +171,7 @@ pub fn serve(listener: &TcpListener, options: &Options, first: Option<Loaded>) -
         started: now(),
         answers: AtomicU64::new(0),
         connections: AtomicUsize::new(0),
+        metrics: Mutex::default(),
         orders,
         start: first.as_ref().map(|l| l.face.wish.clone()),
         state: Mutex::new(manage::State { current: first.as_ref().map(|l| l.face.clone()), ..Default::default() }),
@@ -218,10 +221,16 @@ pub fn serve(listener: &TcpListener, options: &Options, first: Option<Loaded>) -
 }
 
 /// Runs a model until something else has to be done, which it returns.
-fn run(mut batch: Batch, inbox: &Receiver<Order>, face: &Arc<manage::Face>) -> Option<Order> {
+fn run(
+    mut batch: Batch,
+    inbox: &Receiver<Order>,
+    face: &Arc<manage::Face>,
+    metrics: &Mutex<metrics::Metrics>,
+) -> Option<Order> {
     let mut clients: HashMap<u64, Client> = HashMap::new();
     let other = 'all: loop {
         *face.slots.lock().unwrap_or_else(PoisonError::into_inner) = batch.working();
+        face.waiting.store(batch.waiting(), Relaxed);
         let first = if batch.is_idle() {
             match inbox.recv() {
                 Ok(order) => Some(order),
@@ -255,7 +264,13 @@ fn run(mut batch: Batch, inbox: &Receiver<Order>, face: &Arc<manage::Face>) -> O
             }
             stays
         });
-        for (id, event) in batch.step() {
+        let start = Instant::now();
+        let events = batch.step();
+        // Before its events, for those who ask when their text ends.
+        let mut done = metrics.lock().unwrap_or_else(PoisonError::into_inner);
+        done.add(batch.last(), start.elapsed(), &events);
+        drop(done);
+        for (id, event) in events {
             let last = !matches!(
                 event,
                 Event::Start { .. } | Event::Logprob(_) | Event::Token(_)
@@ -450,7 +465,7 @@ impl Host<'_> {
                 Some(Loaded { model, face, setup }) => {
                     let (parallel, cache) = (self.options.parallel, self.options.cache);
                     let batch = || Batch::new(&model, &face.tokenizer, parallel, face.context, cache);
-                    let order = setup.run(|| forja::no_grad(|| run(batch(), inbox, &face)));
+                    let order = setup.run(|| forja::no_grad(|| run(batch(), inbox, &face, &self.metrics)));
                     self.state().current = None;
                     drop(model);
                     manage::release(&setup);
@@ -615,6 +630,16 @@ impl Host<'_> {
                 };
                 let data: Vec<Json> = self.state().current.iter().map(one).collect();
                 return ok(c, json!({"object": "list", "data": data}));
+            }
+            "/metrics" => {
+                let face = self.state().current.clone();
+                let (processing, waiting) = face.map_or((0, 0), |face| {
+                    let slots = face.slots.lock().unwrap_or_else(PoisonError::into_inner);
+                    (slots.iter().flatten().count(), face.waiting.load(Relaxed))
+                });
+                let text = self.metrics.lock().unwrap_or_else(PoisonError::into_inner).text(processing, waiting);
+                headers.push(("Content-Type", "text/plain; version=0.0.4"));
+                return c.answer(200, &headers, text.as_bytes(), r.keep);
             }
             _ if manage::method(path).is_some() => match self.manage(path, r) {
                 Ok(body) => return ok(c, body),

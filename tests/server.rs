@@ -831,6 +831,34 @@ fn messages_of_anthropic() {
     assert_eq!(send(closed, &text).status, 200);
 }
 
+#[test]
+fn metrics_of_prometheus() {
+    let (address, _) = start("metrics", 2, Some("secret"));
+    let auth = "Authorization: Bearer secret\r\n";
+    let get = |headers: &str| send(address, &request("GET", "/metrics", headers, ""));
+    assert_eq!(get("").status, 401);
+    let of = |name: &str| -> f64 {
+        let answer = get(auth);
+        assert_eq!(answer.status, 200);
+        let line = answer.body.lines().find_map(|l| l.strip_prefix(&format!("llamacpp:{name} ")));
+        line.unwrap_or_else(|| panic!("no {name}")).parse().unwrap()
+    };
+    assert_eq!((of("prompt_tokens_total"), of("requests_deferred")), (0.0, 0.0));
+    let body = json!({"prompt": vec![5; 40], "max_tokens": 6, "ignore_eos": true}).to_string();
+    let mut cached = 0;
+    for _ in 0..2 {
+        let answer = send(address, &request("POST", "/v1/completions", auth, &body)).json();
+        assert_eq!(answer["usage"]["completion_tokens"], 6);
+        cached += answer["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap();
+    }
+    assert!(cached > 0);
+    assert_eq!(of("prompt_tokens_cached_total"), cached as f64);
+    assert_eq!(of("prompt_tokens_total"), (80 - cached) as f64);
+    // The last token of a text does not go through the model.
+    assert_eq!((of("tokens_predicted_total"), of("n_decode_total"), of("n_tokens_max")), (12.0, 12.0, 45.0));
+    assert!(of("prompt_seconds_total") > 0.0 && of("tokens_predicted_seconds_total") > 0.0);
+}
+
 /// The response that ends a stream of `/v1/responses`, which must be the one that its events tell.
 fn told(answer: &Answer) -> Json {
     let (mut output, mut text, mut last) = (Vec::new(), String::new(), Json::Null);

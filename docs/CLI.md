@@ -159,4 +159,4 @@ Solo en `generate` y `chat`:
 
 ### Se aceptan y no hacen nada
 
-Cambian cómo calcula llama.cpp, no lo que escribe, o piden lo que aquí es siempre así: `-b`, `-ub`, `-tb`, `-fa`, `--cache-reuse`, `--numa`, `--prio`, `--poll`, `--jinja`, `--mmap`, `--no-mmap`, `--mlock`, `--warmup`, `--no-warmup`, `-cb`, `--no-context-shift`, `--slots`, `--simple-io`, `--perf`, `--no-perf`, `--log-disable`, `-lv`, `-v`; `-cnv` en `cli` y `-no-cnv` en `completion`.
+Cambian cómo calcula llama.cpp, no lo que escribe, o piden lo que aquí es siempre así: `-b`, `-ub`, `-tb`, `-fa`, `--cache-reuse`, `--numa`, `--prio`, `--poll`, `--jinja`, `--mmap`, `--no-mmap`, `--mlock`, `--warmup`, `--no-warmup`, `-cb`, `--no-context-shift`, `--slots`, `--metrics`, `--simple-io`, `--perf`, `--no-perf`, `--log-disable`, `-lv`, `-v`; `-cnv` en `cli` y `-no-cnv` en `completion`.

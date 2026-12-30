@@ -29,9 +29,10 @@ inferllm-rs serve -m modelo.gguf --device cuda:0 --parallel 4 -c 8192   # http:/
 | `/models/load`, `/models/unload`, `/models/search`, `/models/files`, `/models/download`, `/models/cancel`, `/models/delete` | POST | [Gestionarlos](#modelos) |
 | `/props` | GET | Valores por defecto, plantilla, contexto |
 | `/slots` | GET | Qué hace cada hueco. Con `?fail_on_no_slot=1`, 503 si no queda ninguno libre |
+| `/metrics` | GET | [Métricas](#métricas) para Prometheus, también sin modelo cargado |
 | `/lora-adapters` | GET, POST | Los de `--lora` y `--lora-scaled`, y [cambiar su fuerza](#adaptadores-lora) |
 | `/health`, `/v1/health` | GET | `{"status": "ok"}`, también sin modelo cargado. Con la página web, lo único que no pide la clave |
-| `/embedding`, `/embeddings`, `/v1/embeddings`, `/rerank`, `/reranking`, `/v1/rerank`, `/v1/reranking`, `/metrics`, `/slots/N` | | 501 |
+| `/embedding`, `/embeddings`, `/v1/embeddings`, `/rerank`, `/reranking`, `/v1/rerank`, `/v1/reranking`, `/slots/N` | | 501 |
 
 `/completions` es la ruta de llama.cpp y `/v1/completions` la de OpenAI: no responden lo mismo.
 
@@ -285,12 +286,31 @@ En las rutas de OpenAI `code` es `null` o un texto (`invalid_api_key`, `context_
 
 Las peticiones que no caben en `--parallel` no fallan: esperan su turno.
 
+## Métricas
+
+`/metrics` está siempre, sin `--metrics`, y pide la clave si hay una. Los totales son desde que arrancó el servidor, aunque cambie el modelo. Todos los nombres llevan delante `llamacpp:`.
+
+| Nombre | Qué es |
+|---|---|
+| `prompt_tokens_total`, `prompt_tokens_cached_total` | Tokens de prompt leídos, y los que ya estaban en la caché |
+| `prompt_seconds_total` | Tiempo de los pasos que leen prompts |
+| `tokens_predicted_total` | Tokens escritos, sin contar el que acaba el texto |
+| `tokens_predicted_seconds_total` | Tiempo escribiendo, sumado por cada texto: con varios a la vez pasa del que da el reloj |
+| `n_decode_total` | Pasos del modelo |
+| `n_tokens_max` | Tokens del texto más largo, con su prompt |
+| `prompt_tokens_seconds`, `predicted_tokens_seconds` | Tokens por segundo **desde la petición anterior a `/metrics`**; el segundo, de un solo texto. Con varios que preguntan, usa `rate()` con los totales |
+| `requests_processing`, `requests_deferred` | Textos con hueco, y los que esperan uno |
+| `n_busy_slots_per_decode` | Media de textos en cada paso |
+
+Faltan las de decodificación especulativa (`spec_decode_*`), que el servidor no hace.
+
 ## Diferencias con llama-server
 
 - La misma semilla no da el mismo texto: el generador de números es otro. Con `temperature: 0` sí se pueden comparar.
 - Con `--models-dir`, `llama-server` carga el modelo que nombra cada petición y puede tener varios. Aquí hay uno, y solo se cambia con `/models/load`.
 - `-c` es el contexto de **cada** texto, no el total que se reparte entre los huecos.
 - `/slots` no da los parámetros de cada texto, `/props` no se puede cambiar y los huecos no se guardan en disco.
+- `/metrics` cuenta lo escrito en cada paso, no al acabar cada texto, y `n_tokens_max` es un `gauge`.
 - En `/v1/responses`, una herramienta que no es una función es un error; llama.cpp la quita sin decirlo a quien la pide.
 - En `/v1/messages`, parar por un texto de `stop_sequences` da `stop_sequence`, como en Anthropic; llama.cpp da `end_turn`.
 - Donde el README de llama.cpp y su código no coinciden, se sigue el código.

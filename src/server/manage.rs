@@ -76,6 +76,8 @@ pub(super) struct Face {
     pub free: Vec<bool>,
     /// What the slots were doing after the last step.
     pub slots: Mutex<Vec<Option<Working>>>,
+    /// How many texts waited for one.
+    pub waiting: AtomicUsize,
 }
 
 impl Loaded {
@@ -128,6 +130,7 @@ impl Options {
             strengths: Mutex::new(wish.loras.iter().map(|l| l.strength).collect()),
             free: model.adapters().map(|(_, free)| free).collect(),
             slots: Mutex::new(vec![None; self.parallel]),
+            waiting: AtomicUsize::new(0),
             tokenizer,
         };
         Ok(Loaded { model, face: Arc::new(face), setup })
