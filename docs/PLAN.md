@@ -100,7 +100,7 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 |---|---|---|
 | Draft en `serve` (hoy solo en `generate`) | llama.cpp, vLLM | Con el lote continuo; la fase 8 añade los demás métodos |
 | Estados recurrentes: punto de control también al acabar el sistema y las herramientas | | Los que hay están al final del último mensaje y cada 4096 tokens: otra conversación con el mismo sistema lo relee si es más corto. `/completion` solo tiene los de cada 4096 |
-| Streaming con `tools` activas | llama.cpp, vLLM, inferrax | Hoy no sale nada hasta el final, ni el texto normal. Hay que separar texto y llamada según llegan. Una marca solo cuenta si el modelo generó su token especial: citada como texto no es una llamada (bloomery) |
+| Argumentos de una llamada según se escriben | llama.cpp, vLLM | Hoy cada llamada sale entera al final. Y una marca citada como texto detiene el stream hasta el final: solo debería contar si el modelo generó su token especial (bloomery) |
 | Aparcar en RAM la conversación desalojada | llama.cpp (`--cache-ram`, 8 GiB por defecto), RustingStrata, bloomery | Hoy se pierde: basta la petición de título de un agente para releer el chat largo |
 | Sin memoria, que falle solo la petición que no cabe | bloomery | Antes, vaciar los huecos libres. Hoy `recover` borra todas las cachés |
 | [Guardar y recuperar huecos en disco](#huecos-en-disco) | llama.cpp, Strata, inferrax | El archivo es entrada no fiable: versión, huella del modelo y tamaños comprobados |

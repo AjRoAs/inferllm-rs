@@ -154,7 +154,7 @@ Además de las comunes:
 | `add_generation_prompt` | `true` por defecto |
 | `stream_options` | `{"include_usage": true}` |
 
-La respuesta es la de OpenAI: `choices[].message.content`, o `tool_calls` con `finish_reason: "tool_calls"`; `finish_reason` `stop` o `length`; y `usage`, con los tokens que ya estaban en la caché en `prompt_tokens_details.cached_tokens`. Con herramientas, un stream manda cada texto entero al terminar.
+La respuesta es la de OpenAI: `choices[].message.content`, o `tool_calls` con `finish_reason: "tool_calls"`; `finish_reason` `stop` o `length`; y `usage`, con los tokens que ya estaban en la caché en `prompt_tokens_details.cached_tokens`. En streaming el texto sale según se escribe, también con herramientas; cada llamada, entera al final. Lo que hay entre `<think>` y `</think>` sale dentro de `content`, y una llamada escrita ahí es texto.
 
 Si el modelo no trae plantilla, estas peticiones dan 400: usa `--template ARCHIVO` al arrancar.
 

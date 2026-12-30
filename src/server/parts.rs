@@ -87,6 +87,7 @@ impl Parts {
         }
         (thinking, answer)
     }
+
     /// Whether the answer has started.
     pub fn answering(&self) -> bool {
         self.stage == Stage::Answer
@@ -102,11 +103,37 @@ impl Parts {
     }
 }
 
+/// The same for OpenAI's conversations, whose answers have the thinking inside as the model wrote it.
+pub(super) struct Mixed {
+    parts: Parts,
+    /// How much of the text has come out.
+    told: usize,
+}
+
+impl Mixed {
+    /// What is new in `text`, which has all that came, and at the `end` the calls to tools, which do not come out before.
+    pub fn take(&mut self, text: &str, end: bool, tools: Tools) -> (String, Vec<(String, Json)>) {
+        self.parts.take(text, end);
+        let known = match self.parts.stage {
+            Stage::Start => 0,
+            Stage::Thinking => text.len(),
+            Stage::Answer => self.parts.answer + self.parts.sent,
+        };
+        let new = &text[self.told..known];
+        self.told = known;
+        if !end {
+            return (new.to_string(), Vec::new());
+        }
+        let (rest, calls) = self.parts.rest(text, Some(tools));
+        (format!("{new}{rest}"), calls)
+    }
+}
+
 /// The text that is left and the calls to tools, with their arguments, of a whole answer.
 pub(super) fn called(answer: &str, tools: Option<Tools>) -> (String, Vec<(String, Json)>) {
     let all = || (answer.to_string(), Vec::new());
     let Some((defs, one)) = tools else { return all() };
-    let (text, calls) = parse_tool_calls(answer, defs, false);
+    let (text, calls) = parse_tool_calls(answer, defs);
     let read = |(name, args): (String, String)| {
         Some((name, serde_json::from_str::<Json>(&args).ok().filter(Json::is_object)?))
     };
@@ -126,6 +153,10 @@ pub(super) fn line(event: Json) -> String {
 }
 
 impl Server<'_> {
+    pub(super) fn mixed_parts(&self, ask: &Ask) -> Mixed {
+        Mixed { parts: self.parts(ask), told: 0 }
+    }
+
     /// For the text that comes after the prompt of `ask`.
     pub(super) fn parts(&self, ask: &Ask) -> Parts {
         let prompt = &ask.prompts[0];
@@ -170,6 +201,21 @@ mod tests {
                 assert_eq!((thinking.as_str(), all.as_str(), found.len()), (thought, said, calls), "{text} at {cut}");
                 assert!(all.starts_with(answer.trim()) && !answer.contains("<tool_call>"), "{text} at {cut}: {answer}");
                 assert_eq!(answer, text[parts.answer..][..parts.sent]);
+                // With the thinking inside, it is the text without the calls, also in three pieces.
+                let Some(tools) = tools else { continue };
+                let mut mixed = Mixed { parts: Parts::new(open, true), told: 0 };
+                let half = (0..=cut / 2).rfind(|&i| text.is_char_boundary(i)).unwrap();
+                let first = [half, cut].map(|to| mixed.take(&text[..to], false, tools).0).concat();
+                let (last, found) = mixed.take(text, true, tools);
+                let got = first + &last;
+                assert_eq!(found.len(), calls, "{text} at {cut}");
+                if calls == 0 {
+                    assert_eq!(got, text, "at {cut}");
+                } else {
+                    let want = format!("{}{said}", &text[..parts.answer]);
+                    let packed = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+                    assert_eq!(packed(&got), packed(&want), "{text} at {cut}");
+                }
             }
         }
     }

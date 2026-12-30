@@ -700,6 +700,37 @@ fn tools_and_tool_choice() {
     assert!(followup.json()["choices"][0]["message"].get("tool_calls").is_none());
 }
 
+/// With tools at hand, a text comes as it is written, and it is the one of an answer that is not in parts.
+#[test]
+fn a_text_with_tools_comes_in_parts() {
+    let (address, _) = start("tools-stream", 2, None);
+    let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]);
+    let mut body = json!({"messages": [{"role": "user", "content": "hi"}], "tools": tools, "max_tokens": 30,
+        "temperature": 0, "logprobs": true, "n": 2});
+    let whole = post(address, "/v1/chat/completions", body.clone()).json();
+    body["stream"] = true.into();
+    let events = post(address, "/v1/chat/completions", body).events();
+    for index in 0..2 {
+        let of = |e: &&Json| e["choices"][0]["index"] == index;
+        let (mut text, mut logprobs, mut pieces) = (String::new(), Vec::new(), 0);
+        for event in events.iter().filter(of) {
+            let one = &event["choices"][0];
+            let new = one["delta"]["content"].as_str().unwrap_or_default();
+            pieces += usize::from(!new.is_empty());
+            text += new;
+            logprobs.extend(one["logprobs"]["content"].as_array().into_iter().flatten().cloned());
+        }
+        let want = &whole["choices"][index];
+        assert_eq!(text, want["message"]["content"]);
+        // The prompt was in the cache only for one of the two, which moves the last bits: the tokens are the same.
+        let bytes = |all: &[Json]| -> Vec<Json> { all.iter().map(|one| one["bytes"].clone()).collect() };
+        assert_eq!(bytes(&logprobs), bytes(want["logprobs"]["content"].as_array().unwrap()));
+        assert_eq!(logprobs.len(), 30);
+        assert!(pieces > 5, "{pieces} pieces of {text:?}");
+        assert_eq!(events.iter().rfind(of).unwrap()["choices"][0]["finish_reason"], want["finish_reason"]);
+    }
+}
+
 /// The message that the events of a stream make, put together as Anthropic's clients do.
 fn together(answer: &Answer) -> Json {
     let mut all = Json::Null;
