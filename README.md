@@ -1,5 +1,7 @@
 # inferllm-rs
 
+<img src="assets/logo.svg" alt="logo de inferllm: un escudo con unas tenazas que bajan un cerebro al rojo hasta el yunque; sus pliegues forman una A" width="420">
+
 Generación de texto con modelos GGUF y de Hugging Face sobre [forja-rs](https://github.com/AjRoAs/forja-rs): el modelo, el tokenizador, las plantillas de chat y el muestreo. forja-rs pone lo genérico (lectura de pesos, tablas RoPE, caché KV, atención con GQA, productos con pesos cuantizados); aquí va solo lo que es propio de un modelo de lenguaje.
 
 ```sh

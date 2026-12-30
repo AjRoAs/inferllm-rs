@@ -40,13 +40,14 @@ const MAX_STOPS: usize = 16;
 /// How often to look whether a client that waits is still there.
 const LOOK: Duration = Duration::from_millis(250);
 /// The page: its paths, their types and what they have.
-const PAGE: [(&str, &str, &str); 3] = [
+const PAGE: [(&str, &str, &str); 4] = [
     ("/", "text/html; charset=utf-8", include_str!("server/page/index.html")),
     ("/app.js", "text/javascript; charset=utf-8", include_str!("server/page/app.js")),
     ("/style.css", "text/css; charset=utf-8", include_str!("server/page/style.css")),
+    ("/icon.svg", "image/svg+xml", include_str!("../assets/icon.svg")),
 ];
 /// The page runs nothing but its own file, and talks only with this server.
-const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; \
+const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; \
     base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 #[derive(Clone, Debug, Default)]

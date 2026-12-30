@@ -975,7 +975,7 @@ fn models_of_a_directory() {
     let complete = || post(address, "/v1/completions", json!({"prompt": "hello", "max_tokens": 9, "temperature": 0}));
 
     // The page, which runs nothing from outside.
-    for path in ["/", "/app.js", "/style.css"] {
+    for path in ["/", "/app.js", "/style.css", "/icon.svg"] {
         let page = get(path);
         assert_eq!(page.status, 200, "{path}");
         assert!(page.headers.contains("content-security-policy: default-src 'none'"), "{}", page.headers);
