@@ -25,7 +25,7 @@ inferllm-rs serve -m modelo.gguf --device cuda:0 --parallel 4 -c 8192   # http:/
 | `/models/load`, `/models/unload`, `/models/search`, `/models/files`, `/models/download`, `/models/cancel`, `/models/delete` | POST | [Gestionarlos](#modelos) |
 | `/props` | GET | Valores por defecto, plantilla, contexto |
 | `/slots` | GET | Qué hace cada hueco. Con `?fail_on_no_slot=1`, 503 si no queda ninguno libre |
-| `/lora-adapters` | GET | Los de `--lora` y `--lora-scaled`: `id`, `path` y `scale`. No se cambian con POST: da 405 |
+| `/lora-adapters` | GET, POST | Los de `--lora` y `--lora-scaled`, y [cambiar su fuerza](#adaptadores-lora) |
 | `/health`, `/v1/health` | GET | `{"status": "ok"}`, también sin modelo cargado. Con la página web, lo único que no pide la clave |
 | `/embedding`, `/embeddings`, `/v1/embeddings`, `/rerank`, `/reranking`, `/v1/rerank`, `/v1/reranking`, `/metrics`, `/slots/N` | | 501 |
 
@@ -109,9 +109,18 @@ Valen en las tres rutas de texto y en `/infill`, salvo lo que diga la columna. U
 
 Solo una de `grammar`, `json_schema` y `response_format`. En las rutas de OpenAI, `presence_penalty` y `frequency_penalty` ven solo la respuesta, salvo que se dé `repeat_penalty` o `repeat_last_n`: entonces ven los últimos tokens, prompt incluido, como en llama.cpp.
 
-**Son un error si se activan**, y se aceptan con el valor que las apaga: `mirostat`, `dry_multiplier`, `xtc_probability`, `typical_p`, `top_n_sigma`, `dynatemp_range`, `adaptive_target`, `min_keep`, `n_indent`, `t_max_predict_ms`, `reasoning_budget_tokens`, `grammar_lazy` y `post_sampling_probs`. `lora` solo vale vacío o con los adaptadores y las fuerzas que ya tiene el servidor.
+**Son un error si se activan**, y se aceptan con el valor que las apaga: `mirostat`, `dry_multiplier`, `xtc_probability`, `typical_p`, `top_n_sigma`, `dynatemp_range`, `adaptive_target`, `min_keep`, `n_indent`, `t_max_predict_ms`, `reasoning_budget_tokens`, `grammar_lazy` y `post_sampling_probs`.
 
 **Se ignoran**, porque no cambian el texto o no hay nada que hacer: `cache_prompt` (la caché se reutiliza siempre), `id_slot`, `n_keep`, `n_cache_reuse`, `return_progress` y `sse_ping_interval`.
+
+### Adaptadores LoRA
+
+Se cargan al arrancar, con `--lora` y `--lora-scaled`. Después cada texto puede llevar los suyos:
+
+- **En una petición,** `"lora": [{"id": 0, "scale": 0.5}]`, en todas las rutas que generan. El que no se nombra queda apagado. Sin el campo, o con una lista vacía, valen las fuerzas del servidor.
+- **Para todos,** `POST /lora-adapters` con la misma lista. Vale para las peticiones que lleguen después, hasta cargar otra vez el modelo. Aquí una lista vacía los apaga todos. Desde otra máquina pide clave, como [gestionar modelos](#modelos).
+- **Los que no pueden cambiar** dan 400 si se les pide otra fuerza: los que traen tensores enteros (`modules_to_save`), tocan algo que no es una matriz o una que se lee en varias partes, o nombran partes que el modelo de texto no usa (como la visión). Tampoco cambian los de `dory2`.
+- **Coste:** los textos con fuerzas distintas se generan a la vez, pero cada combinación necesita su propia pasada por el modelo. Lo ya leído solo se reutiliza entre textos con las mismas fuerzas.
 
 ## Conversación
 

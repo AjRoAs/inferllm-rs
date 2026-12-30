@@ -27,7 +27,7 @@ pub fn tokens(n: usize, seed: u64) -> Vec<u32> {
 }
 
 pub fn greedy(prompt: Vec<u32>, max: usize) -> Request {
-    Request { prompt, max, sampler: Sampler::greedy(), ignore_end: false, grammar: None }
+    Request { prompt, max, sampler: Sampler::greedy(), ignore_end: false, grammar: None, strengths: None }
 }
 
 pub fn alone(model: &Model, tokenizer: &Tokenizer, prompt: &[u32], max: usize, mut s: Sampler) -> Vec<u32> {

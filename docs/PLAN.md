@@ -122,8 +122,8 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 ## Fase 5: LoRA
 
 1. Hecho en forja: leer adaptadores en GGUF y de PEFT, fundirlos o dejarlos aparte del peso.
-2. Hecho aquí: `--lora`, `--lora-scaled` y `/lora-adapters` en GET, con los nombres de llama.cpp.
-3. Falta: cambiar la fuerza en marcha (POST de `/lora-adapters`) y un adaptador distinto en cada petición, como vLLM.
+2. Hecho aquí: `--lora`, `--lora-scaled` y `/lora-adapters`, con los nombres de llama.cpp.
+3. Hecho: una fuerza distinta para cada adaptador en cada petición. Falta hacerlo en una sola pasada, cargar adaptadores en marcha y elegirlos con `model`, como vLLM.
 4. aLoRA, y los adaptadores internos de `graniteswitch`.
 
 Sobre GPTQ y AWQ, fundir es un error; sin fundir, sí se puede.

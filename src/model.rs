@@ -16,11 +16,11 @@ use crate::dory::{LoopShape, Looped};
 use crate::mamba::{MambaLayer, MambaShape, MambaState};
 use crate::source::{Metadata, ROPE_FACTORS};
 use forja::io::gguf::{Gguf, Value};
-use forja::io::{Weight, Weights};
+use forja::io::{LowRank, Weight, Weights};
 use forja::nn::{AttentionOptions, KvCache, KvPool, PoolStep, Projected, Rope, Yarn, route};
 use forja::{DType, Device, Error, Result, Tensor};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 /// How a model reads more positions than it was trained with.
@@ -822,6 +822,17 @@ pub struct Model {
     /// None if they are in `looped`.
     pub(crate) layers: Vec<Layer>,
     looped: Option<Looped>,
+    adapters: Vec<Attached>,
+}
+
+/// A LoRA adapter that a model was loaded with.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Attached {
+    pub strength: f32,
+    /// The matrices that it changes, by their names in GGUF, and its own scale for each.
+    pub scales: BTreeMap<String, f32>,
+    /// Whether another strength is possible: all that it changes is still beside the matrices.
+    pub free: bool,
 }
 
 /// The state of one sequence: a cache per layer and the position reached. A clone shares the memory
@@ -1261,6 +1272,70 @@ impl Model {
             layers,
             looped,
             config,
+            adapters: Vec::new(),
+        })
+    }
+
+    /// Notes which adapters the weights came with, in the order they were added.
+    pub(crate) fn attach(&mut self, adapters: &[Attached]) {
+        self.adapters = adapters.to_vec();
+        let known = |l: &&Linear| matches!(&l.weight, Weight::Lora(w) if w.parts().len() == self.touching(&l.name).len());
+        let linears = self.layers.iter().flat_map(Layer::linears).chain([&self.output]);
+        let beside: HashSet<String> = linears.filter(known).map(|l| l.name.clone()).collect();
+        for a in &mut self.adapters {
+            a.free &= a.scales.keys().all(|name| beside.contains(name));
+        }
+    }
+
+    /// The strength of each adapter, and whether [`Model::with_strengths`] can change it.
+    pub fn adapters(&self) -> impl Iterator<Item = (f32, bool)> {
+        self.adapters.iter().map(|a| (a.strength, a.free))
+    }
+
+    /// The adapters that change a matrix.
+    fn touching(&self, name: &str) -> Vec<usize> {
+        (0..self.adapters.len()).filter(|&i| self.adapters[i].scales.contains_key(name)).collect()
+    }
+
+    /// The same model with other strengths for its adapters, one for each. The weights are shared, so it takes
+    /// almost no memory. It has no adapters to change: start always from the model that was loaded.
+    ///
+    /// An error for an adapter that cannot change because part of it was added to the weights: those that replace
+    /// tensors, or change what is not a matrix, a matrix that was read as several, or a model whose layers repeat.
+    pub fn with_strengths(&self, strengths: &[f32]) -> Result<Model> {
+        if strengths.len() != self.adapters.len() || strengths.iter().any(|s| !s.is_finite()) {
+            return Err(Error::Format(format!("the model needs {} strengths of adapters", self.adapters.len())));
+        }
+        if let Some(i) = (0..strengths.len()).find(|&i| !self.adapters[i].free && strengths[i] != self.adapters[i].strength) {
+            return Err(Error::Format(format!("the strength of adapter {i} cannot change: it is a part of the weights")));
+        }
+        if self.looped.is_some() {
+            return Err(Error::Format("a model whose layers repeat does not change its adapters".into()));
+        }
+        let change = |l: &mut Linear| -> Result<()> {
+            let touching = self.touching(&l.name);
+            let Weight::Lora(w) = &l.weight else { return Ok(()) };
+            if w.parts().len() != touching.len() {
+                return Ok(());
+            }
+            let mut weight = w.base().clone();
+            for (i, part) in touching.into_iter().zip(w.parts()).filter(|(i, _)| strengths[*i] != 0.0) {
+                let scale = self.adapters[i].scales[&l.name] * strengths[i];
+                weight = weight.with_lora(&LowRank::new(part.a(), part.b(), scale)?)?;
+            }
+            l.weight = weight;
+            Ok(())
+        };
+        let (mut layers, mut output) = (self.layers.clone(), self.output.clone());
+        layers.iter_mut().flat_map(Layer::linears_mut).chain([&mut output]).try_for_each(change)?;
+        Ok(Model {
+            config: self.config.clone(),
+            embd: self.embd.clone(),
+            norm: self.norm.clone(),
+            output,
+            layers,
+            looped: None,
+            adapters: Vec::new(),
         })
     }
 

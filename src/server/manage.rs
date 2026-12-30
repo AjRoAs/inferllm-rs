@@ -70,6 +70,10 @@ pub(super) struct Face {
     /// The device and the types.
     pub about: String,
     pub wish: Wish,
+    /// The strength of each adapter for the texts that do not say another.
+    pub strengths: Mutex<Vec<f32>>,
+    /// Whether each of them can change.
+    pub free: Vec<bool>,
     /// What the slots were doing after the last step.
     pub slots: Mutex<Vec<Option<Working>>>,
 }
@@ -121,6 +125,8 @@ impl Options {
             context,
             about: setup.describe(),
             wish: wish.clone(),
+            strengths: Mutex::new(wish.loras.iter().map(|l| l.strength).collect()),
+            free: model.adapters().map(|(_, free)| free).collect(),
             slots: Mutex::new(vec![None; self.parallel]),
             tokenizer,
         };
@@ -576,14 +582,20 @@ impl Host<'_> {
         found.ok_or_else(|| Refusal(404, format!("there is no model {id:?}"), Some("model_not_found")))
     }
 
-    pub(super) fn manage(&self, path: &str, r: &Request) -> Result<Json, Refusal> {
-        if path == "/models" {
-            return self.list();
-        }
+    /// An error if anyone who reaches the server could change what it does for all.
+    pub(super) fn guarded(&self) -> Result<(), Refusal> {
         if !self.local && self.options.key.is_none() {
             let why = "a server that others can reach needs an API key to manage its models";
             return Err(Refusal(403, why.into(), None));
         }
+        Ok(())
+    }
+
+    pub(super) fn manage(&self, path: &str, r: &Request) -> Result<Json, Refusal> {
+        if path == "/models" {
+            return self.list();
+        }
+        self.guarded()?;
         let body = object(&r.body)?;
         let text = |name: &str| match body.get(name) {
             None | Some(Json::Null) => Ok(None),

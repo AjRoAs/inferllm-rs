@@ -166,6 +166,13 @@ fn adapters_are_those_of_peft() {
             };
             let what = format!("{name}, merged: {merge}");
             close(&run(&lora(&adapter, 1.0)), &want.concat(), &what);
+            // Loaded with others and changed. Once they are added to the weights, they cannot change.
+            let loaded = Source::open_with(dir(&model), &setup(), &lora(&adapter, 0.0), merge).unwrap().load().unwrap();
+            match loaded.with_strengths(&[1.0]) {
+                Ok(changed) => close(&changed.logits(&ids, 0, ids.len()).to_vec(), &want.concat(), &what),
+                Err(e) => assert!(merge, "{e}"),
+            }
+            assert!(!merge || loaded.with_strengths(&[1.0]).is_err());
             // Two halves are one, and none is the model.
             close(&run(&[lora(&adapter, 0.5), lora(&adapter, 0.5)].concat()), &want.concat(), &what);
             close(&run(&lora(&adapter, 0.0)), &case(&model).1.concat(), &what);

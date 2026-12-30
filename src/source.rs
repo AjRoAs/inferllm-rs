@@ -9,7 +9,7 @@ mod vocabulary;
 
 use crate::delta::DeltaState;
 use crate::mamba::MambaState;
-use crate::model::{HEAD, Layer, Shares, TABLE};
+use crate::model::{Attached, HEAD, Layer, Shares, TABLE};
 use crate::{Config, Model, Template, Tokenizer};
 use forja::io::gguf::{self, Value};
 use forja::io::{Adapter, Remap, Storage, Weight, Weights};
@@ -44,6 +44,8 @@ pub struct Source {
     tied: bool,
     /// Whether the text is a part of a model that also reads images.
     part: bool,
+    /// Those that are beside the weights.
+    adapters: Vec<Attached>,
 }
 
 /// Names in a layer: Hugging Face's, after `model.layers.N.`, and GGUF's, after `blk.N.`.
@@ -382,6 +384,7 @@ impl Source {
         let mut weights = setup.open(path)?;
         // What the adapters change of the table of embeddings and of the output matrix.
         let (mut table, mut head) = (false, false);
+        let mut adapters = Vec::new();
         for lora in loras {
             let of = |e: Error| {
                 let why = if let Error::Format(why) = e { why } else { e.to_string() };
@@ -404,7 +407,20 @@ impl Source {
                 false => weights.lora_apart(&adapter, lora.strength),
             }
             .map_err(of)?;
+            adapters.push((lora.strength, adapter));
         }
+        // With the names of the model once it is read. What `remap` does not take is not of a matrix as it is.
+        let attached = |remap: &Remap| -> Vec<Attached> {
+            let one = |(strength, adapter): &(f32, Adapter)| match adapter.rename(remap) {
+                Ok(a) => Attached {
+                    strength: *strength,
+                    free: !merge && a.whole.is_empty(),
+                    scales: a.pairs.iter().map(|(name, pair)| (name.clone(), pair.scale())).collect(),
+                },
+                Err(_) => Attached { strength: *strength, ..Attached::default() },
+            };
+            adapters.iter().map(one).collect()
+        };
         // PEFT changes only the table, and llama.cpp does not take it.
         let shared = |weights: &Weights| match table && !weights.contains(HEAD) {
             true => Err(bad("an adapter of the table of embeddings, which is also the output matrix, is not supported")),
@@ -419,6 +435,7 @@ impl Source {
                 dir: None,
                 tied: false,
                 part: false,
+                adapters: attached(&Remap::new()),
             });
         }
         let dir = if path.is_dir() {
@@ -456,6 +473,7 @@ impl Source {
             dir: Some(dir.to_path_buf()),
             tied,
             part,
+            adapters: attached(&names(tied, &arch, moe)?),
         })
     }
 
@@ -539,7 +557,9 @@ impl Source {
 
     /// Reads the weights.
     pub fn load(&self) -> Result<Model> {
-        Model::with_config(&self.weights, self.config()?)
+        let mut model = Model::with_config(&self.weights, self.config()?)?;
+        model.attach(&self.adapters);
+        Ok(model)
     }
 
     /// Writes the weights as they are loaded. A model of Hugging Face becomes a GGUF file, like
