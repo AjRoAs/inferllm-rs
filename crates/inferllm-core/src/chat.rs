@@ -91,6 +91,8 @@ impl<'a> Chat<'a> {
         let same = self.seen.iter().zip(&ids).take_while(|(a, b)| a == b);
         let kept = same.count().min(ids.len() - 1);
         let kept = self.session.truncate(kept);
+        // If it fails, only these are still in the cache.
+        self.seen.truncate(kept);
         let out = generate_with(
             self.model,
             &mut self.session,
@@ -101,7 +103,7 @@ impl<'a> Chat<'a> {
             kept,
             max.min(context - ids.len()),
             each,
-        );
+        )?;
         let turn = Turn {
             text: self.tokenizer.decode(&out, false),
             prompt: ids.len(),

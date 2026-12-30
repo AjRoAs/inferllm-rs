@@ -1,15 +1,21 @@
 //! Constrained decoding over byte-level grammars: GBNF, JSON objects, and JSON Schema.
 //!
 //! A [`Grammar`] compiles to right-recursive rules over byte sets (`[u64; 4]`) and nonterminals.
-//! [`GrammarState`] tracks the active call stacks incrementally byte by byte, using a 256-bit
-//! first-byte bitset to filter out almost all vocabulary tokens in O(1) before advancing.
+//! [`GrammarState`] tracks the active call stacks byte by byte. It keeps every set of stacks it has
+//! been in, where each byte leads from there and the token mask: a text goes through few different
+//! ones, and going through the vocabulary again would take longer than the model.
 
 use forja::{Error, Result};
 use serde_json::{Map, Value as Json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 /// Maximum active call stacks kept at a single byte position to bound pathological grammars.
 const MAX_STACKS: usize = 512;
+/// Rules open at once, which is how deep a text can nest.
+const MAX_DEPTH: usize = 128;
+/// Bytes that a [`GrammarState`] keeps, more or less, before it starts again from where it is.
+const MAX_KEPT: usize = 16 << 20;
 
 /// 256-bit set of allowed byte values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -67,7 +73,7 @@ type Rule = Vec<Alt>;
 /// A compiled byte-level context-free grammar with `rules[0]` as its root.
 #[derive(Clone, Debug)]
 pub struct Grammar {
-    rules: Vec<Rule>,
+    rules: Arc<Vec<Rule>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -77,13 +83,32 @@ struct Pos {
     elem: usize,
 }
 
+/// Active call stacks, each either empty (accepting) or ending at an [`Elem::Byte`].
+type Stacks = Vec<Vec<Pos>>;
+
 /// Incremental parsing state for a [`Grammar`].
 #[derive(Clone, Debug)]
 pub struct GrammarState {
     grammar: Grammar,
-    /// Active call stacks, each either empty (accepting) or ending at an [`Elem::Byte`].
-    stacks: Vec<Vec<Pos>>,
+    /// Those it has been in. The first one has no stacks: nothing can follow.
+    states: Vec<State>,
+    ids: HashMap<Arc<Stacks>, usize>,
+    /// Bytes in `states`, more or less.
+    kept: usize,
+    now: usize,
 }
+
+#[derive(Clone, Debug)]
+struct State {
+    stacks: Arc<Stacks>,
+    first: ByteSet,
+    /// Where each byte leads, or 0 if it is not known yet.
+    next: Box<[u32; 256]>,
+    mask: Option<Vec<bool>>,
+}
+
+/// Why a text ends when what it has can neither go on nor finish.
+pub(crate) const NO_TOKEN: &str = "grammar: no token of the model can come next";
 
 fn err(msg: impl Into<String>) -> Error {
     Error::Format(format!("grammar: {}", msg.into()))
@@ -122,138 +147,45 @@ impl Grammar {
         let mut refs = HashMap::new();
         let body = b.compile_schema(schema, schema, &mut refs)?;
         b.set(root, vec![vec![Elem::Rule(body)]]);
-        Ok(b.finish())
+        b.finish().possible()
+    }
+
+    /// The same, or an error if it takes no text at all.
+    fn possible(self) -> Result<Grammar> {
+        if self.state().is_dead() {
+            return Err(err("no text matches it"));
+        }
+        Ok(self)
     }
 
     /// Initial state at the beginning of generation.
     pub fn state(&self) -> GrammarState {
+        let (mut out, mut seen) = (Vec::new(), HashSet::new());
+        for alt in 0..self.rules[0].len() {
+            self.expand(vec![Pos { rule: 0, alt, elem: 0 }], 0, &mut out, &mut seen);
+        }
         let mut state = GrammarState {
             grammar: self.clone(),
-            stacks: Vec::new(),
+            states: Vec::new(),
+            ids: HashMap::new(),
+            kept: 0,
+            now: 0,
         };
-        if self.rules.is_empty() {
-            state.stacks.push(Vec::new());
-            return state;
-        }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for alt in 0..self.rules[0].len() {
-            state.expand(vec![Pos { rule: 0, alt, elem: 0 }], &mut out, &mut seen);
-        }
-        state.stacks = out;
+        state.restart(out);
         state
     }
-}
 
-impl GrammarState {
-    /// Whether the current prefix is a complete, valid sentence of the grammar.
-    pub fn can_finish(&self) -> bool {
-        self.stacks.iter().any(Vec::is_empty)
-    }
-
-    /// Whether no continuation is possible.
-    pub fn is_dead(&self) -> bool {
-        self.stacks.is_empty()
-    }
-
-    /// Bitset of every byte accepted as the next byte.
-    pub fn first_bytes(&self) -> ByteSet {
-        let mut set = ByteSet::empty();
-        for stack in &self.stacks {
-            if let Some(&top) = stack.last()
-                && let Elem::Byte(bs) = self.grammar.rules[top.rule][top.alt][top.elem]
-            {
-                set.union_with(bs);
-            }
-        }
-        set
-    }
-
-    /// Advances the state by one byte.
-    pub fn advance_byte(&self, byte: u8) -> GrammarState {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for stack in &self.stacks {
-            let Some(&top) = stack.last() else {
-                continue;
-            };
-            if let Elem::Byte(bs) = self.grammar.rules[top.rule][top.alt][top.elem]
-                && bs.contains(byte)
-            {
-                let mut next = stack.clone();
-                next.last_mut().unwrap().elem += 1;
-                self.expand(next, &mut out, &mut seen);
-            }
-        }
-        GrammarState {
-            grammar: self.grammar.clone(),
-            stacks: out,
-        }
-    }
-
-    /// Advances the state by a sequence of bytes in place.
-    pub fn advance(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            *self = self.advance_byte(b);
-            if self.stacks.is_empty() {
-                break;
-            }
-        }
-    }
-
-    /// Whether `bytes` is a valid continuation from the current state.
-    pub fn accepts(&self, bytes: &[u8]) -> bool {
-        if bytes.is_empty() {
-            return true;
-        }
-        if !self.first_bytes().contains(bytes[0]) {
-            return false;
-        }
-        if bytes.len() == 1 {
-            return true;
-        }
-        let mut cur = self.advance_byte(bytes[0]);
-        for &b in &bytes[1..] {
-            if !cur.first_bytes().contains(b) {
-                return false;
-            }
-            cur = cur.advance_byte(b);
-            if cur.stacks.is_empty() {
-                return false;
-            }
-        }
-        !cur.stacks.is_empty()
-    }
-
-    /// Builds a token mask over the vocabulary. End tokens are allowed iff [`Self::can_finish`].
-    pub fn allowed_tokens(&self, vocab: &[Vec<u8>], is_end: impl Fn(u32) -> bool) -> Vec<bool> {
-        let first = self.first_bytes();
-        let finish = self.can_finish();
-        let mut mask = vec![false; vocab.len()];
-        for (id, bytes) in vocab.iter().enumerate() {
-            if is_end(id as u32) {
-                mask[id] = finish;
-                continue;
-            }
-            if bytes.is_empty() || !first.contains(bytes[0]) {
-                continue;
-            }
-            mask[id] = bytes.len() == 1 || self.accepts(bytes);
-        }
-        mask
-    }
-
-    /// Expands completed frames and nonterminal references until every stack is either empty or
-    /// pointing at an [`Elem::Byte`].
-    fn expand(&self, stack: Vec<Pos>, out: &mut Vec<Vec<Pos>>, seen: &mut HashSet<Vec<Pos>>) {
-        let mut work = vec![stack];
-        while let Some(mut s) = work.pop() {
+    /// Follows finished rules and references from `stack` until every stack is either empty or
+    /// pointing at an [`Elem::Byte`]. The rules from `base` on were opened after the last byte.
+    fn expand(&self, stack: Vec<Pos>, base: usize, out: &mut Stacks, seen: &mut HashSet<(usize, Vec<Pos>)>) {
+        let mut work = vec![(base, stack)];
+        while let Some((mut base, mut s)) = work.pop() {
             if out.len() >= MAX_STACKS {
                 break;
             }
-            // Pop completed rules.
+            // Close finished rules.
             while let Some(&top) = s.last() {
-                if top.elem < self.grammar.rules[top.rule][top.alt].len() {
+                if top.elem < self.rules[top.rule][top.alt].len() {
                     break;
                 }
                 s.pop();
@@ -261,33 +193,150 @@ impl GrammarState {
                     parent.elem += 1;
                 }
             }
+            base = base.min(s.len());
+            if !seen.insert((base, s.clone())) {
+                continue;
+            }
             let Some(&top) = s.last() else {
-                if seen.insert(Vec::new()) {
-                    out.push(Vec::new());
-                }
+                out.push(s);
                 continue;
             };
-            match self.grammar.rules[top.rule][top.alt][top.elem] {
-                Elem::Byte(_) => {
-                    if seen.insert(s.clone()) {
-                        out.push(s);
-                    }
-                }
+            let alt = &self.rules[top.rule][top.alt];
+            match alt[top.elem] {
+                Elem::Byte(set) if set.is_empty() => {}
+                Elem::Byte(_) => out.push(s),
                 Elem::Rule(target) => {
-                    // Guard against zero-width left recursion (only frames with elem == 0 since
-                    // the last consumed byte) and pathological nesting depth.
-                    if s.len() >= 128
-                        || s.iter().rev().take_while(|p| p.elem == 0).any(|p| p.rule == target)
-                    {
+                    // Opening again a rule that has read nothing would never end.
+                    if s[base..].iter().any(|p| p.rule == target) {
                         continue;
                     }
-                    for alt in (0..self.grammar.rules[target].len()).rev() {
+                    // A rule with nothing left after this one is done: without closing it here, the
+                    // characters of a string would pile up.
+                    if top.elem + 1 == alt.len() {
+                        s.pop();
+                        base = base.min(s.len());
+                    }
+                    if s.len() >= MAX_DEPTH {
+                        continue;
+                    }
+                    for alt in (0..self.rules[target].len()).rev() {
                         let mut child = s.clone();
                         child.push(Pos { rule: target, alt, elem: 0 });
-                        work.push(child);
+                        work.push((base, child));
                     }
                 }
             }
+        }
+    }
+}
+
+impl GrammarState {
+    /// Whether the current prefix is a complete, valid sentence of the grammar.
+    pub fn can_finish(&self) -> bool {
+        self.states[self.now].stacks.iter().any(Vec::is_empty)
+    }
+
+    /// Whether no continuation is possible.
+    pub fn is_dead(&self) -> bool {
+        self.now == 0
+    }
+
+    /// Bitset of every byte accepted as the next byte.
+    pub fn first_bytes(&self) -> ByteSet {
+        self.states[self.now].first
+    }
+
+    /// Advances the state by a sequence of bytes in place.
+    pub fn advance(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.now = self.step(self.now, b);
+            self.trim();
+        }
+    }
+
+    /// Which tokens can come next. End tokens can iff [`Self::can_finish`]. Call it always with the
+    /// same vocabulary: the masks are kept.
+    pub fn allowed_tokens(&mut self, vocab: &[Vec<u8>], is_end: impl Fn(u32) -> bool) -> &[bool] {
+        if self.states[self.now].mask.is_none() {
+            let finish = self.can_finish();
+            let mut mask = Vec::with_capacity(vocab.len());
+            for (id, bytes) in vocab.iter().enumerate() {
+                self.trim();
+                mask.push(if is_end(id as u32) {
+                    finish
+                } else {
+                    let mut at = if bytes.is_empty() { 0 } else { self.now };
+                    for &b in bytes {
+                        at = self.step(at, b);
+                    }
+                    at != 0
+                });
+            }
+            self.kept += mask.len();
+            self.states[self.now].mask = Some(mask);
+        }
+        self.states[self.now].mask.as_deref().expect("just made")
+    }
+
+    /// Where `byte` leads from the state `from`.
+    fn step(&mut self, from: usize, byte: u8) -> usize {
+        let State { stacks, first, next, .. } = &self.states[from];
+        if !first.contains(byte) {
+            return 0;
+        }
+        if next[byte as usize] != 0 {
+            return next[byte as usize] as usize;
+        }
+        let (mut out, mut seen) = (Vec::new(), HashSet::new());
+        for stack in stacks.iter() {
+            if let Some(&top) = stack.last()
+                && let Elem::Byte(set) = self.grammar.rules[top.rule][top.alt][top.elem]
+                && set.contains(byte)
+            {
+                let mut stack = stack.clone();
+                stack.last_mut().expect("it has a top").elem += 1;
+                self.grammar.expand(stack, usize::MAX, &mut out, &mut seen);
+            }
+        }
+        let to = self.keep(out);
+        self.states[from].next[byte as usize] = to as u32;
+        to
+    }
+
+    /// The number of the state with these stacks.
+    fn keep(&mut self, mut stacks: Stacks) -> usize {
+        stacks.sort_unstable();
+        stacks.dedup();
+        if let Some(&id) = self.ids.get(&stacks) {
+            return id;
+        }
+        let mut first = ByteSet::empty();
+        for top in stacks.iter().filter_map(|s| s.last()) {
+            if let Elem::Byte(set) = self.grammar.rules[top.rule][top.alt][top.elem] {
+                first.union_with(set);
+            }
+        }
+        let positions: usize = stacks.iter().map(Vec::len).sum();
+        self.kept += 1200 + size_of::<Vec<Pos>>() * stacks.len() + size_of::<Pos>() * positions;
+        let stacks = Arc::new(stacks);
+        self.ids.insert(stacks.clone(), self.states.len());
+        self.states.push(State { stacks, first, next: Box::new([0; 256]), mask: None });
+        self.states.len() - 1
+    }
+
+    /// Forgets every state and goes to the one with these stacks.
+    fn restart(&mut self, stacks: Stacks) {
+        self.states.clear();
+        self.ids.clear();
+        self.kept = 0;
+        self.keep(Vec::new());
+        self.now = self.keep(stacks);
+    }
+
+    /// Forgets the other states if they take too much. Numbers from before are not valid after it.
+    fn trim(&mut self) {
+        if self.kept > MAX_KEPT {
+            self.restart(self.states[self.now].stacks.to_vec());
         }
     }
 }
@@ -332,7 +381,7 @@ impl Builder {
     }
 
     fn finish(self) -> Grammar {
-        Grammar { rules: self.rules }
+        Grammar { rules: Arc::new(self.rules) }
     }
 
     fn literal(&self, s: &str) -> Alt {
@@ -952,7 +1001,7 @@ impl<'a> GbnfParser<'a> {
                 return Err(err(format!("undefined rule {name:?}")));
             }
         }
-        Ok(self.builder.finish())
+        self.builder.finish().possible()
     }
 
     fn peek(&self) -> Option<u8> {
@@ -1208,6 +1257,51 @@ mod tests {
         assert!(!matches(&g, "yes 42 extra"));
         assert!(Grammar::gbnf("a ::= \"x\"").is_err());
         assert!(Grammar::gbnf("root ::= missing").is_err());
+        // Nothing matches these.
+        assert!(Grammar::gbnf("root ::= root \"a\" | root \"b\"").is_err());
+        assert!(Grammar::gbnf("root ::= a\na ::= root").is_err());
+        assert!(Grammar::json_schema(&json!({"enum": []})).is_err());
+    }
+
+    #[test]
+    fn recursion_that_reads_nothing_or_much() {
+        let g = Grammar::gbnf(r#"root ::= ("a"?)* "b""#).unwrap();
+        assert!(matches(&g, "b") && matches(&g, "aaab") && !matches(&g, "aa"));
+        // The rule comes back through others that end with it.
+        let g = Grammar::gbnf("root ::= y \"z\"\ny ::= \"a\" w | \"b\"\nw ::= root").unwrap();
+        assert!(matches(&g, "bz") && matches(&g, "aabzzz") && !matches(&g, "aabzz"));
+
+        let g = Grammar::json_object();
+        let long = "ñx".repeat(5000);
+        assert!(matches(&g, &format!(r#"{{"{long}": ["{long}", "{long}"]}}"#)));
+        assert!(matches(&g, &format!(r#"{{"a": [{}1]}}"#, "1, ".repeat(5000))));
+        assert!(matches(&g, &format!(r#"{{"a": {}1{}}}"#, "[".repeat(30), "]".repeat(30))));
+    }
+
+    #[test]
+    fn masks_agree_with_going_byte_by_byte() {
+        let words = ["\"", "a", "\": ", "\": \"b", "{", "{\"", "}", "\"}", "}}", "]", ", ", ", \"", "[1", "1", "ñ", "\\", "n", "\n", ""];
+        let vocab: Vec<Vec<u8>> = words.iter().map(|w| w.as_bytes().to_vec()).collect();
+        for full in [false, true] {
+            let mut st = Grammar::json_object().state();
+            for word in ["{\"", "a", "a", "\": ", "{\"", "ñ", "\": \"b", "\\", "n", "\"}", ", \"", "a", "\": ", "[1", "]", "}"] {
+                let want: Vec<bool> = (vocab.iter())
+                    .map(|bytes| {
+                        let mut to = st.clone();
+                        to.advance(bytes);
+                        !bytes.is_empty() && !to.is_dead()
+                    })
+                    .collect();
+                assert_eq!(st.allowed_tokens(&vocab, |_| false), want, "before {word:?}");
+                assert!(want[words.iter().position(|w| *w == word).unwrap()], "{word:?}");
+                if full {
+                    // Starting again on the way changes nothing.
+                    st.kept = MAX_KEPT + 1;
+                }
+                st.advance(word.as_bytes());
+            }
+            assert!(st.can_finish());
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //!
 //! Texts with other strengths for the LoRA adapters of the model go through it in a pass of their own.
 
-use crate::grammar::{Grammar, GrammarState};
+use crate::grammar::{Grammar, GrammarState, NO_TOKEN};
 use crate::model::{BATCH, Next, Part};
 use crate::{Model, Sampler, Session, TokenLogprob, Tokenizer};
 use forja::nn::KvPool;
@@ -392,12 +392,14 @@ impl<'a> Batch<'a> {
         for (i, row) in ready.into_iter().zip(logits.chunks_exact(self.model.vocabulary())) {
             let slot = &mut self.slots[i];
             let job = slot.job.as_mut().expect("it has run");
-            let mask = job.grammar.as_ref().map(|st| {
+            let mask = job.grammar.as_mut().map(|st| {
                 let vocab = self.vocab.as_ref().expect("built above");
                 st.allowed_tokens(vocab, |id| !job.ignore_end && self.tokenizer.is_end(id))
             });
-            let (id, logprob) = job.sampler.sample_with(row, &job.tokens, job.prompt_len, mask.as_deref());
-            let last = if self.tokenizer.is_end(id) && !job.ignore_end {
+            let (id, logprob) = job.sampler.sample_with(row, &job.tokens, job.prompt_len, mask);
+            let last = if mask.is_some_and(|mask| !mask[id as usize]) {
+                Some(Event::Failed(NO_TOKEN.into()))
+            } else if self.tokenizer.is_end(id) && !job.ignore_end {
                 Some(Event::End)
             } else {
                 if let Some(st) = &mut job.grammar {

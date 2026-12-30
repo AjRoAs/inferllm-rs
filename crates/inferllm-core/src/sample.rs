@@ -404,10 +404,8 @@ impl Sampler {
                 *l += bias;
             }
         }
-        if let Some(allowed) = mask
-            && allowed.len() == adjusted.len()
-            && allowed.iter().any(|&ok| ok)
-        {
+        if let Some(allowed) = mask {
+            assert_eq!(allowed.len(), adjusted.len(), "a mask of another vocabulary");
             for (l, &ok) in adjusted.iter_mut().zip(allowed) {
                 if !ok {
                     *l = f32::NEG_INFINITY;
@@ -562,7 +560,8 @@ impl Sampler {
     }
 
     /// Samples the token that comes after `text`, whose first `prompt` tokens were not generated, with an
-    /// optional grammar `mask`. Returns log-probabilities when [`Sampler::top_logprobs`] is set.
+    /// optional grammar `mask`. Returns log-probabilities when [`Sampler::top_logprobs`] is set. Without any
+    /// token that is both possible and in `mask`, the one returned is not in it: whoever gives one has to look.
     pub fn sample_with(
         &mut self,
         logits: &[f32],

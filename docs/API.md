@@ -273,13 +273,13 @@ En las rutas de OpenAI `code` es `null` o un texto (`invalid_api_key`, `context_
 
 | Estado | Cuándo |
 |---|---|
-| 400 | Opción inválida o no admitida, prompt que no cabe en el contexto |
+| 400 | Opción inválida o no admitida, gramática que ningún texto cumple, prompt que no cabe en el contexto |
 | 401 | Falta la clave o es otra |
 | 403 | Página web de otro sitio, otro nombre en `Host`, o gestionar modelos desde fuera sin clave |
 | 404, 405 | Ruta, modelo o descarga que no existe; método que no es el suyo |
 | 409 | Otro modelo se está cargando, borrar el cargado, descargar lo que ya está |
 | 408, 413, 431 | Petición que tarda más de 30 s en llegar, cuerpo de más de 32 MiB, cabeceras de más de 64 KiB o más de 100 |
-| 500 | Falló al generar |
+| 500 | Falló al generar, o ningún token puede seguir a lo escrito según la gramática |
 | 501 | Ruta de llama.cpp que no está, o `/infill` sin tokens FIM |
 | 502 | Hugging Face o `curl` fallan |
 | 503 | Sin modelo cargado (`model_not_loaded`), más de 512 conexiones, o `fail_on_no_slot` sin huecos |

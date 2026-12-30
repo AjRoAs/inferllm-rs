@@ -266,6 +266,7 @@ fn wrong_requests_are_refused() {
         ("/v1/completions", json!({"prompt": "a", "presence_penalty": 3.0})),
         ("/v1/completions", json!({"prompt": "a", "frequency_penalty": -2.5})),
         ("/v1/completions", json!({"prompt": "a", "grammar": "root ::= missing"})),
+        ("/v1/completions", json!({"prompt": "a", "grammar": "root ::= root \"a\""})),
         (chat, json!({"messages": []})),
         (chat, json!({"messages": ["x"]})),
         (chat, json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}]})),
@@ -578,6 +579,12 @@ fn constrained_json_schema_and_grammar() {
     assert!(matches!(head, "yes" | "no"), "{out:?}");
     assert_eq!(tail.len(), 2, "{out:?}");
     assert!(tail.bytes().all(|b| b.is_ascii_digit()), "{out:?}");
+
+    // 4. The only token that the grammar takes is forbidden: an error, not another token.
+    let stuck = json!({"prompt": "a", "n_predict": 4, "grammar": "root ::= \"yz\"", "logit_bias": [[122, false]]});
+    let stuck = post(address, "/completion", stuck);
+    assert_eq!(stuck.status, 500, "{}", stuck.body);
+    assert!(stuck.body.contains("no token of the model can come next"), "{}", stuck.body);
 }
 
 #[test]
@@ -1228,7 +1235,7 @@ fn models_of_a_directory() {
     let complete = || post(address, "/v1/completions", json!({"prompt": "hello", "max_tokens": 9, "temperature": 0}));
 
     // The page, which runs nothing from outside.
-    for path in ["/", "/app.js", "/style.css"] {
+    for path in ["/", "/app.js", "/style.css", "/icon.svg"] {
         let page = get(path);
         assert_eq!(page.status, 200, "{path}");
         assert!(page.headers.contains("content-security-policy: default-src 'none'"), "{}", page.headers);
