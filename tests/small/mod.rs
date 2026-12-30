@@ -2,6 +2,7 @@
 
 use forja::io;
 use forja::{Device, Rng, Setup, Tensor};
+use inferllm_rs::Lora;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -44,6 +45,22 @@ pub fn vocabulary() -> Vec<String> {
         char::from_u32(c).unwrap().to_string()
     };
     (0..256).map(one).collect()
+}
+
+/// A PEFT adapter of a matrix `[outputs, inputs]` of the last layer, for the model that is in `dir`.
+#[allow(dead_code)]
+pub fn adapter(dir: &Dir, layer: &str, [outputs, inputs]: [usize; 2], strength: f32) -> Lora {
+    let path = dir.0.join(format!("adapter-{layer}"));
+    std::fs::create_dir_all(&path).unwrap();
+    let (mut rng, cpu) = (Rng::new(4), Device::cpu());
+    let mut half = |n: &str, shape: &[usize]| {
+        (format!("base_model.model.model.layers.1.{layer}.lora_{n}.weight"), Tensor::randn(shape, &mut rng, &cpu))
+    };
+    let tensors = [half("A", &[2, inputs]), half("B", &[outputs, 2])].into();
+    io::save(path.join("adapter_model.safetensors"), &tensors).unwrap();
+    let config = json!({"peft_type": "LORA", "r": 2, "lora_alpha": 2, "target_modules": [layer.rsplit('.').next()]});
+    std::fs::write(path.join("adapter_config.json"), config.to_string()).unwrap();
+    Lora { path, strength }
 }
 
 /// Two layers of Qwen2, whose heads share keys and values or not.

@@ -5,7 +5,7 @@ mod small;
 use inferllm_rs::server::{Options, Wish, serve};
 use inferllm_rs::{Sampler, Source, Tokenizer, generate};
 use serde_json::{Value as Json, json};
-use small::{Dir, setup, write};
+use small::{Dir, adapter, setup, write};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::channel;
@@ -27,6 +27,11 @@ fn start(name: &'static str, parallel: usize, key: Option<&str>) -> (SocketAddr,
 }
 
 fn start_with(name: &'static str, parallel: usize, key: Option<&str>, defaults: Json) -> (SocketAddr, Want) {
+    start_all(name, parallel, key, defaults, None)
+}
+
+/// With an adapter of that strength, if any.
+fn start_all(name: &'static str, parallel: usize, key: Option<&str>, defaults: Json, lora: Option<f32>) -> (SocketAddr, Want) {
     let defaults = defaults.as_object().unwrap().clone();
     let key = key.map(str::to_string);
     let (address, where_) = channel();
@@ -37,6 +42,7 @@ fn start_with(name: &'static str, parallel: usize, key: Option<&str>, defaults: 
             path: dir.0.clone(),
             name: Some("small".into()),
             template: Some(TEMPLATE.into()),
+            loras: lora.map_or(Vec::new(), |strength| vec![adapter(&dir, "mlp.down_proj", [64, 128], strength)]),
             ..Wish::default()
         };
         let options = Options { setup: device(), parallel, context: Some(512), key, defaults, ..Options::default() };
@@ -49,7 +55,8 @@ fn start_with(name: &'static str, parallel: usize, key: Option<&str>, defaults: 
     let address = where_.recv().unwrap();
     let dir = Dir::new(&format!("{name}-alone"));
     write(&dir, 2);
-    let source = Source::open(&dir.0, &setup()).unwrap();
+    let loras = lora.map_or(Vec::new(), |strength| vec![adapter(&dir, "mlp.down_proj", [64, 128], strength)]);
+    let source = Source::open_with(&dir.0, &setup(), &loras, false).unwrap();
     let (model, tokenizer): (_, Tokenizer) = (source.load().unwrap(), source.tokenizer().unwrap());
     let want = move |prompt: &str, max: usize| {
         let ids = tokenizer.encode(prompt, true);
@@ -763,6 +770,45 @@ fn completions_of_llama() {
         let answer = ask(wrong.clone());
         assert_eq!(answer.status, 400, "{wrong}: {}", answer.body);
         assert_eq!(answer.json()["error"]["code"], 400);
+    }
+}
+
+/// The adapters of the server, with their strengths or with others for a text or for all.
+#[test]
+fn adapters() {
+    let (address, want) = start_all("adapters", 2, None, json!({}), Some(0.5));
+    let (_, plain) = start("no-adapters", 1, None);
+    assert_ne!(want("hello", 20), plain("hello", 20));
+    let all = send(address, &request("GET", "/lora-adapters", "", "")).json();
+    assert_eq!((all.as_array().unwrap().len(), &all[0]["id"], &all[0]["scale"]), (1, &json!(0), &json!(0.5)));
+    let ask = |lora: Json| {
+        post(address, "/completion", json!({"prompt": "hello", "n_predict": 20, "temperature": 0, "lora": lora}))
+    };
+    for same in [json!(null), json!([]), json!([{"id": 0, "scale": 0.5}])] {
+        let answer = ask(same.clone()).json();
+        assert_eq!(answer["content"], want("hello", 20), "{same}");
+        assert_eq!(answer["generation_settings"]["lora"], json!([{"id": 0, "scale": 0.5}]));
+    }
+    // Another strength for one text, and for all those that come after.
+    let half = |scale: Json| json!([{"id": 0, "scale": scale}]);
+    let whole = start_all("whole-adapter", 1, None, json!({}), Some(2.0)).1("hello", 20);
+    assert_ne!(whole, want("hello", 20));
+    let other = ask(half(json!(2))).json();
+    assert_eq!((&other["content"], &other["generation_settings"]["lora"]), (&json!(whole), &half(json!(2.0))));
+    assert_eq!(ask(half(json!(0))).json()["content"], plain("hello", 20));
+    assert_eq!(ask(json!([{"id": 1, "scale": 0}])).json()["content"], plain("hello", 20));
+    let open_ai = json!({"prompt": "hello", "max_tokens": 20, "temperature": 0, "lora": half(json!(2))});
+    assert_eq!(post(address, "/v1/completions", open_ai).json()["choices"][0]["text"], whole);
+    assert_eq!(ask(json!([])).json()["content"], want("hello", 20));
+    assert_eq!(post(address, "/lora-adapters", half(json!(2))).json(), json!({"success": true}));
+    assert_eq!(ask(json!([])).json()["content"], whole);
+    assert_eq!(send(address, &request("GET", "/lora-adapters", "", "")).json()[0]["scale"], 2.0);
+    // One that is not named is off.
+    assert_eq!(post(address, "/lora-adapters", json!([])).status, 200);
+    assert_eq!(ask(json!(null)).json()["content"], plain("hello", 20));
+    for wrong in [json!([{"id": 0}]), json!([{"id": 1, "scale": 0.5}]), json!([{"id": 0, "scale": 1e300}]), json!({"id": 0}), json!([1])] {
+        assert_eq!(ask(wrong.clone()).status, 400, "{wrong}");
+        assert_eq!(post(address, "/lora-adapters", wrong.clone()).status, 400, "{wrong}");
     }
 }
 

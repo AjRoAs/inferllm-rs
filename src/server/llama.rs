@@ -31,9 +31,10 @@ const OFF: [Off; 11] = [
     ("reasoning_budget_tokens", |v| v < 0.0),
 ];
 
-/// The method of a path of this module, `None` if it is not one.
-pub(super) fn method(path: &str) -> Option<&'static str> {
+/// The method of a path of this module, `None` if it is not one. The `given` one, if it takes several.
+pub(super) fn method(path: &str, given: &str) -> Option<&'static str> {
     match path {
+        "/lora-adapters" if given == "POST" => Some("POST"),
         "/props" | "/slots" | "/metrics" | "/lora-adapters" => Some("GET"),
         "/completion" | "/infill" | "/tokenize" | "/detokenize" | "/apply-template" => Some("POST"),
         "/chat/completions/input_tokens" | "/v1/chat/completions/input_tokens" => Some("POST"),
@@ -65,11 +66,24 @@ pub(super) struct Native {
 }
 
 impl Server<'_> {
+    /// The adapters of the model, as llama.cpp gives them.
+    fn loras(&self) -> impl Iterator<Item = Json> {
+        self.face.wish.loras.iter().zip(self.face.strengths()).enumerate().map(|(id, (l, scale))| {
+            json!({"id": id, "path": l.path.to_string_lossy(), "scale": scale, "task_name": "", "prompt_prefix": ""})
+        })
+    }
+
     pub(super) fn llama(&self, path: &str, r: &Request) -> Result<Reply, Refusal> {
         let whole = match path {
             "/props" => self.props()?,
             "/slots" => self.slots(&r.query)?,
-            "/lora-adapters" => json!([]),
+            "/lora-adapters" if r.method == "POST" => {
+                let wanted = serde_json::from_slice(&r.body).unwrap_or_default();
+                let new = strengths(self.face, &wanted)?;
+                *self.face.strengths.lock().unwrap_or_else(PoisonError::into_inner) = new;
+                json!({"success": true})
+            }
+            "/lora-adapters" => self.loras().collect(),
             "/tokenize" => self.tokenize(&object(&r.body)?)?,
             "/detokenize" => self.detokenize(&object(&r.body)?)?,
             "/apply-template" => {
@@ -345,7 +359,7 @@ impl Server<'_> {
         let mut sampler = Sampler::new(temperature, top_k, top_p, min_p, seed.into());
         sampler.presence_penalty = presence;
         sampler.frequency_penalty = frequency;
-        let Tuned { chain, repeat, last } = tune(body, &mut sampler, self.context)?;
+        let Tuned { chain, repeat, last, strengths } = tune(body, &mut sampler, self.context, self.face)?;
         sampler.last = Some(last);
         sampler.raw_logprobs = true;
         sampler.top_logprobs = (probs > 0).then_some(probs);
@@ -376,7 +390,8 @@ impl Server<'_> {
             "stop": stops, "max_tokens": max, "n_predict": max, "n_keep": 0, "n_discard": 0,
             "ignore_eos": ignore_end, "stream": stream, "n_probs": probs, "min_keep": 0,
             "grammar": given("grammar").cloned().unwrap_or_else(|| "".into()),
-            "samplers": chain, "timings_per_token": timings, "post_sampling_probs": false, "lora": [],
+            "samplers": chain, "timings_per_token": timings, "post_sampling_probs": false,
+            "lora": strengths.iter().enumerate().map(|(id, scale)| json!({"id": id, "scale": scale})).collect::<Json>(),
         });
         Ok(Native {
             ask: Ask {
@@ -395,6 +410,7 @@ impl Server<'_> {
                 ignore_end,
                 stream,
                 usage: false,
+                strengths,
             },
             silent: max == 0,
             tokens: stream || flag(given("return_tokens"), "return_tokens")?,
@@ -587,20 +603,54 @@ pub(super) struct Tuned {
     chain: Vec<&'static str>,
     repeat: f32,
     last: usize,
+    /// Of each adapter of the model.
+    pub strengths: Vec<f32>,
+}
+
+impl manage::Face {
+    fn strengths(&self) -> Vec<f32> {
+        self.strengths.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+/// The strength of each adapter in a list of `id` and `scale`. One that is not in it is off, as in llama.cpp.
+fn strengths(face: &manage::Face, wanted: &Json) -> Result<Vec<f32>, Refusal> {
+    let form = "the adapters must be a list of id and scale";
+    let Some(wanted) = wanted.as_array() else {
+        return bad(form);
+    };
+    let mut out = vec![0.0; face.free.len()];
+    for one in wanted {
+        let scale = one["scale"].as_f64().map(|s| s as f32).filter(|s| s.is_finite());
+        let (Some(id), Some(scale)) = (one["id"].as_u64(), scale) else {
+            return bad(form);
+        };
+        match usize::try_from(id).ok().and_then(|id| out.get_mut(id)) {
+            Some(place) => *place = scale,
+            None if scale == 0.0 => {}
+            None => return bad(format!("there is no adapter {id}, see GET /lora-adapters")),
+        }
+    }
+    let fixed = |&i: &usize| !face.free[i] && out[i] != face.wish.loras[i].strength;
+    match (0..out.len()).find(fixed) {
+        Some(i) => bad(format!("adapter {i} is a part of the weights, and its scale is always {}", face.wish.loras[i].strength)),
+        None => Ok(out),
+    }
 }
 
 /// The options of sampling that OpenAI does not have and llama.cpp takes in every path that generates:
 /// changes `sampler` by those that are done here, and refuses the others.
-pub(super) fn tune(body: &Map<String, Json>, sampler: &mut Sampler, context: usize) -> Result<Tuned, Refusal> {
+pub(super) fn tune(body: &Map<String, Json>, sampler: &mut Sampler, context: usize, face: &manage::Face) -> Result<Tuned, Refusal> {
     let given = |name: &str| body.get(name).filter(|v| !v.is_null());
     let on = |(name, off): &Off| given(name).is_some_and(|v| !v.as_f64().is_some_and(off));
     if let Some((name, _)) = OFF.iter().find(|&option| on(option)) {
         return bad(format!("{name} is not supported"));
     }
-    let scaled = |l: &Json| l["scale"].as_f64() != Some(0.0);
-    if given("lora").is_some_and(|l| l.as_array().is_none_or(|l| l.iter().any(scaled))) {
-        return bad("lora is not supported");
-    }
+    let strengths = match given("lora") {
+        // An empty list is none given, as in llama.cpp.
+        Some(wanted) if wanted.as_array().is_none_or(|all| !all.is_empty()) => strengths(face, wanted)?,
+        _ => face.strengths(),
+    };
     if flag(given("grammar_lazy"), "grammar_lazy")? {
         return bad("grammar_lazy is not supported");
     }
@@ -625,7 +675,7 @@ pub(super) fn tune(body: &Map<String, Json>, sampler: &mut Sampler, context: usi
             sampler.keep(&names).map_err(|e| Refusal(400, e.to_string(), None))?
         }
     };
-    Ok(Tuned { chain, repeat, last })
+    Ok(Tuned { chain, repeat, last, strengths })
 }
 
 /// How long a text took. Reading ends with the first token, and writing is what comes after it.

@@ -93,7 +93,7 @@ fn every_text_is_the_one_it_gives_alone() {
             let (prompt, sampler) = (prompt.clone(), sampler.clone());
             ids.push(
                 batch
-                    .submit(Request { prompt, max: *max, sampler, ignore_end: false, grammar: None })
+                    .submit(Request { prompt, max: *max, sampler, ignore_end: false, grammar: None, strengths: None })
                     .unwrap(),
             );
             (0..2).for_each(|_| step(&mut batch, &mut all));
@@ -206,7 +206,7 @@ fn what_cannot_be_done_is_refused() {
 /// Qwen3.5, Dory 2.0, Mamba (whose state cannot go back to an earlier position), Mixtral (MoE), and Hy-MT2.
 #[test]
 fn other_kinds_of_layers() {
-    for name in ["small-qwen35", "small-hunyuan", "small-mixtral", "small-mamba", "small-dory/model.gguf"] {
+    for name in ["small-qwen35", "small-hunyuan", "small-mixtral", "small-qwen2moe", "small-mamba", "small-dory/model.gguf"] {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
         let source = Source::open(dir, &small::setup()).unwrap();
         let (model, tokenizer) = (source.load().unwrap(), source.tokenizer().unwrap());
@@ -248,5 +248,46 @@ fn other_kinds_of_layers() {
         let linear = matches!(name, "small-qwen35" | "small-mamba" | "small-dory/model.gguf");
         let kept = if linear { [111, 0] } else { [111, 60] };
         assert_eq!([got[0].cached, got[1].cached], kept, "{name}");
+    }
+}
+
+/// Texts with other strengths for two adapters go together, and each is the one of a model loaded with them. What one
+/// has read is of no use to the others.
+#[test]
+fn each_text_has_its_adapters() {
+    let dir = small::Dir::new("strengths");
+    small::write(&dir, 2);
+    let open = |[a, b]: [f32; 2]| {
+        let loras = [small::adapter(&dir, "mlp.down_proj", [64, 128], a), small::adapter(&dir, "self_attn.q_proj", [64, 64], b)];
+        let source = Source::open_with(&dir.0, &small::setup(), &loras, false).unwrap();
+        (source.load().unwrap(), source.tokenizer().unwrap())
+    };
+    let (model, tokenizer) = open([0.5, 0.0]);
+    assert!(model.adapters().eq([(0.5, true), (0.0, true)]));
+    let all_strengths = [None, Some([1.0, 0.25]), Some([0.0, 0.0]), Some([0.5, 0.0]), Some([0.0, 1.0])];
+    let mut batch = Batch::new(&model, &tokenizer, 4, 4096, None);
+    let (mut all, mut ids) = (All::new(), Vec::new());
+    let prompt = tokens(90, 8);
+    for round in 0..2 {
+        for strengths in all_strengths {
+            let strengths = strengths.map(|s| s.to_vec());
+            ids.push(batch.submit(Request { strengths, ..greedy(prompt.clone(), 25 + round) }).unwrap());
+            step(&mut batch, &mut all);
+        }
+    }
+    finish(&mut batch, &mut all);
+    let mut different = std::collections::BTreeSet::new();
+    for (i, id) in ids.iter().enumerate() {
+        let strengths = all_strengths[i % 5];
+        let want = alone(&open(strengths.unwrap_or([0.5, 0.0])).0, &tokenizer, &prompt, 25 + i / 5, Sampler::greedy());
+        assert_eq!(all[id].tokens, want, "text {i}, {strengths:?}");
+        different.insert(want[..20.min(want.len())].to_vec());
+    }
+    assert_eq!(different.len(), 4, "the adapters change nothing");
+    // The first with each strengths reads it all, and the fourth waits for the first, which has the same.
+    let cached: Vec<usize> = ids[..5].iter().map(|id| all[id].cached).collect();
+    assert_eq!(cached, [0, 0, 0, 89, 0]);
+    for wrong in [vec![1.0], vec![f32::NAN, 1.0]] {
+        assert!(batch.submit(Request { strengths: Some(wrong), ..greedy(vec![1], 1) }).is_err());
     }
 }

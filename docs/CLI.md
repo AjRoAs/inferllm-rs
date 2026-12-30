@@ -67,7 +67,16 @@ Entre paréntesis, los otros nombres que valen.
 | `--dtype` | `f32`, `f16`, `bf16`, `tf32`. Con `tf32` las GPU de NVIDIA (CUDA y Vulkan) leen antes los prompts, a cambio de redondear las activaciones: [medidas](RESULTADOS.md#dory-20-dory2) |
 | `--quant` | Cuantiza al cargar: `q4_k`, `q4_k,output=q8_0` |
 | `--imatrix` | Matriz de importancia para `--quant` |
+| `--lora`, `--lora-scaled` | Adaptadores LoRA: `ARCHIVO,...` y `ARCHIVO:FUERZA,...`, que se pueden repetir. Con un modelo GGUF, un adaptador GGUF; con un directorio de Hugging Face, uno de PEFT. No vale en `gptq`, `awq`, `tokenize` ni `template`. [Más](#adaptadores-lora) |
 | `-t` (`--threads`) | Hilos de la CPU |
+
+### Adaptadores LoRA
+
+- **Los pesos no cambian:** el adaptador se suma en cada producto, también sobre pesos cuantizados, GPTQ y AWQ. Con varios, se suman todos.
+- **`convert` los funde** en el modelo que escribe, antes de cuantizar. Sobre GPTQ y AWQ es un error.
+- **Con `--draft`,** solo los usa el modelo grande.
+- **Son un error:** un adaptador de otro formato que el modelo (lo pasa `convert_lora_to_gguf.py` de llama.cpp), uno que nombra una matriz que no hay o de otro tamaño, DoRA, aLoRA, y uno que cambia la tabla de embeddings cuando también es la matriz de salida.
+- **No se comprueba que el adaptador sea de ese modelo.** Uno de otro con las mismas medidas se aplica y da un texto malo.
 
 ### Texto
 

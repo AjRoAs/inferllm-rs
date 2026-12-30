@@ -4,6 +4,8 @@
 
 use std::collections::BTreeSet;
 
+use inferllm_rs::Lora;
+
 type Error = Box<dyn std::error::Error>;
 
 /// Commands that write text, those that measure one, and those that load a model.
@@ -13,6 +15,9 @@ const READ: &[&str] = &["perplexity", "imatrix", "gptq", "awq"];
 const TEXT: &[&str] = &["generate", "chat", "margin", "logprobs"];
 const RUN: &[&str] =
     &["generate", "chat", "serve", "margin", "logprobs", "bench", "perplexity", "imatrix", "gptq", "awq"];
+/// Not `gptq` and `awq`, which copy the tensors that they do not quantize from the files.
+const ADAPT: &[&str] =
+    &["generate", "chat", "serve", "margin", "logprobs", "bench", "perplexity", "imatrix", "convert"];
 const ALL: &[&str] = &[];
 
 struct Opt {
@@ -39,6 +44,8 @@ const OPTIONS: &[Opt] = &[
     with(&["--dtype"], ALL),
     with(&["--quant"], ALL),
     with(&["--imatrix"], ALL),
+    with(&["--lora"], ADAPT),
+    with(&["--lora-scaled"], ADAPT),
     with(&["-t", "--threads"], ALL),
     with(&["-p", "--prompt"], &["generate", "chat", "margin", "logprobs", "tokenize", "bench"]),
     with(
@@ -237,6 +244,25 @@ impl Args {
         }
     }
 
+    /// The adapters of `--lora FILE,...` and `--lora-scaled FILE:STRENGTH,...`.
+    pub fn loras(&self) -> Result<Vec<Lora>, Error> {
+        let files = |name| self.each(name).flat_map(|v| v.split(','));
+        let plain = files("--lora").map(|path| Ok(Lora { path: path.into(), strength: 1.0 }));
+        let scaled = files("--lora-scaled").map(|one| {
+            // The last colon: a path of Windows has another.
+            let read = one.rsplit_once(':').and_then(|(path, n)| Some((path, n.parse::<f32>().ok()?)));
+            match read.filter(|(_, n)| n.is_finite()) {
+                Some((path, strength)) => Ok(Lora { path: path.into(), strength }),
+                None => Err(format!("--lora-scaled {one}: it must be FILE:STRENGTH")),
+            }
+        });
+        let all = plain.chain(scaled).collect::<Result<Vec<_>, _>>()?;
+        match all.iter().any(|l| l.path.as_os_str().is_empty()) {
+            true => Err("--lora and --lora-scaled need the path of an adapter".into()),
+            false => Ok(all),
+        }
+    }
+
     /// The options that [`forja::Setup::from_args`] reads. `best` gives the id of the best device, for
     /// `-ngl` without `--device`.
     pub fn setup(&self, best: impl FnOnce() -> String) -> Result<Vec<String>, Error> {
@@ -355,6 +381,22 @@ mod tests {
             assert!(args(&format!("generate --temp={wrong}")).unwrap().number::<f64>("--temp").is_err(), "{wrong}");
         }
         assert!(args("serve --port 99999").unwrap().number::<u16>("--port").is_err());
+    }
+
+    #[test]
+    fn adapters() {
+        let of = |line: &str| {
+            let all = args(line).unwrap().loras().ok()?;
+            Some(all.iter().map(|l| (l.path.to_str().unwrap().to_string(), l.strength)).collect::<Vec<_>>())
+        };
+        let want = [("a", 1.0), ("b", 1.0), ("c", 1.0), (r"C:\d", 0.5), ("e", -2.0)];
+        let line = r"generate --lora a,b --lora-scaled C:\d:0.5,e:-2 --lora c";
+        assert_eq!(of(line), Some(want.map(|(path, n)| (path.to_string(), n)).to_vec()));
+        assert_eq!(of("chat"), Some(Vec::new()));
+        for wrong in ["--lora=", "--lora a,", "--lora-scaled a", "--lora-scaled a:x", "--lora-scaled a:nan", "--lora-scaled :1"] {
+            assert_eq!(of(&format!("generate {wrong}")), None, "{wrong}");
+        }
+        assert!(args("gptq --lora a").is_err());
     }
 
     /// A name for two options would hide the second.

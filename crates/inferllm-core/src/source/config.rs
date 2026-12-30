@@ -93,8 +93,8 @@ pub(super) fn model_metadata(config: &Json) -> Result<Metadata> {
         arch @ ("llama" | "qwen2" | "qwen3" | "gemma" | "gemma2" | "mamba") => arch,
         "mistral" if config[WITHIN] == "mistral3" => "mistral3",
         "mistral" | "mixtral" => "llama",
-        "qwen2_moe" => "qwen2",
-        "qwen3_moe" => "qwen3",
+        "qwen2_moe" => "qwen2moe",
+        "qwen3_moe" => "qwen3moe",
         "ministral3" => "mistral3",
         "gemma3_text" => "gemma3",
         "qwen3_5_text" => "qwen35",
@@ -202,7 +202,12 @@ pub(super) fn model_metadata(config: &Json) -> Result<Metadata> {
     {
         put("expert_count", Value::U32(experts));
         put("expert_used_count", Value::U32(int("num_experts_per_tok").unwrap_or(2)));
-        let norm = config["norm_topk_prob"].as_bool().unwrap_or(true);
+        // Mixtral always does, and those of Qwen only if they say so.
+        let norm = config["norm_topk_prob"].as_bool().unwrap_or(arch == "llama");
+        let mixed = config["mlp_only_layers"].as_array().is_some_and(|l| !l.is_empty());
+        if mixed || int("decoder_sparse_step").is_some_and(|n| n != 1) {
+            return refuse("a model with experts in only some of its layers");
+        }
         put("expert_weights_norm", Value::Bool(norm));
     }
     let eps = config["rms_norm_eps"].as_f64().unwrap_or(1e-6);

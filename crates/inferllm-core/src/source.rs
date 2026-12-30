@@ -9,10 +9,10 @@ mod vocabulary;
 
 use crate::delta::DeltaState;
 use crate::mamba::MambaState;
-use crate::model::{HEAD, Layer, Shares, TABLE};
+use crate::model::{Attached, HEAD, Layer, Shares, TABLE};
 use crate::{Config, Model, Template, Tokenizer};
 use forja::io::gguf::{self, Value};
-use forja::io::{Remap, Storage, Weight, Weights};
+use forja::io::{Adapter, Remap, Storage, Weight, Weights};
 use forja::nn::KvCache;
 use forja::placement::Blocks;
 use forja::{DType, Device, Error, Result, Setup, Tensor};
@@ -26,6 +26,14 @@ pub type Metadata = BTreeMap<String, Value>;
 pub const ROPE_FACTORS: &str = "rope_freqs";
 const ROPE_FACTORS_TENSOR: &str = "rope_freqs.weight";
 
+/// A LoRA adapter to open with a model: a GGUF file of llama.cpp, or a directory of PEFT.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lora {
+    pub path: PathBuf,
+    /// What multiplies its change, besides the scale that it has: 1 is as it was trained.
+    pub strength: f32,
+}
+
 pub struct Source {
     /// By the names of GGUF, so `--quant output=q8_0` works with both formats.
     pub weights: Weights,
@@ -36,6 +44,8 @@ pub struct Source {
     tied: bool,
     /// Whether the text is a part of a model that also reads images.
     part: bool,
+    /// Those that are beside the weights.
+    adapters: Vec<Attached>,
 }
 
 /// Names in a layer: Hugging Face's, after `model.layers.N.`, and GGUF's, after `blk.N.`.
@@ -361,9 +371,63 @@ impl Source {
     /// Opens a GGUF file, or the directory of a model of Hugging Face or a file of weights in it,
     /// with the device and the types of `setup`.
     pub fn open(path: impl AsRef<Path>, setup: &Setup) -> Result<Source> {
+        Source::open_with(path, setup, &[], false)
+    }
+
+    /// [`Source::open`] with adapters, whose names must be those of the files of the model: PEFT for a directory
+    /// of Hugging Face, llama.cpp for a GGUF model.
+    ///
+    /// They stay beside the weights, which are used as they are stored. With `merge` they are added to them before
+    /// quantizing, as is needed to write the model, and it is an error over GPTQ and AWQ.
+    pub fn open_with(path: impl AsRef<Path>, setup: &Setup, loras: &[Lora], merge: bool) -> Result<Source> {
         let path = path.as_ref();
-        let weights = setup.open(path)?;
+        let mut weights = setup.open(path)?;
+        // What the adapters change of the table of embeddings and of the output matrix.
+        let (mut table, mut head) = (false, false);
+        let mut adapters = Vec::new();
+        for lora in loras {
+            let of = |e: Error| {
+                let why = if let Error::Format(why) = e { why } else { e.to_string() };
+                bad(format!("{}: {why}", lora.path.display()))
+            };
+            let adapter = Adapter::open(&lora.path).map_err(of)?;
+            let hugging_face = weights.gguf().is_none();
+            for name in adapter.pairs.keys().chain(adapter.whole.keys()) {
+                if hugging_face == (name.starts_with("blk.") || [TABLE, HEAD].contains(&name.as_str())) {
+                    return Err(of(bad(
+                        "a GGUF model needs an adapter in GGUF, and a directory of Hugging Face one of PEFT: \
+                         convert_lora_to_gguf.py of llama.cpp converts them",
+                    )));
+                }
+                table |= [TABLE, "embed_tokens.weight", "backbone.embeddings.weight"].iter().any(|t| name.ends_with(t));
+                head |= name == HEAD || name.ends_with("lm_head.weight");
+            }
+            weights = match merge {
+                true => weights.lora(&adapter, lora.strength),
+                false => weights.lora_apart(&adapter, lora.strength),
+            }
+            .map_err(of)?;
+            adapters.push((lora.strength, adapter));
+        }
+        // With the names of the model once it is read. What `remap` does not take is not of a matrix as it is.
+        let attached = |remap: &Remap| -> Vec<Attached> {
+            let one = |(strength, adapter): &(f32, Adapter)| match adapter.rename(remap) {
+                Ok(a) => Attached {
+                    strength: *strength,
+                    free: !merge && a.whole.is_empty(),
+                    scales: a.pairs.iter().map(|(name, pair)| (name.clone(), pair.scale())).collect(),
+                },
+                Err(_) => Attached { strength: *strength, ..Attached::default() },
+            };
+            adapters.iter().map(one).collect()
+        };
+        // PEFT changes only the table, and llama.cpp does not take it.
+        let shared = |weights: &Weights| match table && !weights.contains(HEAD) {
+            true => Err(bad("an adapter of the table of embeddings, which is also the output matrix, is not supported")),
+            false => Ok(()),
+        };
         if let Some(g) = weights.gguf() {
+            shared(&weights)?;
             let metadata = g.metadata.clone();
             return Ok(Source {
                 weights,
@@ -371,6 +435,7 @@ impl Source {
                 dir: None,
                 tied: false,
                 part: false,
+                adapters: attached(&Remap::new()),
             });
         }
         let dir = if path.is_dir() {
@@ -384,9 +449,11 @@ impl Source {
         let mut metadata = config::model_metadata(&config)?;
         let arch = metadata["general.architecture"].as_str().unwrap_or_default().to_string();
         let moe = metadata.contains_key(&format!("{arch}.expert_count"));
-        let tied = config["tie_word_embeddings"] == true && repeats_the_table(path, &arch)?;
+        // If an adapter changes one of the two, they are no longer the same.
+        let tied = config["tie_word_embeddings"] == true && !table && !head && repeats_the_table(path, &arch)?;
         let weights = weights.remap(names(tied, &arch, moe)?)?;
         check(&weights, &config, &arch)?;
+        shared(&weights)?;
         let optional = |name: &str| {
             let path = dir.join(name);
             if path.is_file() {
@@ -406,6 +473,7 @@ impl Source {
             dir: Some(dir.to_path_buf()),
             tied,
             part,
+            adapters: attached(&names(tied, &arch, moe)?),
         })
     }
 
@@ -489,7 +557,9 @@ impl Source {
 
     /// Reads the weights.
     pub fn load(&self) -> Result<Model> {
-        Model::with_config(&self.weights, self.config()?)
+        let mut model = Model::with_config(&self.weights, self.config()?)?;
+        model.attach(&self.adapters);
+        Ok(model)
     }
 
     /// Writes the weights as they are loaded. A model of Hugging Face becomes a GGUF file, like

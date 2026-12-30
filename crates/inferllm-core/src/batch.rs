@@ -6,6 +6,8 @@
 //! write have their caches in a [`KvPool`], where a step of all takes as many operations as a step
 //! of one. The caches stay after a text ends: a prompt that starts like something already read
 //! continues from there.
+//!
+//! Texts with other strengths for the LoRA adapters of the model go through it in a pass of their own.
 
 use crate::grammar::{Grammar, GrammarState};
 use crate::model::{BATCH, Next, Part};
@@ -13,6 +15,7 @@ use crate::{Model, Sampler, Session, TokenLogprob, Tokenizer};
 use forja::nn::KvPool;
 use forja::{DType, Error, Result};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// Fewer common tokens than this are read again instead of copying a cache.
 const WORTH: usize = 16;
@@ -29,6 +32,8 @@ pub struct Request {
     pub ignore_end: bool,
     /// Optional byte-level grammar constraining generated tokens.
     pub grammar: Option<Grammar>,
+    /// The strength of each adapter of the model for this text. By default, those it was loaded with.
+    pub strengths: Option<Vec<f32>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -68,6 +73,9 @@ struct Job {
     ignore_end: bool,
     grammar: Option<GrammarState>,
     started: bool,
+    strengths: Vec<f32>,
+    /// The model with those strengths, if they are not the ones of the batch.
+    model: Option<Arc<Model>>,
 }
 
 /// Where the keys and values of a slot are.
@@ -82,6 +90,8 @@ struct Slot {
     cache: Cache,
     /// The tokens behind the positions of `cache`. With a job, the first ones of its own.
     seen: Vec<u32>,
+    /// Of the adapters that `cache` was made with: it is of no use with others.
+    strengths: Vec<f32>,
     job: Option<Job>,
     /// When it last had a job.
     used: u64,
@@ -135,7 +145,7 @@ impl<'a> Batch<'a> {
     ) -> Batch<'a> {
         assert!(slots > 0, "a batch without slots");
         let empty = model.session(cache);
-        let slot = |_| Slot { cache: Cache::Own(empty.clone()), seen: Vec::new(), job: None, used: 0 };
+        let slot = |_| Slot { cache: Cache::Own(empty.clone()), seen: Vec::new(), strengths: Vec::new(), job: None, used: 0 };
         Batch {
             model,
             tokenizer,
@@ -183,6 +193,14 @@ impl<'a> Batch<'a> {
         if let Some(id) = r.prompt.iter().find(|&&id| id as usize >= self.model.vocabulary()) {
             return Err(Error::Format(format!("the model has no token {id}")));
         }
+        let loaded: Vec<f32> = self.model.adapters().map(|(strength, _)| strength).collect();
+        let strengths = r.strengths.unwrap_or_else(|| loaded.clone());
+        let jobs = self.waiting.iter().chain(self.slots.iter().filter_map(|s| s.job.as_ref()));
+        let model = match { jobs }.find(|j| j.strengths == strengths) {
+            Some(job) => job.model.clone(),
+            None if strengths == loaded => None,
+            None => Some(Arc::new(self.model.with_strengths(&strengths)?)),
+        };
         self.clock += 1;
         let prompt_len = r.prompt.len();
         self.waiting.push_back(Job {
@@ -194,6 +212,8 @@ impl<'a> Batch<'a> {
             ignore_end: r.ignore_end,
             grammar: r.grammar.map(|g| g.state()),
             started: false,
+            strengths,
+            model,
         });
         Ok(self.clock)
     }
@@ -220,12 +240,13 @@ impl<'a> Batch<'a> {
             if working >= self.allowed {
                 return;
             }
-            let tokens = &self.waiting[next].tokens;
+            let Job { tokens, strengths, .. } = &self.waiting[next];
             // The last token always goes through the model: its logits are needed.
             let usable = &tokens[..tokens.len() - 1];
             let linear = self.linear();
             // Linear attention cannot go back: either all that was read is the beginning, or none.
             let have = |s: &Slot| match common(&s.seen, usable) {
+                _ if s.strengths != *strengths => 0,
                 n if linear && n < s.seen.len() => 0,
                 n => n,
             };
@@ -234,7 +255,8 @@ impl<'a> Batch<'a> {
                 .expect("there are slots");
             // Another text is reading the same beginning: wait for it instead of reading it twice.
             let reading = self.slots.iter().filter(|s| s.left() > 1);
-            let soon = reading.filter_map(|s| s.job.as_ref()).map(|j| common(&j.tokens, usable));
+            let alike = reading.filter_map(|s| s.job.as_ref()).filter(|j| j.strengths == *strengths);
+            let soon = alike.map(|j| common(&j.tokens, usable));
             if !linear && soon.max().is_some_and(|n| n >= kept + WORTH) {
                 next += 1;
                 continue;
@@ -251,6 +273,7 @@ impl<'a> Batch<'a> {
             let kept = self.begin(source, target, kept);
             let slot = &mut self.slots[target];
             slot.seen.extend_from_slice(&job.tokens[..kept]);
+            slot.strengths.clone_from(&job.strengths);
             if !job.started {
                 job.started = true;
                 events.push((job.id, Event::Start { cached: kept }));
@@ -368,13 +391,33 @@ impl<'a> Batch<'a> {
         events
     }
 
-    /// Runs the next `takes[i]` tokens of each slot `i`. Returns the slots that have none left, and
-    /// the logits of each of them one after another.
+    /// Runs the next `takes[i]` tokens of each slot `i`, with a pass for each model there is. Returns the slots that
+    /// have none left, and the logits of each of them one after another.
     fn run(&mut self, takes: &[usize]) -> (Vec<usize>, Vec<f32>) {
+        let mut passes: Vec<(Option<Arc<Model>>, Vec<usize>)> = Vec::new();
+        for (i, slot) in self.slots.iter().enumerate() {
+            let Some(job) = slot.job.as_ref().filter(|_| takes[i] > 0) else { continue };
+            match passes.iter_mut().find(|(_, of)| self.slots[of[0]].strengths == slot.strengths) {
+                Some((_, of)) => of.push(i),
+                None => passes.push((job.model.clone(), vec![i])),
+            }
+        }
+        let (mut ready, mut logits) = (Vec::new(), Vec::new());
+        for (model, of) in passes {
+            let takes: Vec<usize> = (0..takes.len()).map(|i| if of.contains(&i) { takes[i] } else { 0 }).collect();
+            let (some, more) = self.pass(model.as_deref().unwrap_or(self.model), &takes);
+            ready.extend(some);
+            logits.extend(more);
+        }
+        (ready, logits)
+    }
+
+    /// [`Batch::run`] of the slots that go through the same model.
+    fn pass(&mut self, model: &Model, takes: &[usize]) -> (Vec<usize>, Vec<f32>) {
         let (mut ids, mut tokens, mut ready) = (Vec::new(), Vec::new(), Vec::new());
         let linear = self.linear();
         for (i, slot) in self.slots.iter_mut().enumerate() {
-            if linear || slot.left() != 1 || slot.seen.is_empty() {
+            if takes[i] == 0 || linear || slot.left() != 1 || slot.seen.is_empty() {
                 continue;
             }
             if let Cache::Own(session) = &slot.cache {
@@ -400,7 +443,7 @@ impl<'a> Batch<'a> {
             }
         }
         let next = Next { pool: &mut self.pool, ids: &ids, tokens: &tokens };
-        let logits = self.model.forward_batch((!ids.is_empty()).then_some(next), &mut parts);
+        let logits = model.forward_batch((!ids.is_empty()).then_some(next), &mut parts);
         let logits = logits.map(|t| t.to_vec()).unwrap_or_default();
         for (slot, &take) in self.slots.iter_mut().zip(takes) {
             slot.advance(take);

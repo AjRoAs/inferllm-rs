@@ -235,7 +235,7 @@ function row(m) {
     }
   }
   const failed = m.status.failed ? make("p", { className: "failed" }, `No se pudo cargar: ${m.status.error}`) : null;
-  const more = m.meta?.setup ?? (m.adapter ? "Este motor no aplica adaptadores." : null);
+  const more = m.meta?.setup ?? (m.adapter ? "Se usa con su modelo: arranca el servidor con --lora." : null);
   return make(
     "li",
     { className: status },

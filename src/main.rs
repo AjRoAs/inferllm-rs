@@ -57,6 +57,9 @@
 //! `-m` takes a GGUF file or a directory of Hugging Face. All of them take forja's options, `--device`,
 //! `--dtype`, `--quant` and `--imatrix`: see [`forja::Setup`].
 //!
+//! `--lora FILE,...` and `--lora-scaled FILE:STRENGTH,...` add LoRA adapters: GGUF files for a GGUF model, and
+//! directories of PEFT for one of Hugging Face. `convert` writes the model with them inside.
+//!
 //! `--device cuda:0+cpu` puts on the CPU the layers that the GPU has no memory for.
 
 mod args;
@@ -331,10 +334,11 @@ fn serve(
     if let Some(dir) = models.as_ref().filter(|dir| !dir.is_dir()) {
         return Err(format!("--models-dir {}: there is no such directory", dir.display()).into());
     }
-    let own = ["--alias", "--loops", "--template", "--chat-template"].into_iter().find(|name| args.has(name));
+    let own = ["--alias", "--loops", "--template", "--chat-template", "--lora", "--lora-scaled"].into_iter().find(|name| args.has(name));
     let first = match (args.get("-m"), own) {
         (Some(path), _) => {
-            Some(Wish { path: path.into(), name: args.get("--alias").map(str::to_string), loops, template, ..Wish::default() })
+            let (name, loras) = (args.get("--alias").map(str::to_string), args.loras()?);
+            Some(Wish { path: path.into(), name, loops, template, loras, ..Wish::default() })
         }
         (None, _) if models.is_none() => return Err("missing -m MODEL, or --models-dir DIR to choose one later".into()),
         (None, Some(name)) => return Err(format!("{name} is for the model of -m").into()),
@@ -437,7 +441,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // Half precision weights are read again in every product, and there are many.
         setup.recipe = Recipe::new().float(DType::F32)?;
     }
-    let mut source = Source::open(&path, &setup)?;
+    let mut source = Source::open_with(&path, &setup, &args.loras()?, command == "convert")?;
     if let Some(loops) = loops {
         source.set_loops(loops)?;
     }

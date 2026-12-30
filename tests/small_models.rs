@@ -1,8 +1,9 @@
-//! Qwen3.5 and Hy-MT2 with tiny random weights against transformers: scripts/gen_small_models.py
-//! writes them. Real models are in docs/RESULTADOS.md.
+//! Tiny models with random weights against transformers: scripts/gen_small_models.py and gen_stage5_models.py
+//! write them, and scripts/gen_small_lora.py their adapters. Real models are in docs/RESULTADOS.md.
 
-use forja::{Device, Setup};
-use inferllm_rs::Source;
+use forja::io::{Adapter, Recipe, gguf};
+use forja::{Device, Setup, Tensor};
+use inferllm_rs::{Lora, Source, gguf_names};
 use std::path::PathBuf;
 
 fn setup() -> Setup {
@@ -48,7 +49,7 @@ fn close(got: &[f32], want: &[f32], what: &str) {
 
 #[test]
 fn logits_are_those_of_transformers() {
-    for name in ["small-qwen35", "small-hunyuan", "small-mixtral", "small-mamba"] {
+    for name in ["small-qwen35", "small-hunyuan", "small-mixtral", "small-qwen2moe", "small-qwen3moe", "small-mamba"] {
         let source = Source::open(dir(name), &setup()).unwrap();
         let model = source.load().unwrap();
         let (ids, want) = case(name);
@@ -86,6 +87,19 @@ fn logits_are_those_of_transformers() {
     }
 }
 
+/// The files for llama.cpp do not say whether the weights of the experts add up to 1: each architecture has its own.
+#[test]
+fn experts_of_llama_cpp() {
+    for (name, arch) in [("small-qwen2moe", "qwen2moe"), ("small-qwen3moe", "qwen3moe"), ("small-mixtral", "llama")] {
+        let mut source = Source::open(dir(name), &setup()).unwrap();
+        assert!(source.metadata.remove(&format!("{arch}.expert_weights_norm")).is_some());
+        let (ids, want) = case(name);
+        close(&source.load().unwrap().logits(&ids, 0, ids.len()).to_vec(), &want.concat(), name);
+        source.metadata.insert(format!("{arch}.expert_weights_scale"), gguf::Value::F32(2.5));
+        assert!(source.load().is_err());
+    }
+}
+
 /// Dory 2.0 against its graph in f64, which scripts/gen_small_dory.py has, with the loops of the file
 /// and with others.
 #[test]
@@ -120,7 +134,7 @@ fn layers_that_repeat() {
 /// A GGUF file made from the directory gives the same.
 #[test]
 fn converted_models_are_the_same() {
-    for name in ["small-qwen35", "small-hunyuan", "small-mixtral", "small-mamba"] {
+    for name in ["small-qwen35", "small-hunyuan", "small-mixtral", "small-qwen2moe", "small-qwen3moe", "small-mamba"] {
         let path =
             std::env::temp_dir().join(format!("inferllm-{name}-{}.gguf", std::process::id()));
         Source::open(dir(name), &Setup::default())
@@ -145,5 +159,86 @@ fn converted_models_are_the_same() {
             );
         }
         assert!(tokenizer.is_end(300));
+    }
+}
+
+fn lora(name: &str, strength: f32) -> Vec<Lora> {
+    vec![Lora { path: dir(name), strength }]
+}
+
+/// An adapter beside the weights and one added to them, against PEFT.
+#[test]
+fn adapters_are_those_of_peft() {
+    for name in ["hunyuan", "qwen35"] {
+        let (model, adapter) = (format!("small-{name}"), format!("lora-{name}"));
+        let (ids, want) = case(&adapter);
+        for merge in [false, true] {
+            let run = |loras: &[Lora]| {
+                let source = Source::open_with(dir(&model), &setup(), loras, merge).unwrap();
+                source.load().unwrap().logits(&ids, 0, ids.len()).to_vec()
+            };
+            let what = format!("{name}, merged: {merge}");
+            close(&run(&lora(&adapter, 1.0)), &want.concat(), &what);
+            // Loaded with others and changed. Once they are added to the weights, they cannot change.
+            let loaded = Source::open_with(dir(&model), &setup(), &lora(&adapter, 0.0), merge).unwrap().load().unwrap();
+            match loaded.with_strengths(&[1.0]) {
+                Ok(changed) => close(&changed.logits(&ids, 0, ids.len()).to_vec(), &want.concat(), &what),
+                Err(e) => assert!(merge, "{e}"),
+            }
+            assert!(!merge || loaded.with_strengths(&[1.0]).is_err());
+            // Two halves are one, and none is the model.
+            close(&run(&[lora(&adapter, 0.5), lora(&adapter, 0.5)].concat()), &want.concat(), &what);
+            close(&run(&lora(&adapter, 0.0)), &case(&model).1.concat(), &what);
+        }
+    }
+}
+
+/// The same in GGUF: the model written with the adapter inside, and an adapter of llama.cpp beside it.
+#[test]
+fn adapters_in_gguf() {
+    let temp = |what: &str| std::env::temp_dir().join(format!("inferllm-{what}-{}.gguf", std::process::id()));
+    let (whole, plain, half) = (temp("lora-whole"), temp("lora-plain"), temp("lora-half"));
+    let (ids, want) = case("lora-hunyuan");
+    let cpu = Setup::default();
+    Source::open_with(dir("small-hunyuan"), &cpu, &lora("lora-hunyuan", 1.0), true).unwrap().save(&whole).unwrap();
+    Source::open(dir("small-hunyuan"), &cpu).unwrap().save(&plain).unwrap();
+    let names = gguf_names(forja::io::Remap::new(), false).unwrap();
+    let write = |pairs: Vec<(String, Tensor, Tensor)>| {
+        let of = |s: &str| gguf::Value::String(s.into());
+        let about = [("general.type", of("adapter")), ("adapter.type", of("lora")), ("adapter.lora.alpha", gguf::Value::F32(6.0))];
+        let tensors = pairs.into_iter().flat_map(|(n, a, b)| [(format!("{n}.lora_a"), a), (format!("{n}.lora_b"), b)]);
+        gguf::save(&half, &about.map(|(k, v)| (k.to_string(), v)).into(), &tensors.collect()).unwrap();
+    };
+    let peft = Adapter::open(dir("lora-hunyuan")).unwrap().rename(&names).unwrap();
+    write(peft.pairs.iter().map(|(n, p)| (n.clone(), p.a().clone(), p.b().clone())).collect());
+
+    let run = |path: &PathBuf, loras: &[Lora]| {
+        let source = Source::open_with(path, &setup(), loras, false).unwrap();
+        source.load().unwrap().logits(&ids, 0, ids.len()).to_vec()
+    };
+    let beside = vec![Lora { path: half.clone(), strength: 1.0 }];
+    close(&run(&whole, &[]), &want.concat(), "hunyuan, inside");
+    close(&run(&plain, &beside), &want.concat(), "hunyuan, beside");
+
+    // Over quantized weights, which stay as they are. The other matrices are not multiples of a block.
+    let blocks = Setup { recipe: Recipe::parse("ffn_down=q8_0").unwrap(), ..setup() };
+    let source = Source::open_with(&plain, &blocks, &beside, false).unwrap();
+    let got = source.load().unwrap().logits(&ids, 0, ids.len()).to_vec();
+    let worst = got.iter().zip(want.concat()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    // The adapter moves the logits by up to 31.
+    assert!(worst > 1e-3 && worst < 3.0, "{worst}");
+
+    // What would give another text is an error.
+    let fails = |model: &PathBuf, loras: &[Lora]| Source::open_with(model, &setup(), loras, false).err().unwrap().to_string();
+    let other = fails(&plain, &lora("lora-hunyuan", 1.0));
+    assert!(other.contains("needs an adapter in GGUF"), "{other}");
+    let other = fails(&dir("small-hunyuan"), &beside);
+    assert!(other.contains("one of PEFT"), "{other}");
+    let table = |rows, rank| Tensor::zeros(&[rows, rank], &Device::cpu());
+    write(vec![("token_embd.weight".into(), table(320, 2), table(48, 2))]);
+    let tied = fails(&plain, &beside);
+    assert!(tied.contains("also the output matrix"), "{tied}");
+    for path in [whole, plain, half] {
+        std::fs::remove_file(path).unwrap();
     }
 }

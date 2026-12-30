@@ -309,6 +309,8 @@ struct Ask {
     stream: bool,
     /// Whether a stream ends with the count of tokens.
     usage: bool,
+    /// Of each adapter of the model.
+    strengths: Vec<f32>,
 }
 
 /// One of the texts of an answer.
@@ -589,7 +591,7 @@ impl Host<'_> {
         let method = match path {
             "/health" | "/v1/models" => Some("GET"),
             "/v1/completions" | "/v1/chat/completions" => Some("POST"),
-            path => llama::method(path).or(manage::method(path)),
+            path => llama::method(path, &r.method).or(manage::method(path)),
         };
         let refusal = match path {
             _ if method.is_some_and(|m| r.method != m) => {
@@ -611,6 +613,10 @@ impl Host<'_> {
                 Ok(body) => return ok(c, body),
                 Err(refusal) => refusal,
             },
+            // It changes the answers of everybody.
+            "/lora-adapters" if r.method == "POST" && self.guarded().is_err() => {
+                self.guarded().expect_err("just seen")
+            }
             _ if method.is_some() => match self.current() {
                 Ok(face) => match self.server(&face).write(c, r, path, &headers) {
                     Ok(Reply::Sent(end)) => return end,
@@ -621,7 +627,7 @@ impl Host<'_> {
             },
             other => Refusal(404, format!("there is no {other}"), None),
         };
-        let body = if llama::method(path).is_some() { refusal.numbered() } else { refusal.json() };
+        let body = if llama::method(path, &r.method).is_some() { refusal.numbered() } else { refusal.json() };
         refuse_with(c, refusal.0, &body, &headers, r.keep)
     }
 
@@ -756,7 +762,7 @@ impl Server<'_> {
         sampler.frequency_penalty = frequency_penalty;
         sampler.logit_bias = logit_bias;
         sampler.top_logprobs = logprobs;
-        llama::tune(body, &mut sampler, self.context)?;
+        let strengths = llama::tune(body, &mut sampler, self.context, self.face)?.strengths;
         Ok(Ask {
             chat,
             prompts,
@@ -772,6 +778,7 @@ impl Server<'_> {
             ignore_end: flag(given("ignore_eos"), "ignore_eos")?,
             stream: flag(given("stream"), "stream")?,
             usage: flag(given("stream_options").and_then(|o| o.get("include_usage")), "include_usage")?,
+            strengths,
         })
     }
 
@@ -889,6 +896,7 @@ impl Server<'_> {
                     sampler: ask.sampler.clone().seeded(ask.seed.wrapping_add(k as u64)),
                     ignore_end: ask.ignore_end,
                     grammar: ask.grammar.clone(),
+                    strengths: Some(ask.strengths.clone()),
                 };
                 choices.0.push(Choice {
                     stream: TextStream::new(ask.stops.clone()),
