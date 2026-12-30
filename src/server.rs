@@ -1,6 +1,6 @@
 //! An HTTP server with the part of OpenAI's API that generates text: `/v1/chat/completions` and
-//! `/v1/completions`, whole or in streaming, and `/v1/models` and `/health`. Anthropic's `/v1/messages` is in
-//! [`anthropic`]. The paths that only
+//! `/v1/completions`, whole or in streaming, and `/v1/models` and `/health`. OpenAI's
+//! `/v1/responses` is in [`responses`], and Anthropic's `/v1/messages` in [`anthropic`]. The paths that only
 //! llama.cpp's server has, such as `/completion`, are in [`llama`]; the models that it can load, in
 //! [`manage`], and `/` is a page to talk with the model and to choose it.
 //!
@@ -15,6 +15,8 @@
 mod anthropic;
 mod llama;
 mod manage;
+mod parts;
+mod responses;
 
 pub use manage::{Loaded, Wish};
 
@@ -589,12 +591,14 @@ impl Host<'_> {
             "/v1/health" => "/health",
             "/chat/completions" => "/v1/chat/completions",
             "/completions" => "/completion",
+            "/responses" => "/v1/responses",
+            "/responses/input_tokens" => "/v1/responses/input_tokens",
             path => path,
         };
         let method = match path {
             "/health" | "/v1/models" => Some("GET"),
             "/v1/completions" | "/v1/chat/completions" => Some("POST"),
-            path if anthropic::is(path) => Some("POST"),
+            path if anthropic::is(path) || responses::is(path) => Some("POST"),
             path => llama::method(path, &r.method).or(manage::method(path)),
         };
         let refusal = match path {
@@ -661,6 +665,9 @@ impl Server<'_> {
         let chat = path == "/v1/chat/completions";
         if anthropic::is(path) {
             return self.anthropic(c, r, path, headers);
+        }
+        if responses::is(path) {
+            return self.responses(c, r, path, headers);
         }
         if chat || path == "/v1/completions" {
             let ask = self.ask(&self.body(&r.body)?, chat)?;

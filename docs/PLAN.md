@@ -103,7 +103,6 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 | Streaming con `tools` activas | llama.cpp, vLLM, inferrax | Hoy no sale nada hasta el final, ni el texto normal. Hay que separar texto y llamada según llegan. Una marca solo cuenta si el modelo generó su token especial: citada como texto no es una llamada (bloomery) |
 | Aparcar en RAM la conversación desalojada | llama.cpp (`--cache-ram`, 8 GiB por defecto), RustingStrata, bloomery | Hoy se pierde: basta la petición de título de un agente para releer el chat largo |
 | Sin memoria, que falle solo la petición que no cabe | bloomery | Antes, vaciar los huecos libres. Hoy `recover` borra todas las cachés |
-| `/v1/responses` | los tres | Sobre la misma conversación que `/v1/chat/completions` |
 | `/metrics` | los tres | Formato de Prometheus, nombres de llama.cpp |
 | [Guardar y recuperar huecos en disco](#huecos-en-disco) | llama.cpp, Strata, inferrax | El archivo es entrada no fiable: versión, huella del modelo y tamaños comprobados |
 | Reutilizar un trozo del medio del prompt | llama.cpp (`n_cache_reuse`) | No sirve con estados recurrentes |

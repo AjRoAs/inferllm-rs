@@ -838,6 +838,99 @@ fn messages_of_anthropic() {
     assert_eq!(send(closed, &text).status, 200);
 }
 
+/// The response that ends a stream of `/v1/responses`, which must be the one that its events tell.
+fn told(answer: &Answer) -> Json {
+    let (mut output, mut text, mut last) = (Vec::new(), String::new(), Json::Null);
+    let mut item = Json::Null;
+    for (i, event) in answer.body.split_terminator("\n\n").enumerate() {
+        let (name, data) = event.split_once('\n').unwrap();
+        let event: Json = serde_json::from_str(data.strip_prefix("data: ").unwrap()).unwrap();
+        let kind = event["type"].as_str().unwrap();
+        assert_eq!((name.strip_prefix("event: ").unwrap(), &event["sequence_number"]), (kind, &json!(i)));
+        if kind.starts_with("response.output") || kind.starts_with("response.function") {
+            assert_eq!(event["output_index"], output.len());
+        }
+        match kind {
+            "response.created" => assert_eq!((i, &event["response"]["status"]), (0, &json!("in_progress"))),
+            "response.output_item.added" => item = event["item"].clone(),
+            "response.output_text.delta" | "response.function_call_arguments.delta" => {
+                assert_eq!(event["item_id"], item["id"]);
+                text += event["delta"].as_str().unwrap();
+            }
+            "response.output_item.done" => {
+                let done = event["item"].clone();
+                let whole = if done["type"] == "message" { &done["content"][0]["text"] } else { &done["arguments"] };
+                assert_eq!((whole, &done["id"]), (&json!(std::mem::take(&mut text)), &item["id"]));
+                output.push(done);
+            }
+            _ => {}
+        }
+        last = event;
+    }
+    assert_eq!(last["response"]["output"], json!(output));
+    assert_eq!(last["type"], format!("response.{}", last["response"]["status"].as_str().unwrap()));
+    last["response"].clone()
+}
+
+#[test]
+fn responses_of_openai() {
+    let (address, want) = start("responses", 2, None);
+    // Whole and in parts it is the same.
+    let ask = |body: Json| {
+        let answer = post(address, "/v1/responses", body.clone());
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        let mut body = body;
+        body["stream"] = true.into();
+        let parts = told(&post(address, "/responses", body));
+        let whole = answer.json();
+        assert_eq!(whole["output"].as_array().unwrap().len(), parts["output"].as_array().unwrap().len());
+        for (a, b) in whole["output"].as_array().unwrap().iter().zip(parts["output"].as_array().unwrap()) {
+            for name in ["type", "content", "arguments", "status", "name"] {
+                assert_eq!(a[name], b[name]);
+            }
+        }
+        for name in ["status", "incomplete_details", "tools"] {
+            assert_eq!(whole[name], parts[name]);
+        }
+        whole
+    };
+    let base = json!({"model": "any", "instructions": "be", "input": "hi", "max_output_tokens": 12, "temperature": 0});
+    let with = |more: Json| {
+        let mut body = base.clone();
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        body
+    };
+    let first = ask(base.clone());
+    let text = want("<system>be<user>hi<a>", 12);
+    assert_eq!(first["output"][0]["content"][0]["text"], text);
+    assert_eq!((&first["object"], &first["status"], &first["temperature"]), (&json!("response"), &json!("incomplete"), &json!(0.0)));
+    assert_eq!(first["incomplete_details"], json!({"reason": "max_output_tokens"}));
+    let count = post(address, "/v1/responses/input_tokens", base.clone()).json();
+    let usage = &first["usage"];
+    assert_eq!((&count["input_tokens"], &usage["output_tokens"]), (&usage["input_tokens"], &json!(12)));
+    assert_eq!(usage["output_tokens_details"]["reasoning_tokens"], 0);
+
+    let tools = json!([{"type": "function", "name": "get_weather", "parameters": {"type": "object",
+        "properties": {"unit": {"type": "string", "enum": ["c", "f"]}}, "required": ["unit"], "additionalProperties": false}}]);
+    let choice = json!({"type": "function", "name": "get_weather"});
+    let called = ask(with(json!({"tools": tools, "tool_choice": choice, "max_output_tokens": 64})));
+    assert_eq!((&called["status"], &called["incomplete_details"]), (&json!("completed"), &Json::Null));
+    let call = &called["output"][0];
+    assert_eq!((&call["type"], &call["name"]), (&json!("function_call"), &json!("get_weather")));
+    let args: Json = serde_json::from_str(call["arguments"].as_str().unwrap()).unwrap();
+    let unit = args["unit"].as_str().unwrap();
+    // The items of the answer go in the next request as they came.
+    let input = json!([{"role": "user", "content": "hi"}, call, {"type": "function_call_output", "call_id": call["call_id"], "output": "22"}]);
+    let prompt = format!("<system>be<user>hi<assistant>{{\"unit\": \"{unit}\"}}<tool>22<a>");
+    let next = ask(with(json!({"input": input, "tools": tools})));
+    assert_eq!(next["output"][0]["content"][0]["text"], want(&prompt, 12));
+
+    for wrong in [json!({"input": []}), with(json!({"previous_response_id": "resp_1"})), with(json!({"tools": [{"type": "web_search"}]}))] {
+        let answer = post(address, "/v1/responses", wrong);
+        assert_eq!((answer.status, &answer.json()["error"]["type"]), (400, &json!("invalid_request_error")), "{}", answer.body);
+    }
+}
+
 /// The parts of a stream of llama.cpp, which has no `[DONE]`.
 fn parts(answer: &Answer) -> Vec<Json> {
     assert!(answer.headers.contains("content-type: text/event-stream"), "{}", answer.headers);
