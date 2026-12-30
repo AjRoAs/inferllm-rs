@@ -13,6 +13,8 @@ inferllm-rs serve -m modelo.gguf --device cuda:0 --parallel 4 -c 8192   # http:/
 | Ruta | Método | Qué hace |
 |---|---|---|
 | `/v1/chat/completions`, `/chat/completions` | POST | [Conversación](#conversación) |
+| `/v1/messages` | POST | [Conversación, forma de Anthropic](#conversación-forma-de-anthropic) |
+| `/v1/messages/count_tokens` | POST | Cuántos tokens ocupa una de esas conversaciones: `{"input_tokens": 12}` |
 | `/v1/completions` | POST | [Texto, forma de OpenAI](#texto-forma-de-openai) |
 | `/completion`, `/completions` | POST | [Texto, forma de llama.cpp](#texto-forma-de-llamacpp) |
 | `/infill` | POST | [Rellenar en medio de un código](#infill) |
@@ -153,6 +155,29 @@ La respuesta es la de OpenAI: `choices[].message.content`, o `tool_calls` con `f
 
 Si el modelo no trae plantilla, estas peticiones dan 400: usa `--template ARCHIVO` al arrancar.
 
+## Conversación, forma de Anthropic
+
+```sh
+curl http://127.0.0.1:8080/v1/messages -H "Content-Type: application/json" -d '{
+  "messages": [{"role": "user", "content": "Hola"}], "max_tokens": 100}'
+```
+
+El cliente oficial funciona con `base_url="http://127.0.0.1:8080"` y la clave de `--api-key`, o cualquiera si no hay. Además de estos campos valen los comunes: con ese cliente van en `extra_body`.
+
+| Campo | Notas |
+|---|---|
+| `messages` | Obligatorio. Bloques `text`, `thinking`, `tool_use` y `tool_result`. El último no puede ser del asistente. Imágenes, documentos y otros bloques son un error |
+| `system` | Un texto o una lista de bloques de texto |
+| `max_tokens` | Sin él, hasta llenar el contexto |
+| `stop_sequences` | Hasta 16 |
+| `tools`, `tool_choice` | Las que ejecuta el cliente. `auto`, `any`, `tool` o `none`; `any` y `tool` obligan con una gramática. `disable_parallel_tool_use` deja solo la primera llamada |
+| `output_config.format` | `{"type": "json_schema", "schema": ...}` |
+| `thinking` | Da `enable_thinking` a la plantilla: `false` con `disabled` y `true` con los demás. El presupuesto no se aplica |
+
+La respuesta es la de Anthropic, con `stop_reason` `end_turn`, `max_tokens`, `stop_sequence`, `tool_use` o `model_context_window_exceeded`. Lo que el modelo escribe entre `<think>` y `</think>` sale en un bloque `thinking`, con la firma vacía. En streaming el texto sale según se escribe, también con herramientas; cada llamada, entera al final.
+
+Se ignoran `model`, `metadata`, `cache_control` (la caché es automática), `output_config.effort`, `strict` y `defer_loading` de las herramientas, `is_error` de los resultados y los bloques `redacted_thinking`. Son un error `mcp_servers`, `container` y las herramientas que ejecuta Anthropic.
+
 ## Texto, forma de OpenAI
 
 `POST /v1/completions`. `prompt` es un texto, una lista de tokens o una lista de cualquiera de los dos (hasta 128 textos por petición, contando `n`). `max_tokens` es 16 por defecto, como en OpenAI. `logprobs` va de 0 a 5. `echo`, `suffix` y un `best_of` mayor que `n` son un error.
@@ -207,9 +232,10 @@ Rellena entre `input_prefix` e `input_suffix`, los dos obligatorios. `prompt` se
 Con `"stream": true` llegan líneas `data: {...}` separadas por una vacía.
 
 - **OpenAI:** la primera parte de una conversación lleva el `role`, la última el `finish_reason`, y cierra `data: [DONE]`.
+- **Anthropic:** cada evento lleva también su línea `event:`, de `message_start` a `message_stop`. No hay `[DONE]`.
 - **llama.cpp:** cada parte lleva `"stop": false`; la última, `"stop": true` con los datos finales y `content` vacío. No hay `[DONE]`.
 
-Un error a mitad llega como `data: {"error": ...}` y corta el stream. Si el cliente cierra la conexión, su texto se cancela.
+Un error a mitad llega como `data: {"error": ...}`, o como `event: error` en la forma de Anthropic, y corta el stream. Si el cliente cierra la conexión, su texto se cancela.
 
 ## Errores
 
@@ -217,7 +243,7 @@ Un error a mitad llega como `data: {"error": ...}` y corta el stream. Si el clie
 {"error": {"message": "...", "type": "invalid_request_error", "param": null, "code": null}}
 ```
 
-En las rutas de OpenAI `code` es `null` o un texto (`invalid_api_key`, `context_length_exceeded`); en las de llama.cpp, el número del estado.
+En las rutas de OpenAI `code` es `null` o un texto (`invalid_api_key`, `context_length_exceeded`); en las de llama.cpp, el número del estado. Las de Anthropic dan `{"type": "error", "error": {"type": "invalid_request_error", "message": "..."}}`.
 
 | Estado | Cuándo |
 |---|---|
@@ -240,4 +266,5 @@ Las peticiones que no caben en `--parallel` no fallan: esperan su turno.
 - Con `--models-dir`, `llama-server` carga el modelo que nombra cada petición y puede tener varios. Aquí hay uno, y solo se cambia con `/models/load`.
 - `-c` es el contexto de **cada** texto, no el total que se reparte entre los huecos.
 - `/slots` no da los parámetros de cada texto, `/props` no se puede cambiar y los huecos no se guardan en disco.
+- En `/v1/messages`, parar por un texto de `stop_sequences` da `stop_sequence`, como en Anthropic; llama.cpp da `end_turn`.
 - Donde el README de llama.cpp y su código no coinciden, se sigue el código.
