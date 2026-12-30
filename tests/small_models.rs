@@ -1,5 +1,5 @@
-//! Qwen3.5 and Hy-MT2 with tiny random weights against transformers: scripts/gen_small_models.py
-//! writes them, and scripts/gen_small_lora.py their adapters. Real models are in docs/RESULTADOS.md.
+//! Tiny models with random weights against transformers: scripts/gen_small_models.py and gen_stage5_models.py
+//! write them, and scripts/gen_small_lora.py their adapters. Real models are in docs/RESULTADOS.md.
 
 use forja::io::{Adapter, Recipe, gguf};
 use forja::{Device, Setup, Tensor};
@@ -49,7 +49,7 @@ fn close(got: &[f32], want: &[f32], what: &str) {
 
 #[test]
 fn logits_are_those_of_transformers() {
-    for name in ["small-qwen35", "small-hunyuan", "small-mixtral", "small-mamba"] {
+    for name in ["small-qwen35", "small-hunyuan", "small-mixtral", "small-qwen2moe", "small-qwen3moe", "small-mamba"] {
         let source = Source::open(dir(name), &setup()).unwrap();
         let model = source.load().unwrap();
         let (ids, want) = case(name);
@@ -87,6 +87,19 @@ fn logits_are_those_of_transformers() {
     }
 }
 
+/// The files for llama.cpp do not say whether the weights of the experts add up to 1: each architecture has its own.
+#[test]
+fn experts_of_llama_cpp() {
+    for (name, arch) in [("small-qwen2moe", "qwen2moe"), ("small-qwen3moe", "qwen3moe"), ("small-mixtral", "llama")] {
+        let mut source = Source::open(dir(name), &setup()).unwrap();
+        assert!(source.metadata.remove(&format!("{arch}.expert_weights_norm")).is_some());
+        let (ids, want) = case(name);
+        close(&source.load().unwrap().logits(&ids, 0, ids.len()).to_vec(), &want.concat(), name);
+        source.metadata.insert(format!("{arch}.expert_weights_scale"), gguf::Value::F32(2.5));
+        assert!(source.load().is_err());
+    }
+}
+
 /// Dory 2.0 against its graph in f64, which scripts/gen_small_dory.py has, with the loops of the file
 /// and with others.
 #[test]
@@ -121,7 +134,7 @@ fn layers_that_repeat() {
 /// A GGUF file made from the directory gives the same.
 #[test]
 fn converted_models_are_the_same() {
-    for name in ["small-qwen35", "small-hunyuan", "small-mixtral", "small-mamba"] {
+    for name in ["small-qwen35", "small-hunyuan", "small-mixtral", "small-qwen2moe", "small-qwen3moe", "small-mamba"] {
         let path =
             std::env::temp_dir().join(format!("inferllm-{name}-{}.gguf", std::process::id()));
         Source::open(dir(name), &Setup::default())

@@ -423,9 +423,19 @@ Qwen2.5-0.5B-Instruct, 4 bits, grupos de 128; GPTQ simétrico con amortiguación
 
 29 de diciembre de 2026 (rama `stage5-pesos-llm`).
 
-- **Arquitecturas (`tests/small_models.rs`, `tests/batch.rs`, `scripts/gen_stage5_models.py`):** modelos pequeños con pesos aleatorios de Mixtral (`mixtral`, 4 expertos, `top_k = 2`, GQA 4/2; el mismo cargador admite `qwen2_moe` y `qwen3_moe`) y Mamba (`mamba`, `d_model = 48`, `d_state = 8`, `d_conv = 4`) comparados contra `transformers` 5.x en `f64` (pasada entera, sesión por tramos, `truncate`, conversión a GGUF y `Batch`). Diferencia máxima `< 1e-4` en CPU y `< 2e-4` en CUDA en ambos.
+- **Arquitecturas (`tests/small_models.rs`, `tests/batch.rs`, `scripts/gen_stage5_models.py`):** modelos pequeños con pesos aleatorios de Mixtral (`mixtral`, 4 expertos, `top_k = 2`, GQA 4/2) y Mamba (`mamba`, `d_model = 48`, `d_state = 8`, `d_conv = 4`) comparados contra `transformers` 5.x en `f64` (pasada entera, sesión por tramos, `truncate`, conversión a GGUF y `Batch`). Diferencia máxima `< 1e-4` en CPU y `< 2e-4` en CUDA en ambos.
 - **Servidor (`tests/server.rs`, `src/grammar.rs`):** `logprobs` y `top_logprobs` (en `/v1/completions` y `/v1/chat/completions`, con y sin streaming), `presence_penalty`, `frequency_penalty`, `logit_bias`, salida restringida byte a byte (GBNF, `response_format: json_object` y `json_schema`) y `tools` / `tool_choice` (`none`, `auto`, `required`, función concreta, `role: "tool"` y `finish_reason: "tool_calls"`). 10 de 10 pruebas HTTP reales pasan.
 - **Decodificación especulativa (`tests/speculate.rs`, `inferllm-rs generate --draft MODEL [--draft-tokens 4]`):** a `temperature == 0`, secuencia idéntica token a token a `generate` en CPU y CUDA tanto con borrador propio (100 % de aceptación y menos pasos del modelo objetivo) como con un borrador menor de 1 capa con rechazos frecuentes y rebobinado de caché KV. Rechaza limpiamente modelos cuya sesión no puede rebobinar (Mamba / DeltaNet).
+
+## Qwen2-MoE y Qwen3-MoE
+
+30 de diciembre de 2026, en la CPU de una máquina virtual con 4 hilos.
+
+- **Mismos logits:** dos modelos pequeños de 6 expertos, 3 por token, contra `transformers` en `f64`, desde el directorio y desde un GGUF. Convertidos con el script de llama.cpp, la diferencia máxima es 6,5e-6 aquí y 7,3e-6 en llama.cpp.
+- **Dos fallos corregidos:** los GGUF `qwen2moe` y `qwen3moe` se rechazaban. Y si el archivo no decía si los pesos de los expertos elegidos suman 1, se escalaban siempre; Qwen2-MoE no lo hace.
+- **Velocidad:** las salidas de los expertos se juntan de una vez. Con 64 expertos del tamaño de los de Qwen3-30B-A3B en `Q8_0`, 2 capas y 512 tokens de prompt, de 2109 y 2329 tokens/s a 2662 y 2575 (dos pasadas alternas). Al generar de uno en uno no cambia: la diferencia es menor que el ruido.
+
+Sin probar: GPU y modelos reales.
 
 ## Dory 2.0 (`dory2`)
 

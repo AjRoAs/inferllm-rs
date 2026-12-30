@@ -27,7 +27,7 @@ Todas las opciones: [docs/CLI.md](docs/CLI.md). La API del servidor: [docs/API.m
 
 ## Qué incluye
 
-- **Modelos:** arquitecturas `llama` (LLaMA y Mistral), `mistral3` (Ministral 3), `qwen2`, `qwen3`, `qwen35` (Qwen3.5, con atención lineal en tres de cada cuatro capas), `hunyuan-dense` (Hy-MT2), `gemma`, `gemma2`, `gemma3`, Mixtral y Qwen2/3-MoE, `mamba` y `dory2` (Nemotron Labs Dory 2.0, que repite sus capas centrales; `--loops N` dice cuántas veces). Biases en las proyecciones (Qwen2), RMSNorm por cabeza en `q` y `k` (Qwen3, Gemma 3), RMSNorm después de cada bloque, ventana deslizante y tope de puntuaciones (Gemma 2 y 3), GQA, embeddings atados. Pesos en cualquier tipo que forja lea: `f32`, `f16`, `bf16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, de `Q2_K` a `Q6_K`, los `IQ`, `TQ1_0`, `TQ2_0` y `MXFP4`.
+- **Modelos:** arquitecturas `llama` (LLaMA y Mistral), `mistral3` (Ministral 3), `qwen2`, `qwen3`, `qwen35` (Qwen3.5, con atención lineal en tres de cada cuatro capas), `hunyuan-dense` (Hy-MT2), `gemma`, `gemma2`, `gemma3`, Mixtral (`llama` con expertos), `qwen2moe` y `qwen3moe`, `mamba` y `dory2` (Nemotron Labs Dory 2.0, que repite sus capas centrales; `--loops N` dice cuántas veces). Biases en las proyecciones (Qwen2), RMSNorm por cabeza en `q` y `k` (Qwen3, Gemma 3), RMSNorm después de cada bloque, ventana deslizante y tope de puntuaciones (Gemma 2 y 3), GQA, embeddings atados. Pesos en cualquier tipo que forja lea: `f32`, `f16`, `bf16`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, de `Q2_K` a `Q6_K`, los `IQ`, `TQ1_0`, `TQ2_0` y `MXFP4`.
 - **Directorios de Hugging Face** (`src/source.rs`): `config.json`, `tokenizer.json` y los pesos en safetensors o `pytorch_model.bin`, enteros o partidos. Pesos sin cuantizar o en GPTQ, AWQ, bitsandbytes de 4 bits, NVFP4 y MXFP8, que se usan sin abrirlos. Por dentro todo toma los nombres de GGUF, así que las reglas de `--quant` son las mismas (`output=q8_0`).
 - **Perplejidad y matriz de importancia:** `perplexity` e `imatrix`, con los mismos fragmentos y el mismo cálculo que `llama-perplexity` y `llama-imatrix`. `--imatrix ARCHIVO` la usa al cuantizar, en cualquier orden.
 - **Calibrar GPTQ y AWQ:** `gptq` y `awq` leen un directorio de Hugging Face y escriben otro que transformers carga. Por defecto, 4 bits en grupos de 128 y 128 fragmentos de 512 tokens.
@@ -80,7 +80,7 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 
 ## Límites
 
-- **Qwen2-MoE y Qwen3-MoE** solo se abren desde su directorio de Hugging Face, y sin test propio: un GGUF `qwen2moe` o `qwen3moe` se rechaza.
+- **Mixtral, Qwen2-MoE y Qwen3-MoE** solo se han comprobado con modelos pequeños en CPU, y Mixtral también en CUDA. Con expertos solo en algunas capas (`decoder_sparse_step`, `mlp_only_layers`) son un error.
 - **Tokenizadores que faltan:** WordPiece, Unigram y otros pre-tokenizadores de BPE.
 - **Sin imágenes** (Gemma 3, Ministral 3, Qwen3.5): solo texto.
 - **Qwen3.5 con varios valores por clave** en su atención lineal no se puede cargar: es un error. Le pasa, por ejemplo, a unsloth/Qwen3.5-4B-GGUF.

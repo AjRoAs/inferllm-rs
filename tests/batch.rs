@@ -206,7 +206,7 @@ fn what_cannot_be_done_is_refused() {
 /// Qwen3.5, Dory 2.0, Mamba (whose state cannot go back to an earlier position), Mixtral (MoE), and Hy-MT2.
 #[test]
 fn other_kinds_of_layers() {
-    for name in ["small-qwen35", "small-hunyuan", "small-mixtral", "small-mamba", "small-dory/model.gguf"] {
+    for name in ["small-qwen35", "small-hunyuan", "small-mixtral", "small-qwen2moe", "small-mamba", "small-dory/model.gguf"] {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
         let source = Source::open(dir, &small::setup()).unwrap();
         let (model, tokenizer) = (source.load().unwrap(), source.tokenizer().unwrap());
