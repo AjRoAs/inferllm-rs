@@ -958,6 +958,20 @@ fn conversations_with_a_linear_state() {
         kept = count.as_u64().unwrap();
         assert!(kept > 16);
     }
+    // Another conversation goes on from the end of the same system and tools.
+    let ask = |system: &str, user: &str| {
+        let messages = json!([{"role": "system", "content": system}, {"role": "user", "content": user}]);
+        let body = json!({"messages": messages, "max_tokens": 5, "temperature": 0});
+        let said = post(address, "/v1/chat/completions", body).json();
+        let cached = said["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap();
+        (cached, said["choices"][0]["message"]["content"].clone())
+    };
+    let system = "a system that says how to answer, and is always the same";
+    let (none, exact) = ask(system, "who are you?");
+    assert!(none < 16);
+    let (cached, _) = ask(system, "another thing");
+    assert!(cached as usize > 16, "{cached}");
+    assert_eq!(ask(system, "who are you?"), (cached, exact));
 }
 
 /// The response that ends a stream of `/v1/responses`, which must be the one that its events tell.

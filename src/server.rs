@@ -21,7 +21,7 @@ mod responses;
 
 pub use manage::{Loaded, Wish, from_hub};
 
-use crate::batch::{self, Batch, Event, Request as Text, Working};
+use crate::batch::{self, Batch, Event, Extra, Request as Text, Working};
 use crate::grammar::Grammar;
 use crate::http::{Bad, Connection, Request};
 use crate::sample::random_seed;
@@ -114,8 +114,7 @@ type Seat<'s> = (Arc<manage::Face>, ScopedJoinHandle<'s, ()>);
 
 /// Where the events of a text go.
 struct Client {
-    /// See [`Batch::submit_reusing`].
-    reuse: usize,
+    extra: Extra,
     index: usize,
     events: Sender<(usize, Event)>,
     /// Set when nobody wants more of it.
@@ -278,7 +277,7 @@ fn run(
         for order in first.into_iter().chain(inbox.try_iter()) {
             let Order::Text(ticket) = order else { break 'all };
             let (text, client) = *ticket;
-            match batch.submit_reusing(text, client.reuse) {
+            match batch.submit_with(text, client.extra) {
                 Ok(id) => {
                     clients.insert(id, client);
                 }
@@ -336,7 +335,7 @@ enum ToolChoice {
 
 /// What a request to generate asks for.
 struct Ask {
-    reuse: usize,
+    extra: Extra,
     chat: bool,
     prompts: Vec<Vec<u32>>,
     /// Texts for each prompt.
@@ -988,13 +987,20 @@ impl Server<'_> {
             }
             self.fits(prompt.len())?;
         }
-        let mark = if chat && self.face.linear {
+        let (mark, start) = if chat && self.face.linear {
             let mut body = body.clone();
             body.insert("add_generation_prompt".into(), false.into());
             let without = self.conversation(&body, &raw_tools, &tool_choice).ok();
-            without.and_then(|without| batch::mark(&prompts[0], &without))
+            let mark = without.and_then(|without| batch::mark(&prompts[0], &without));
+            // Where another conversation with the same system and tools will be other: nobody starts with this character.
+            let messages = body["messages"].as_array().into_iter().flatten();
+            let system = messages.take_while(|m| m["role"] == "system" || m["role"] == "developer").cloned();
+            let other = system.chain([json!({"role": "user", "content": "\u{1}"})]).collect();
+            body.insert("messages".into(), other);
+            let other = self.conversation(&body, &raw_tools, &tool_choice).ok();
+            (mark, other.and_then(|other| batch::mark(&prompts[0], &other)))
         } else {
-            None
+            (None, None)
         };
         let n = whole("n", 1, 1)?;
         if n.saturating_mul(prompts.len()) > MAX_CHOICES {
@@ -1041,7 +1047,7 @@ impl Server<'_> {
             strengths: tuned.strengths,
             mark,
             limits: tuned.limits,
-            reuse: tuned.reuse,
+            extra: Extra { reuse: tuned.reuse, start },
             echoes,
             shown: preserved(body, self.tokenizer)?,
         })
@@ -1241,7 +1247,7 @@ impl Server<'_> {
                     pending_lp: None,
                     last_lp: None,
                 });
-                let client = Client { reuse: ask.reuse, index, events: sender.clone(), quit };
+                let client = Client { extra: ask.extra, index, events: sender.clone(), quit };
                 // It fails if the model has been unloaded, and then `Events` says so.
                 let _ = self.face.orders.send(Order::Text(Box::new((text, client))));
             }

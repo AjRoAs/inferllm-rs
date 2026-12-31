@@ -908,7 +908,7 @@ impl Session {
         mark.filter(|&m| m > len).map_or(next, |m| m.min(next)).min(end)
     }
     /// Keeps the state of now to come back to it, if the model has linear attention or Mamba and this is `mark` or one
-    /// of the positions that are always kept. The first one and the last ones stay.
+    /// of the positions that are always kept. The first mark and the last ones stay.
     pub fn keep(&mut self, mark: Option<usize>) {
         let len = self.len();
         let wanted = len > 0 && (mark == Some(len) || len.is_multiple_of(APART));
@@ -916,7 +916,9 @@ impl Session {
             return;
         }
         if self.points.len() == POINTS {
-            self.points.remove(1);
+            // The first mark is the one that other texts can have too: what is before it goes first.
+            let fixed = |i: usize| self.points[i].len.is_multiple_of(APART);
+            self.points.remove(usize::from(!fixed(0) || fixed(1)));
         }
         self.points.push(Point { len, deltas: self.deltas.clone(), mambas: self.mambas.clone() });
     }

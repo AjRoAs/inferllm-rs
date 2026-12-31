@@ -106,7 +106,7 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 - **Tokenizadores que faltan:** WordPiece, Unigram y otros pre-tokenizadores de BPE.
 - **Sin imágenes** (Gemma 3, Ministral 3, Qwen3.5): solo texto.
 - **Qwen3.5 con varios valores por clave** en su atención lineal no se puede cargar: es un error. Le pasa, por ejemplo, a unsloth/Qwen3.5-4B-GGUF.
-- **Qwen3.5 no puede volver atrás a cualquier posición:** su atención lineal guarda un resumen, no cada una. Vuelve a los puntos que guardó `Session::keep`, y `chat` y el servidor guardan uno al final de cada mensaje del usuario ([cuáles y cuánto ocupan](docs/API.md#caché-de-los-modelos-recurrentes)). Sus capas que adivinan varios tokens (`mtp`) no se usan, y GPTQ y AWQ no lo admiten.
+- **Qwen3.5 no puede volver atrás a cualquier posición:** su atención lineal guarda un resumen, no cada una. Vuelve a los puntos que guardó `Session::keep`, y `chat` y el servidor guardan uno al final de cada mensaje del usuario, y el servidor otro al final del sistema y las herramientas ([cuáles y cuánto ocupan](docs/API.md#caché-de-los-modelos-recurrentes)). Sus capas que adivinan varios tokens (`mtp`) no se usan, y GPTQ y AWQ no lo admiten.
 - **Dory 2.0** y Mamba, igual. Dory no se reparte entre dispositivos, `gptq` y `awq` no lo admiten, y solo funciona con una caché por vuelta (`recurrent_kv_cache_mode = per_loop`).
 - **Gemma 2 y 3 27B** tienen otra escala de atención, puesta según llama.cpp, pero no se han probado.
 - **Gramáticas GBNF con recursión por la izquierda** (`root ::= root "a" | "b"`): son un error, como en llama.cpp. Escríbelas con una repetición: `root ::= "b" "a"*`.

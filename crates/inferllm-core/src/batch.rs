@@ -100,6 +100,20 @@ pub struct Pass {
     pub accepted: usize,
 }
 
+/// What a [`Request`] can have beside the usual.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Extra {
+    /// It does not read again its parts of at least this many tokens, and never of less than 16, that another text had
+    /// further on, after something that this one leaves out or changes: llama.cpp's `n_cache_reuse`, which stops where
+    /// something changes. The parts know what was there before and not what is there now, so the model can write other
+    /// things than without this. Only this text and those that ask for the same go on from them. 0 is not to do it, and
+    /// so is any for a model whose state cannot move.
+    pub reuse: usize,
+    /// Another position like [`Request::mark`], before it: where the texts that only start the same will be other.
+    /// Not if it is less than 16.
+    pub start: Option<usize>,
+}
+
 struct Job {
     id: u64,
     /// The prompt and what has been generated.
@@ -110,9 +124,10 @@ struct Job {
     limit: usize,
     sampler: Sampler,
     ignore_end: bool,
-    mark: Option<usize>,
+    /// [`Extra::start`] and [`Request::mark`], in order.
+    marks: Vec<usize>,
     grammar: Option<GrammarState>,
-    /// See [`Batch::submit_reusing`]. 0 is not.
+    /// See [`Extra::reuse`]. 0 is not.
     reuse: usize,
     /// Parts already read, and the positions where they go when what is before them has been.
     later: VecDeque<(usize, Session)>,
@@ -124,6 +139,13 @@ struct Job {
     strengths: Vec<f32>,
     /// The model with those strengths, if they are not the ones of the batch.
     model: Option<Arc<Model>>,
+}
+
+impl Job {
+    /// The first mark from `at` on.
+    fn mark(&self, at: usize) -> Option<usize> {
+        self.marks.iter().copied().find(|&m| m >= at)
+    }
 }
 
 /// Where the keys and values of a slot are.
@@ -138,7 +160,7 @@ struct Slot {
     cache: Cache,
     /// The tokens behind the positions of `cache`. With a job, the first ones of its own.
     seen: Vec<u32>,
-    /// From this position on, `cache` has read other things too: see [`Batch::submit_reusing`].
+    /// From this position on, `cache` has read other things too: see [`Extra::reuse`].
     exact: usize,
     /// Of the adapters that `cache` was made with: it is of no use with others.
     strengths: Vec<f32>,
@@ -399,15 +421,11 @@ impl<'a> Batch<'a> {
 
     /// Puts a text in the queue and returns its number, which comes with its events.
     pub fn submit(&mut self, r: Request) -> Result<u64> {
-        self.submit_reusing(r, 0)
+        self.submit_with(r, Extra::default())
     }
 
-    /// [`Batch::submit`] of a text that does not read again its parts of at least `least` tokens, and never of less than
-    /// 16, that another one had further on, after something that this one leaves out or changes: llama.cpp's
-    /// `n_cache_reuse`, which stops where something changes. The parts know what was there before and not what is there
-    /// now, so the model can write other things than without this. Only this text and those that ask for the same go
-    /// on from them. 0 is [`Batch::submit`], and so is any for a model whose state cannot move.
-    pub fn submit_reusing(&mut self, r: Request, least: usize) -> Result<u64> {
+    /// [`Batch::submit`] with what most texts do not need.
+    pub fn submit_with(&mut self, r: Request, extra: Extra) -> Result<u64> {
         if r.prompt.is_empty() || r.max == 0 {
             return Err(Error::Format("nothing to read or to generate".into()));
         }
@@ -426,6 +444,9 @@ impl<'a> Batch<'a> {
             None if strengths == loaded => None,
             None => Some(Arc::new(self.model.with_strengths(&strengths)?)),
         };
+        let start = extra.start.filter(|&at| at >= WORTH);
+        let mut marks: Vec<usize> = start.into_iter().chain(r.mark).collect();
+        marks.sort_unstable();
         self.clock += 1;
         let prompt_len = r.prompt.len();
         self.waiting.push_back(Job {
@@ -436,9 +457,9 @@ impl<'a> Batch<'a> {
             scored: if r.sampler.prompt_logprobs && r.sampler.top_logprobs.is_some() { 1 } else { prompt_len },
             sampler: r.sampler,
             ignore_end: r.ignore_end,
-            mark: r.mark,
+            marks,
             grammar: r.grammar.map(|g| g.state()),
-            reuse: if least > 0 && self.model.can_pick() { least.max(WORTH) } else { 0 },
+            reuse: if extra.reuse > 0 && self.model.can_pick() { extra.reuse.max(WORTH) } else { 0 },
             later: VecDeque::new(),
             started: false,
             alone: 0,
@@ -525,7 +546,7 @@ impl<'a> Batch<'a> {
             let alike = reading.filter_map(|s| s.job.as_ref()).filter(|j| j.strengths == *strengths);
             let exact = |j: &Job| self.slots.iter().find(|s| s.job.as_ref().is_some_and(|k| k.id == j.id)).map_or(0, |s| s.exact);
             let soon = alike.map(|j| match shared(&j.tokens, exact(j)) {
-                n if linear => j.mark.filter(|&m| m <= n).unwrap_or(0),
+                n if linear => j.marks.iter().copied().rfind(|&m| m <= n).unwrap_or(0),
                 n => n,
             });
             if soon.max().is_some_and(|n| n >= kept + WORTH) {
@@ -765,7 +786,7 @@ impl<'a> Batch<'a> {
             }
             takes[i] = slot.left().min(room);
             if let (Cache::Own(session), Some(job)) = (&slot.cache, &slot.job) {
-                let stop = session.stop(job.mark, job.tokens.len());
+                let stop = session.stop(job.mark(slot.seen.len() + 1), job.tokens.len());
                 takes[i] = takes[i].min(job.later.front().map_or(stop, |part| stop.min(part.0)) - slot.seen.len());
             }
             if slot.job.as_ref().is_some_and(|j| j.scored < j.prompt_len) {
@@ -952,7 +973,7 @@ impl<'a> Batch<'a> {
         for (slot, &take) in self.slots.iter_mut().zip(takes) {
             slot.advance(take);
             if let (Cache::Own(session), Some(job), 1..) = (&mut slot.cache, &slot.job, take) {
-                session.keep(job.mark);
+                session.keep(job.mark(slot.seen.len()));
             }
         }
         (ready, logits)
@@ -1117,7 +1138,7 @@ mod tests {
         while !batch.is_idle() {
             forja::no_grad(|| batch.step());
         }
-        batch.submit_reusing(ask([&new[..], &page, &new].concat()), 16).unwrap();
+        batch.submit_with(ask([&new[..], &page, &new].concat()), Extra { reuse: 16, start: None }).unwrap();
         batch.admit(&mut Vec::new());
         assert_eq!(batch.slots[0].job.as_ref().unwrap().later.len(), 1);
         let mut events = Vec::new();
@@ -1144,7 +1165,7 @@ mod tests {
         let run = |batch: &mut Batch, prompt: &[u32], least: usize| {
             let (prompt, sampler) = (prompt.to_vec(), Sampler::greedy());
             let ask = Request { prompt, max: 8, sampler, ignore_end: true, grammar: None, strengths: None, mark: None };
-            batch.submit_reusing(ask, least).unwrap();
+            batch.submit_with(ask, Extra { reuse: least, start: None }).unwrap();
             let (mut had, mut tokens) = (0, Vec::new());
             while !batch.is_idle() {
                 for (_, event) in forja::no_grad(|| batch.step()) {

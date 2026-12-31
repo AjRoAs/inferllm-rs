@@ -93,7 +93,6 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 
 | Falta | Lo tienen | Notas |
 |---|---|---|
-| Estados recurrentes: punto de control también al acabar el sistema y las herramientas | | Los que hay están al final del último mensaje y cada 4096 tokens: otra conversación con el mismo sistema lo relee si es más corto. `/completion` solo tiene los de cada 4096 |
 | `grammar_triggers` con expresiones regulares (tipos 2 y 3) | llama.cpp | Hoy son un error. Hace falta un motor de búsqueda, como `regex-lite` |
 | Beam search, embeddings como prompt | vLLM | Al final: poco uso |
 | Embeddings, rerank y clasificación | llama.cpp, vLLM | Fase 6 |
@@ -140,7 +139,7 @@ Sobre GPTQ y AWQ, fundir es un error; sin fundir, sí se puede.
 
 ## Fase 8: decodificación especulativa
 
-Por orden: MTP (pesos que el modelo ya trae y hoy se descartan), n-gramas (sin otro modelo), EAGLE-3, DFlash, DSpark y LiLiCorr. Los tres últimos necesitan su propia arquitectura de draft. Con estados recurrentes hace falta poder volver atrás: guardar una copia del estado antes de cada propuesta, con los mismos [puntos de control](#volver-atrás-con-estados-recurrentes) de la fase 4.
+Por orden: MTP (pesos que el modelo ya trae y hoy se descartan), n-gramas (sin otro modelo), EAGLE-3, DFlash, DSpark y LiLiCorr. Los tres últimos necesitan su propia arquitectura de draft. Con estados recurrentes hace falta poder volver atrás: guardar una copia del estado antes de cada propuesta, con los mismos [puntos de control](API.md#caché-de-los-modelos-recurrentes) del servidor.
 
 - **Hecho en `serve` y `generate`:** modelo borrador dentro del lote continuo, con cualquier muestreo y gramática. Probado con prompts de hasta 1290 tokens. Falta medirlo con modelos reales. En inferrax, un usuario midió 2 aciertos de 32 con draft y 19 de 24 sin él, con unos 22.700 tokens ([issue 44](https://github.com/erfanzar/inferrax/issues/44)).
 - **Cuántos tokens proponer:** los que den más tokens esperados por milisegundo, con el tiempo medido de cada tamaño de paso y la aceptación de cada posición. Cero es una respuesta válida. Hoy el número es fijo. vLLM reparte ese presupuesto entre todas las peticiones, y ExLlamaV3 corrige la confianza del draft con la aceptación observada.

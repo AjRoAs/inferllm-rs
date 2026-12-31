@@ -7,7 +7,7 @@ mod texts;
 
 use forja::DType;
 use forja::nn::KvPool;
-use inferllm_rs::batch::{Batch, Event, Request};
+use inferllm_rs::batch::{Batch, Event, Extra, Request};
 use inferllm_rs::model::{BATCH, Next, Part};
 use inferllm_rs::{Chat, Model, Sampler, Source, Template, Tokenizer, generate};
 use texts::{All, Got, alone, finish, greedy, open, step, tokens};
@@ -345,6 +345,44 @@ fn a_state_goes_back_to_where_it_was_kept() {
             session.keep(Some(i + 1));
         }
         assert_eq!([12, 11, 6, 5, 1].map(|n| session.reachable(n)), [12, 11, 6, 1, 1]);
+    }
+}
+
+/// Several texts that start the same go on from there, also after a long conversation that begins so, and beside it.
+#[test]
+fn a_linear_state_keeps_the_start() {
+    for name in LINEAR {
+        let (model, tokenizer) = linear(name);
+        for long in [40, 4200] {
+            let start = small_tokens(&model, long, 1);
+            let mut batch = Batch::new(&model, &tokenizer, 2, 20000, None);
+            let submit = |batch: &mut Batch, prompt: &[u32], max| {
+                let ask = Request { ignore_end: true, mark: Some(prompt.len() - 1), ..greedy(prompt.to_vec(), max) };
+                batch.submit_with(ask, Extra { reuse: 0, start: Some(long) }).unwrap()
+            };
+            let mut text = start.clone();
+            for turn in 0..12 {
+                text.extend(small_tokens(&model, 20, 10 + turn));
+                submit(&mut batch, &text, 1);
+                finish(&mut batch, &mut All::new());
+            }
+            // Two at once: neither reads the start.
+            let [one, two] = [50, 51].map(|seed| submit(&mut batch, &[&start[..], &small_tokens(&model, 30, seed)].concat(), 4));
+            let mut all = All::new();
+            finish(&mut batch, &mut all);
+            assert_eq!([one, two].map(|id| all[&id].cached), [long; 2], "{name}");
+        }
+        // Without anything read, the second waits for the first to get to the end of the start.
+        let start = small_tokens(&model, 40, 1);
+        let mut batch = Batch::new(&model, &tokenizer, 2, 4096, None);
+        let ids = [50, 51].map(|seed| {
+            let prompt = [&start[..], &small_tokens(&model, 30, seed)].concat();
+            let ask = Request { mark: Some(69), ..greedy(prompt, 4) };
+            batch.submit_with(ask, Extra { reuse: 0, start: Some(40) }).unwrap()
+        });
+        let mut all = All::new();
+        finish(&mut batch, &mut all);
+        assert_eq!(ids.map(|id| all[&id].cached), [0, 40], "{name}");
     }
 }
 

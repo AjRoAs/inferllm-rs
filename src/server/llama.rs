@@ -411,7 +411,7 @@ impl Server<'_> {
                 usage: false,
                 strengths,
                 limits,
-                reuse,
+                extra: Extra { reuse, start: None },
                 echoes: Vec::new(),
                 shown,
             },
@@ -616,7 +616,7 @@ pub(super) struct Tuned {
     pub limits: Limits,
     /// Tokens to think, -1 without limit.
     budget: i64,
-    /// See [`Batch::submit_reusing`].
+    /// See [`Extra::reuse`].
     pub reuse: usize,
 }
 

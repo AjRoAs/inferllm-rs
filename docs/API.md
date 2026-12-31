@@ -408,9 +408,10 @@ Las peticiones que no caben en `--parallel` no fallan: esperan su turno.
 Qwen3.5, Dory 2.0 y Mamba resumen lo leído en un estado y no pueden volver a cualquier posición. El servidor guarda copias del estado y sigue desde la última que valga:
 
 - **Al final de la conversación recibida,** antes de lo que abre la respuesta. Así no se relee aunque la plantilla quite el razonamiento de la respuesta en el turno siguiente. Vale en las tres formas de conversación.
+- **Al final del sistema y las herramientas,** en las tres formas de conversación, si son 16 tokens o más. Así otra conversación con los mismos sigue desde ahí.
 - **Cada 4096 tokens.** Son las únicas en `/completion`, `/infill` y `/v1/completions`.
 
-Hay 8 por hueco como mucho: se quedan la primera y las últimas. Están en la memoria del dispositivo. En Qwen3.5, cada una ocupa 1,07 MiB por capa de atención lineal con 16 cabezas de 128 × 128: unos 19 MiB con 18 de esas capas (calculado, no medido). La lectura se corta en esas posiciones, y eso cuesta un paso más por petición.
+Hay 8 por hueco como mucho: se quedan la del sistema y las últimas. Están en la memoria del dispositivo. En Qwen3.5, cada una ocupa 1,07 MiB por capa de atención lineal con 16 cabezas de 128 × 128: unos 19 MiB con 18 de esas capas (calculado, no medido). La lectura se corta en esas posiciones, y eso cuesta hasta dos pasos más por petición.
 
 ## Conversaciones que pierden su hueco
 
