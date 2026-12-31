@@ -583,6 +583,9 @@ fn constrained_json_schema_and_grammar() {
     assert!(matches!(head, "yes" | "no"), "{out:?}");
     assert_eq!(tail.len(), 2, "{out:?}");
     assert!(tail.bytes().all(|b| b.is_ascii_digit()), "{out:?}");
+    // Tokens by their number: 256 is "he".
+    let by_token = json!({"prompt": "answer:", "max_tokens": 16, "grammar": "root ::= <[256]> \"-\" <[256]>"});
+    assert_eq!(post(address, "/v1/completions", by_token).json()["choices"][0]["text"], "he-he");
 
     // 4. vLLM's option, in each path.
     let ask = |path: &str, mut body: Json, wanted: Json| {

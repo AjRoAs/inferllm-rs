@@ -104,8 +104,8 @@ pub fn generate_until(
                 break;
             }
             if let Some(state) = &mut state {
-                state.advance(&vocab[id as usize]);
-                if state.can_finish() && state.first_bytes().is_empty() {
+                state.accept(id, &vocab[id as usize]);
+                if state.is_over() {
                     break;
                 }
             }

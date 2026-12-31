@@ -670,14 +670,14 @@ impl<'a> Batch<'a> {
                 } else {
                     if let Some(st) = &mut job.grammar {
                         let bytes = &self.vocab.as_ref().expect("built above")[id as usize];
-                        st.advance(bytes);
+                        st.accept(id, bytes);
                     }
                     job.tokens.push(id);
                     if let Some(lp) = logprob {
                         events.push((job.id, Event::Logprob(lp)));
                     }
                     events.push((job.id, Event::Token(id)));
-                    if job.grammar.as_ref().is_some_and(|st| st.can_finish() && st.first_bytes().is_empty()) {
+                    if job.grammar.as_ref().is_some_and(GrammarState::is_over) {
                         Some(Event::End)
                     } else {
                         (job.tokens.len() >= job.limit).then_some(Event::Length)

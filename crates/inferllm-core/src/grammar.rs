@@ -7,6 +7,7 @@
 //! been in, where each byte leads from there and the token mask: a text goes through few different
 //! ones, and going through the vocabulary again would take longer than the model.
 
+use crate::Tokenizer;
 use forja::{Error, Result};
 use serde_json::{Map, Value as Json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -28,6 +29,9 @@ const MAX_LONGEST: usize = 1000;
 const MAX_DEPTH: usize = 128;
 /// Bytes that a [`GrammarState`] keeps, more or less, before it starts again from where it is.
 const MAX_KEPT: usize = 16 << 20;
+
+/// Bytes that a character can have after its first one.
+const TAIL: usize = 3;
 
 /// 256-bit set of allowed byte values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -76,7 +80,94 @@ impl ByteSet {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Elem {
     Byte(ByteSet),
+    /// A whole token, one of [`Tokens::sets`].
+    Token(usize),
     Rule(usize),
+}
+
+/// Tokens from the first to the last of each pair, both included. The pairs are in order and apart.
+type Ids = Vec<(u32, u32)>;
+
+fn joined(mut all: Ids) -> Ids {
+    all.sort_unstable();
+    let mut out = Ids::new();
+    for (from, to) in all {
+        match out.last_mut() {
+            Some(last) if from <= last.1.saturating_add(1) => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
+fn within(ids: &Ids, id: u32) -> bool {
+    ids.get(ids.partition_point(|x| x.1 < id)).is_some_and(|x| x.0 <= id)
+}
+
+/// Bytes that a character lacks after `bytes`, if it lacked `left` before. `None` if they are not text.
+fn cut(left: usize, bytes: &[u8]) -> Option<usize> {
+    let next = |left: usize, &b: &u8| match (left, b) {
+        (1.., 0x80..=0xbf) => Some(left - 1),
+        (0, 0..=0x7f) => Some(0),
+        (0, 0xc0..=0xdf) => Some(1),
+        (0, 0xe0..=0xef) => Some(2),
+        (0, 0xf0..) => Some(3),
+        _ => None,
+    };
+    // One without bytes is of control, and goes between two characters.
+    if bytes.is_empty() && left > 0 { None } else { bytes.iter().try_fold(left, next) }
+}
+
+/// A set of tokens that can come next.
+struct Whole {
+    set: usize,
+    /// What the character that a token of the same set left half done lacks: see [`cut`].
+    left: usize,
+    /// The stacks for after it.
+    behind: Set,
+}
+
+/// What a grammar says of the tokens by themselves, and not of their text.
+#[derive(Debug, Default)]
+struct Tokens {
+    /// Those of each `<...>`, or all the others if it goes after `!`.
+    sets: Vec<(bool, Ids)>,
+    /// For each one, the rule that ends a character that a token left half done: as many bytes as it can lack.
+    tails: Vec<usize>,
+    /// All that are named: their text is of no use for the characters.
+    named: Ids,
+    /// Those that end a text, which is not for a rule to say, and those without a text or with a zero.
+    never: Ids,
+}
+
+impl Tokens {
+    fn has(&self, set: usize, id: u32) -> bool {
+        let (not, ids) = &self.sets[set];
+        within(ids, id) != *not && !within(&self.never, id)
+    }
+
+    /// Which of the first `count` tokens are in some of `sets`. Going through all of them for each set would be slow,
+    /// and a grammar can have thousands.
+    fn any(&self, sets: impl Iterator<Item = usize>, count: usize) -> Vec<bool> {
+        // How many more there are at each token than at the one before: of the sets that have it, and of those that
+        // have all but it.
+        let (mut with, mut without, mut others) = (vec![0i32; count + 1], vec![0i32; count + 1], 0);
+        for (not, ids) in sets.map(|set| &self.sets[set]) {
+            others += i32::from(*not);
+            let change = if *not { &mut without } else { &mut with };
+            for &(from, to) in ids {
+                change[count.min(from as usize)] += 1;
+                change[count.min(to as usize + 1)] -= 1;
+            }
+        }
+        let (mut a, mut b) = (0, 0);
+        let one = |id| {
+            a += with[id];
+            b += without[id];
+            (a > 0 || b < others) && !within(&self.never, id as u32)
+        };
+        (0..count).map(one).collect()
+    }
 }
 
 type Alt = Vec<Elem>;
@@ -92,6 +183,7 @@ pub struct Grammar {
 #[derive(Debug)]
 struct Shape {
     rules: Vec<Rule>,
+    tokens: Tokens,
     /// Which ones take the empty text.
     empty: Vec<bool>,
     /// The number of the cycle that each one that the root reaches is in, alone or with others: it goes after those
@@ -233,7 +325,7 @@ pub struct GrammarState {
 
 #[derive(Clone, Debug)]
 struct State {
-    /// The empty stack, if the text can end here, and those with an [`Elem::Byte`] on top.
+    /// The empty stack, if the text can end here, and those with an [`Elem::Byte`] or an [`Elem::Token`] on top.
     stacks: Set,
     first: ByteSet,
     /// Where each byte leads, or 0 if it is not known yet.
@@ -251,7 +343,7 @@ fn err(msg: impl Into<String>) -> Error {
 }
 
 impl Shape {
-    fn new(rules: Vec<Rule>) -> Shape {
+    fn new(rules: Vec<Rule>, tokens: Tokens) -> Shape {
         // Which rules take the empty text: those with an alternative where all of them do.
         let alts: Vec<(usize, &Alt)> = rules.iter().enumerate().flat_map(|(id, rule)| rule.iter().map(move |alt| (id, alt))).collect();
         let (mut empty, mut users) = (vec![false; rules.len()], vec![Vec::new(); rules.len()]);
@@ -319,7 +411,7 @@ impl Shape {
                 members.push(together);
             }
         }
-        Shape { rules, empty, group, members }
+        Shape { rules, tokens, empty, group, members }
     }
 
     /// The rules of a cycle that starts again before reading anything and has more to read behind, which would never
@@ -342,9 +434,16 @@ impl Shape {
 }
 
 impl Grammar {
-    /// Parses a GBNF grammar (llama.cpp syntax) with `root` as the starting rule.
+    /// Parses a GBNF grammar (llama.cpp syntax) with `root` as the starting rule. Tokens in it are an error: see
+    /// [`Self::gbnf_of`].
     pub fn gbnf(src: &str) -> Result<Grammar> {
-        GbnfParser::new(src).parse()
+        GbnfParser::new(src, None).parse()
+    }
+
+    /// The same for the model of `tokenizer`, whose tokens can be in it: `<think>`, `<[10,20-29]>`, and `!` before
+    /// them for any other.
+    pub fn gbnf_of(src: &str, tokenizer: &Tokenizer) -> Result<Grammar> {
+        GbnfParser::new(src, Some(tokenizer)).parse()
     }
 
     /// One of these texts, whole.
@@ -433,17 +532,69 @@ impl GrammarState {
         self.now == 0
     }
 
+    /// Whether the text is complete and nothing can follow it.
+    pub fn is_over(&self) -> bool {
+        self.can_finish() && self.stacks.nodes[self.states[self.now].stacks].tops.is_empty()
+    }
+
     /// Why no token can come next, when [`Self::allowed_tokens`] has none.
     pub(crate) fn stuck(&self) -> &'static str {
         if self.lost { TOO_AMBIGUOUS } else { NO_TOKEN }
     }
 
-    /// Bitset of every byte accepted as the next byte.
+    /// Bitset of every byte accepted as the next byte. A whole token can be accepted by its number too.
     pub fn first_bytes(&self) -> ByteSet {
         self.states[self.now].first
     }
 
-    /// Advances the state by a sequence of bytes in place.
+    /// Advances the state by a token, which stands for `bytes`.
+    pub fn accept(&mut self, id: u32, bytes: &[u8]) {
+        let shape = self.grammar.shape.clone();
+        let mut to = if bytes.is_empty() || within(&shape.tokens.named, id) { 0 } else { self.now };
+        for &b in bytes {
+            to = self.step(to, b);
+        }
+        let mut all = self.states[to].stacks;
+        for Whole { set, left, behind } in self.whole() {
+            if let Some(left) = cut(left, bytes).filter(|_| shape.tokens.has(set, id)) {
+                let after = self.expand(vec![(Pos { rule: shape.tokens.tails[set], alt: 0, elem: TAIL - left }, behind)]);
+                self.stacks.most = self.stacks.made() + MAX_MADE;
+                all = self.stacks.union(all, after);
+                self.lost |= self.stacks.made() > self.stacks.most;
+            }
+        }
+        self.now = if self.lost { 0 } else { self.keep(all) };
+        self.trim();
+    }
+
+    /// The tokens that can come next by themselves.
+    fn whole(&mut self) -> Vec<Whole> {
+        let shape = self.grammar.shape.clone();
+        if shape.tokens.sets.is_empty() {
+            return Vec::new();
+        }
+        let tops = self.stacks.nodes[self.states[self.now].stacks].tops.clone();
+        let mut all = Vec::new();
+        for &(top, under) in tops.iter() {
+            let alt = &shape.rules[top.rule][top.alt];
+            let next = Pos { elem: top.elem + 1, ..top };
+            let one = if let Elem::Token(set) = alt[top.elem] {
+                let behind = if next.elem == alt.len() { under } else { self.stacks.push(next, under) };
+                Whole { set, left: 0, behind }
+            } else if let Ok(set) = shape.tokens.tails.binary_search(&top.rule) {
+                Whole { set, left: TAIL - top.elem, behind: under }
+            } else {
+                continue;
+            };
+            let end = Pos { rule: shape.tokens.tails[one.set], alt: 0, elem: TAIL };
+            if one.behind != NONE && self.expand(vec![(end, one.behind)]) != NONE {
+                all.push(one);
+            }
+        }
+        all
+    }
+
+    /// Advances the state by a sequence of bytes in place, as if they were of no token that the grammar names.
     pub fn advance(&mut self, bytes: &[u8]) {
         for &b in bytes {
             self.now = self.step(self.now, b);
@@ -456,11 +607,26 @@ impl GrammarState {
     pub fn allowed_tokens(&mut self, vocab: &[Vec<u8>], is_end: impl Fn(u32) -> bool) -> &[bool] {
         if self.states[self.now].mask.is_none() {
             let finish = self.can_finish();
+            let shape = self.grammar.shape.clone();
+            let whole = self.whole();
+            let mut by_id = vec![false; if whole.is_empty() { 0 } else { vocab.len() }];
+            for left in 0..=TAIL {
+                let sets: Vec<usize> = whole.iter().filter(|x| x.left == left).map(|x| x.set).collect();
+                if !sets.is_empty() {
+                    let some = shape.tokens.any(sets.into_iter(), vocab.len());
+                    by_id.iter_mut().zip(some).zip(vocab).for_each(|((all, one), bytes)| *all |= one && cut(left, bytes).is_some());
+                }
+            }
             let mut mask = Vec::with_capacity(vocab.len());
             for (id, bytes) in vocab.iter().enumerate() {
                 self.trim();
-                mask.push(if is_end(id as u32) {
+                let id = id as u32;
+                mask.push(if is_end(id) {
                     finish
+                } else if by_id.get(id as usize) == Some(&true) {
+                    true
+                } else if within(&shape.tokens.named, id) {
+                    false
                 } else {
                     let mut at = if bytes.is_empty() { 0 } else { self.now };
                     for &b in bytes {
@@ -513,8 +679,8 @@ impl GrammarState {
             let alt = &shape.rules[pos.rule][pos.alt];
             while let Some(elem) = alt.get(pos.elem) {
                 match elem {
-                    Elem::Byte(set) => {
-                        if !set.is_empty() {
+                    Elem::Byte(_) | Elem::Token(_) => {
+                        if *elem != Elem::Byte(ByteSet::empty()) {
                             let all = out.entry(pos).or_insert(NONE);
                             *all = stacks.union(*all, under);
                         }
@@ -604,6 +770,7 @@ struct Builder {
     next_id: usize,
     /// Those of [`MAX_SIZE`].
     size: usize,
+    tokens: Tokens,
 }
 
 impl Builder {
@@ -613,6 +780,7 @@ impl Builder {
             names: HashMap::new(),
             next_id: 0,
             size: 0,
+            tokens: Tokens::default(),
         }
     }
 
@@ -636,8 +804,9 @@ impl Builder {
         self.rules[id] = rule;
     }
 
-    fn finish(self) -> Grammar {
-        Grammar { shape: Arc::new(Shape::new(self.rules)) }
+    fn finish(mut self) -> Grammar {
+        self.tokens.named = joined(self.tokens.named);
+        Grammar { shape: Arc::new(Shape::new(self.rules, self.tokens)) }
     }
 
     fn literal(&self, s: &str) -> Alt {
@@ -1297,6 +1466,7 @@ fn resolve_ref<'a>(root: &'a Json, ptr: &str) -> Option<&'a Json> {
 // ---------------------------------------------------------------------------
 
 struct GbnfParser<'a> {
+    tokenizer: Option<&'a Tokenizer>,
     text: &'a str,
     /// Its bytes.
     src: &'a [u8],
@@ -1306,8 +1476,9 @@ struct GbnfParser<'a> {
 }
 
 impl<'a> GbnfParser<'a> {
-    fn new(src: &'a str) -> GbnfParser<'a> {
+    fn new(src: &'a str, tokenizer: Option<&'a Tokenizer>) -> GbnfParser<'a> {
         GbnfParser {
+            tokenizer,
             text: src,
             src: src.as_bytes(),
             pos: 0,
@@ -1502,7 +1673,7 @@ impl<'a> GbnfParser<'a> {
                 self.pos += 1;
                 Ok(self.builder.chars(&[(0, LAST_CHAR)]))
             }
-            Some(b'<' | b'!') => Err(err(format!("tokens (<...>) are not supported, at byte {}", self.pos))),
+            Some(b'<' | b'!') => self.parse_token(),
             Some(b'(') => {
                 self.pos += 1;
                 self.groups += 1;
@@ -1526,6 +1697,77 @@ impl<'a> GbnfParser<'a> {
             }
             other => Err(err(format!("unexpected byte {other:?} at {}", self.pos))),
         }
+    }
+
+    /// `<think>` or `<[10,20-29]>`, or one of them after `!`.
+    fn parse_token(&mut self) -> Result<Alt> {
+        let start = self.pos;
+        let not = self.eat(b"!");
+        if !self.eat(b"<") {
+            return Err(err(format!("expected '<' at byte {}", self.pos)));
+        }
+        let Some(tokenizer) = self.tokenizer else {
+            return Err(err(format!("tokens (<...>) need the tokenizer of a model, at byte {start}")));
+        };
+        let count = tokenizer.vocab_size() as u32;
+        let mut ids = Ids::new();
+        if self.eat(b"[") {
+            loop {
+                let from = self.parse_id(count)?;
+                let to = if self.eat(b"-") { self.parse_id(count)? } else { from };
+                if to < from {
+                    return Err(err(format!("inverted range of tokens at byte {start}")));
+                }
+                ids.push((from, to));
+                if !self.eat(b",") {
+                    break;
+                }
+            }
+            if !self.eat(b"]>") {
+                return Err(err(format!("expected ']>' at byte {}", self.pos)));
+            }
+        } else {
+            let from = self.pos - 1;
+            let Some(len) = self.text[from..].find('>') else {
+                return Err(err(format!("expected '>' after byte {from}")));
+            };
+            self.pos = from + len + 1;
+            let name = &self.text[from..self.pos];
+            let [id] = tokenizer.encode_raw(name, true)[..] else {
+                return Err(err(format!("{name:?} is not one token of the model")));
+            };
+            ids.push((id, id));
+        }
+        let tokens = &mut self.builder.tokens;
+        if tokens.sets.is_empty() {
+            let never = |&id: &u32| tokenizer.is_end(id) || tokenizer.bytes(id, true).first().is_none_or(|&b| b == 0);
+            tokens.never = joined((0..count).filter(never).map(|id| (id, id)).chain([(count, u32::MAX)]).collect());
+        }
+        let ids = joined(ids);
+        if !not && ids.iter().all(|&(from, to)| tokens.never.iter().any(|x| x.0 <= from && to <= x.1)) {
+            let what = &self.text[start..self.pos];
+            return Err(err(format!("{what} ends a text or has none: a grammar ends where its rules do")));
+        }
+        tokens.named.extend(&ids);
+        tokens.sets.push((not, ids));
+        let set = tokens.sets.len() - 1;
+        let tail = self.builder.fresh("tail");
+        let mut rest = ByteSet::empty();
+        rest.insert_range(0x80, 0xbf);
+        self.builder.set(tail, vec![vec![Elem::Byte(rest); TAIL]]);
+        self.builder.tokens.tails.push(tail);
+        Ok(vec![Elem::Token(set)])
+    }
+
+    /// The number of a token, of `count` that there are.
+    fn parse_id(&mut self, count: u32) -> Result<u32> {
+        let start = self.pos;
+        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        let text = &self.text[start..self.pos];
+        let id = text.parse().ok().filter(|&id| id < count);
+        id.ok_or_else(|| err(format!("{text:?} is not the number of a token of the model, at byte {start}")))
     }
 
     /// A character, or a `\\` and what follows.
@@ -1780,6 +2022,7 @@ mod tests {
                             let next: HashSet<String> = match elem {
                                 Elem::Byte(set) => ["a", "b"].iter().filter(|c| set.contains(c.as_bytes()[0])).map(|c| c.to_string()).collect(),
                                 Elem::Rule(target) => made[*target].clone(),
+                                Elem::Token(_) => unreachable!("not in these"),
                             };
                             all = all.iter().flat_map(|a| next.iter().map(move |b| format!("{a}{b}"))).filter(|t| t.len() <= LONG).collect();
                         }

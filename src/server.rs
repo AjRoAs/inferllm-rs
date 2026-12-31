@@ -961,7 +961,7 @@ impl Server<'_> {
             (Vec::new(), Vec::new(), ToolChoice::None)
         };
 
-        let explicit_grammar = parse_grammar(body)?;
+        let explicit_grammar = parse_grammar(body, self.tokenizer)?;
         let grammar = match explicit_grammar {
             Some(g) => Some(g),
             None => tool_call_grammar(&tools, &tool_choice)?,
@@ -1566,12 +1566,12 @@ fn parse_logprobs(body: &Map<String, Json>, chat: bool) -> Result<Option<usize>,
     }
 }
 
-fn parse_grammar(body: &Map<String, Json>) -> Result<Option<Grammar>, Refusal> {
+fn parse_grammar(body: &Map<String, Json>, tokenizer: &Tokenizer) -> Result<Option<Grammar>, Refusal> {
     let given = |name: &str| body.get(name).filter(|v| !v.is_null());
     let gbnf = match given("grammar") {
         None => None,
         Some(Json::String(src)) if src.trim().is_empty() => None,
-        Some(Json::String(src)) => Some(Grammar::gbnf(src).map_err(|e| Refusal(400, e.to_string(), None))?),
+        Some(Json::String(src)) => Some(Grammar::gbnf_of(src, tokenizer).map_err(|e| Refusal(400, e.to_string(), None))?),
         Some(_) => return bad("grammar must be a GBNF string"),
     };
     // llama.cpp's own option, where an empty schema is any object.
@@ -1599,7 +1599,7 @@ fn parse_grammar(body: &Map<String, Json>) -> Result<Option<Grammar>, Refusal> {
         },
         Some(_) => return bad("response_format must be an object"),
     };
-    let mut all = [gbnf, schema, fmt, parse_structured(body)?].into_iter().flatten();
+    let mut all = [gbnf, schema, fmt, parse_structured(body, tokenizer)?].into_iter().flatten();
     let one = all.next();
     match all.next() {
         Some(_) => bad("grammar, json_schema, response_format and structured_outputs cannot go together"),
@@ -1608,7 +1608,7 @@ fn parse_grammar(body: &Map<String, Json>) -> Result<Option<Grammar>, Refusal> {
 }
 
 /// vLLM's option: `structured_outputs` with one of `choice`, `regex`, `json`, `grammar` and `json_object`.
-fn parse_structured(body: &Map<String, Json>) -> Result<Option<Grammar>, Refusal> {
+fn parse_structured(body: &Map<String, Json>, tokenizer: &Tokenizer) -> Result<Option<Grammar>, Refusal> {
     // Those before vLLM 0.12. To leave them out without a word would give a free text.
     for old in ["guided_choice", "guided_regex", "guided_json", "guided_grammar"] {
         if body.get(old).is_some_and(|v| !v.is_null()) {
@@ -1630,7 +1630,7 @@ fn parse_structured(body: &Map<String, Json>) -> Result<Option<Grammar>, Refusal
             None => return bad("structured_outputs.choice must be a list of texts"),
         },
         ("regex", Json::String(src)) => Grammar::regex(src),
-        ("grammar", Json::String(src)) => Grammar::gbnf(src),
+        ("grammar", Json::String(src)) => Grammar::gbnf_of(src, tokenizer),
         ("json", Json::String(src)) => match serde_json::from_str(src) {
             Ok(schema) => Grammar::json_schema(&schema),
             Err(e) => return bad(format!("structured_outputs.json: {e}")),

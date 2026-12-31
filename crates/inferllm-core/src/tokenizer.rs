@@ -15,6 +15,7 @@ use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCa
 /// Token types of GGUF's `tokenizer.ggml.token_type`.
 const UNKNOWN: i32 = 2;
 const CONTROL: i32 = 3;
+const UNUSED: i32 = 5;
 const USER_DEFINED: i32 = 4;
 const BYTE: i32 = 6;
 
@@ -892,6 +893,8 @@ impl Tokenizer {
                     Vec::new()
                 }
             }
+            // A hole of the vocabulary, with a name such as `[PAD5]`.
+            UNUSED => Vec::new(),
             USER_DEFINED => text.as_bytes().to_vec(),
             BYTE => spm::byte_of(text).into_iter().collect(),
             _ => match &self.kind {

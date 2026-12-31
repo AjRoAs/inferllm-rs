@@ -293,12 +293,12 @@ fn sampler(args: &Args, tokenizer: &Tokenizer) -> Result<Sampler, Box<dyn std::e
 }
 
 /// What the text has to follow.
-fn grammar(args: &Args) -> Result<Option<Grammar>, Box<dyn std::error::Error>> {
+fn grammar(args: &Args, tokenizer: &Tokenizer) -> Result<Option<Grammar>, Box<dyn std::error::Error>> {
     let gbnf = args.text("--grammar", "--grammar-file")?;
     let schema = args.text("--json-schema", "--json-schema-file")?;
     Ok(match (gbnf, schema) {
         (None, None) => None,
-        (Some(text), None) => Some(Grammar::gbnf(&text)?),
+        (Some(text), None) => Some(Grammar::gbnf_of(&text, tokenizer)?),
         (None, Some(text)) => {
             let schema: Json = serde_json::from_str(&text).map_err(|e| format!("--json-schema: {e}"))?;
             // For llama.cpp, any object.
@@ -660,7 +660,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut sampler = sampler(&args, &tokenizer)?;
     let stops = stops(&args, escape);
-    let grammar = grammar(&args)?;
+    let grammar = grammar(&args, &tokenizer)?;
     let reference: Option<Vec<u32>> = match flag("--ref-ids") {
         Some(ids) => Some(ids.split_whitespace().map(str::parse).collect::<Result<_, _>>()?),
         None => flag("--ref").map(|text| tokenizer.encode_raw(&text, false)),

@@ -321,7 +321,7 @@ impl Server<'_> {
             return bad(format!("n_probs must be up to {MAX_PROBS}"));
         }
         let drawn = flag(given("post_sampling_probs"), "post_sampling_probs")?;
-        let grammar = parse_grammar(body)?;
+        let grammar = parse_grammar(body, self.tokenizer)?;
         let fields = match given("response_fields") {
             None => Some(Vec::new()),
             Some(v) => v.as_array().and_then(|all| all.iter().map(|f| f.as_str().map(str::to_string)).collect()),

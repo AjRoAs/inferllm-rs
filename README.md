@@ -110,7 +110,7 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 - **Dory 2.0** y Mamba, igual. Dory no se reparte entre dispositivos, `gptq` y `awq` no lo admiten, y solo funciona con una caché por vuelta (`recurrent_kv_cache_mode = per_loop`).
 - **Gemma 2 y 3 27B** tienen otra escala de atención, puesta según llama.cpp, pero no se han probado.
 - **Gramáticas GBNF con recursión por la izquierda** (`root ::= root "a" | "b"`): son un error, como en llama.cpp. Escríbelas con una repetición: `root ::= "b" "a"*`.
-- **Tokens en las gramáticas GBNF** (`<[10]>`, `<think>`): son un error. El resto de la sintaxis de llama.cpp vale.
+- **Tokens de control en las gramáticas GBNF**: los caracteres (`.`, `[^a]`) no los admiten, y en llama.cpp sí. Para pedir uno, escríbelo como token: [`<|im_start|>`](docs/API.md#tokens-en-las-gramáticas).
 - **Gramáticas muy ambiguas:** las lecturas que siguen igual se guardan juntas. Si aun así son demasiadas, es un error.
 - **Anidamiento en las gramáticas:** 128 reglas abiertas a la vez. A esa profundidad solo se permite cerrar.
 - **NTK** solo está comprobado contra las frecuencias de transformers: llama.cpp no lo tiene.

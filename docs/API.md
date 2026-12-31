@@ -140,7 +140,7 @@ Valen en las tres rutas de texto y en `/infill`, salvo lo que diga la columna. U
 | `t_max_predict_ms` | -1 | Pasado ese tiempo desde el primer token, el texto acaba en el siguiente salto de línea. Sin saltos de línea no acaba. 0 o menos lo apaga |
 | `n_indent` | 0 | El texto acaba antes de una línea con menos espacios o tabuladores que estos al principio. La primera no cuenta, y una línea vacía sí. Para completar código |
 | `ignore_eos` | `false` | En las de llama.cpp el token de fin no se escribe nunca; en las de OpenAI, se sigue después de él |
-| `grammar` | | Gramática GBNF |
+| `grammar` | | Gramática GBNF, también con [tokens](#tokens-en-las-gramáticas) |
 | `json_schema` | | Esquema JSON. `{}` es cualquier objeto |
 | `response_format` | | `text`, `json_object` o `json_schema`, como en OpenAI |
 | `structured_outputs` | | Como en vLLM: `choice`, `regex`, `json`, `grammar` o `json_object` ([abajo](#listas-de-opciones-y-expresiones-regulares)) |
@@ -170,6 +170,26 @@ Con el cliente de OpenAI se manda en `extra_body={"structured_outputs": {"choice
 - **Son un error:** `\b`, `\p{...}`, mirar delante o detrás, referencias a un grupo, opciones como `(?i)` y más de 50 grupos anidados.
 - **Una expresión sin tope, como `\w+`, puede no acabar:** pon `{1,40}` o `max_tokens`.
 - **No están** `structural_tag`, `whitespace_pattern`, `disable_any_whitespace` ni `disable_additional_properties`. Las antiguas `guided_choice`, `guided_regex`, `guided_json` y `guided_grammar` son un error, como aviso de que hay que cambiarlas.
+
+### Tokens en las gramáticas
+
+Un token entero, por su nombre o por su número, como en llama.cpp:
+
+| Se escribe | Admite |
+|---|---|
+| `<think>` | Ese token. Es un error si el modelo no lo tiene como uno solo |
+| `<[1000]>`, `<[1000,1005-1010]>` | Los de esos números |
+| `!</think>`, `!<[1000]>` | Cualquier otro, menos los que acaban el texto |
+
+Por ejemplo, para pensar poco y contestar con una palabra:
+
+```
+root ::= <think> (!</think>){1,200} </think> "\n\n" ("sí" | "no")
+```
+
+- **Un token nombrado ya no vale como caracteres** en esa gramática: `.*` no admite `</think>` si la gramática lo nombra.
+- **Un token que acaba el texto**, como `<|im_end|>`, es un error: la gramática acaba donde acaban sus reglas.
+- **Un carácter partido en varios tokens** se completa siempre antes de seguir.
 
 **Se ignoran**, porque no cambian el texto o no hay nada que hacer: `cache_prompt` (la caché se reutiliza siempre), `id_slot`, `n_keep`, `n_cache_reuse`, `return_progress` y `sse_ping_interval`.
 
