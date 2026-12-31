@@ -64,7 +64,13 @@ pub fn adapter(dir: &Dir, layer: &str, [outputs, inputs]: [usize; 2], strength: 
 }
 
 /// Two layers of Qwen2, whose heads share keys and values or not.
+#[allow(dead_code)]
 pub fn write(dir: &Dir, kv_heads: usize) {
+    write_heads(dir, 4, kv_heads);
+}
+
+/// The same with `heads` that share its 64 values.
+pub fn write_heads(dir: &Dir, heads: usize, kv_heads: usize) {
     let (mut rng, cpu) = (Rng::new(1), Device::cpu());
     let mut t = BTreeMap::new();
     let mut put = |name: String, shape: &[usize], scale: f32| {
@@ -72,7 +78,7 @@ pub fn write(dir: &Dir, kv_heads: usize) {
     };
     put("model.embed_tokens.weight".into(), &[259, 64], 1.0);
     for l in 0..2 {
-        let kv = 16 * kv_heads;
+        let kv = 64 / heads * kv_heads;
         for (n, out, inputs) in [
             ("self_attn.q_proj", 64, 64),
             ("self_attn.k_proj", kv, 64),
@@ -101,7 +107,7 @@ pub fn write(dir: &Dir, kv_heads: usize) {
     }
     io::save(dir.0.join("model.safetensors"), &t).unwrap();
     let config = json!({"model_type": "qwen2", "hidden_size": 64, "num_hidden_layers": 2,
-        "num_attention_heads": 4, "num_key_value_heads": kv_heads, "rms_norm_eps": 1e-6,
+        "num_attention_heads": heads, "num_key_value_heads": kv_heads, "rms_norm_eps": 1e-6,
         "rope_theta": 10000.0, "intermediate_size": 128, "max_position_embeddings": 512, "eos_token_id": 258,
         "tie_word_embeddings": true});
     std::fs::write(dir.0.join("config.json"), config.to_string()).unwrap();

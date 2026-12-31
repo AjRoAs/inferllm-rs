@@ -69,9 +69,9 @@ const OPTIONS: &[Opt] = &[
     with(&["-c", "--ctx", "--ctx-size"], RUN),
     // Of models with layers that repeat.
     with(&["--loops"], RUN),
-    with(&["--cache"], &["generate", "chat", "margin", "logprobs", "bench", "serve"]),
-    with(&["-ctk", "--cache-type-k"], &["generate", "chat", "margin", "logprobs", "bench", "serve"]),
-    with(&["-ctv", "--cache-type-v"], &["generate", "chat", "margin", "logprobs", "bench", "serve"]),
+    with(&["--cache"], &["generate", "chat", "margin", "logprobs", "bench", "perplexity", "serve"]),
+    with(&["-ctk", "--cache-type-k"], &["generate", "chat", "margin", "logprobs", "bench", "perplexity", "serve"]),
+    with(&["-ctv", "--cache-type-v"], &["generate", "chat", "margin", "logprobs", "bench", "perplexity", "serve"]),
     // Sampling.
     with(&["--temp", "--temperature"], TALK),
     with(&["--top-k"], TALK),
@@ -467,7 +467,7 @@ impl Args {
         }
     }
 
-    /// `f16` or `f32`, for keys and values alike.
+    /// `f32`, `f16` or `q8_0`, for keys and values alike.
     pub fn cache(&self) -> Result<&str, Error> {
         let names = ["--cache", "-ctk", "-ctv"];
         let given: BTreeSet<&str> = names.iter().filter_map(|n| self.get(n)).collect();
@@ -637,6 +637,8 @@ mod tests {
         let cache = |line: &str| args(line).unwrap().cache().map(str::to_string).ok();
         assert_eq!(cache("generate").as_deref(), Some("f32"));
         assert_eq!(cache("generate -ctk f16 -ctv f16").as_deref(), Some("f16"));
+        assert_eq!(cache("serve -ctk q8_0 -ctv q8_0").as_deref(), Some("q8_0"));
+        assert_eq!(cache("generate -ctk q8_0"), None);
         assert_eq!(cache("generate -ctk f32"), None);
         assert_eq!(cache("generate -ctk f32 -ctv f16"), None);
     }

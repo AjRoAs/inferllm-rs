@@ -76,7 +76,7 @@ fn a_directory_is_read_as_a_gguf_file() {
     // The perplexity is that of the definition.
     let chunks = text::chunks(&tokenizer, &sample(), 32, 3).unwrap();
     assert_eq!(chunks.len(), 3);
-    let p = text::perplexity(&model, &chunks, |_, _| {});
+    let p = text::perplexity(&model, &chunks, None, |_, _| {});
     let mut sum = 0.0f64;
     for c in &chunks {
         let logits = model.logits(c, 0, 32).to_vec();
@@ -88,6 +88,9 @@ fn a_directory_is_read_as_a_gguf_file() {
     }
     assert_eq!(p.tokens, 45);
     assert!((p.value / (sum / 45.0).exp() - 1.0).abs() < 1e-4, "{p:?}");
+    let cached = |cache| text::perplexity(&model, &chunks, Some(cache), |_, _| {}).value;
+    assert!((cached(DType::F32) / p.value - 1.0).abs() < 1e-4);
+    assert!((cached(DType::F16) / p.value - 1.0).abs() < 1e-2);
     assert!(text::chunks(&tokenizer, "hello", 32, 1).is_err());
 
     // What it cannot run is an error, not a wrong result.

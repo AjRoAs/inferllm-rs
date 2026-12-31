@@ -1,13 +1,18 @@
 //! Tools of the tests of `Batch`.
 
-use crate::small::{Dir, setup, write};
+use crate::small::{Dir, setup, write_heads};
 use inferllm_rs::batch::{Batch, Event, Request};
 use inferllm_rs::{Model, Sampler, Source, Tokenizer, generate};
 use std::collections::BTreeMap;
 
 pub fn open(name: &str) -> (Model, Tokenizer) {
+    open_heads(name, 4, 2)
+}
+
+/// With one head of 64 values it takes a cache in `Q8_0`.
+pub fn open_heads(name: &str, heads: usize, kv_heads: usize) -> (Model, Tokenizer) {
     let dir = Dir::new(name);
-    write(&dir, 2);
+    write_heads(&dir, heads, kv_heads);
     let source = Source::open(&dir.0, &setup()).unwrap();
     let mut model = source.load().unwrap();
     model.config.context = 4096;

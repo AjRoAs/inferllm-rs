@@ -117,8 +117,18 @@ impl Config {
             (None, Some((_, linear))) => linear.iter().filter(|&&on| !on).count(),
             (None, None) => self.layers,
         };
-        let entries = self.kv_heads.checked_mul(self.head_dim)?.checked_mul(layers)?.checked_mul(2)?;
-        entries.checked_mul(cache.bytes(1))
+        // Of whole blocks: what is not is refused by [`Config::check_cache`].
+        let head = cache.bytes(self.head_dim.checked_next_multiple_of(cache.block().0)?);
+        self.kv_heads.checked_mul(head)?.checked_mul(layers)?.checked_mul(2)
+    }
+
+    /// Whether keys and values can be stored as `cache`: rows of blocks have to be of whole words.
+    pub(crate) fn check_cache(&self, cache: DType) -> Result<()> {
+        let head = self.head_dim;
+        if cache.is_quantized() && !(head.is_multiple_of(cache.block().0) && cache.bytes(head).is_multiple_of(4)) {
+            return Err(Error::Format(format!("a cache in {cache:?} needs heads of a multiple of 64 values, and these have {head}")));
+        }
+        Ok(())
     }
 
     pub fn from_gguf(g: &Gguf) -> Result<Config> {
@@ -882,11 +892,7 @@ impl Session {
     /// Puts `next`, from [`Model::pick`], after what it has.
     pub(crate) fn join(&mut self, next: &Session) {
         for (cache, next) in self.caches.iter_mut().zip(&next.caches) {
-            let Some((k, v)) = next.get() else { continue };
-            *cache = match cache.get() {
-                Some((a, b)) => KvCache::of(Tensor::cat(&[&a, &k], -2), Tensor::cat(&[&b, &v], -2)),
-                None => KvCache::of(k, v),
-            };
+            *cache = KvCache::cat(&[&*cache, next]);
         }
         self.pos += next.pos;
     }
@@ -983,7 +989,7 @@ impl Session {
     pub(crate) fn pack(&self, like: &Session) -> (BTreeMap<String, Tensor>, Option<Vec<usize>>) {
         let mut all = BTreeMap::new();
         for (i, (k, v)) in self.caches.iter().enumerate().filter_map(|(i, c)| Some((i, c.get()?))) {
-            all.extend([(format!("{i}.k"), k), (format!("{i}.v"), v)]);
+            all.extend([(format!("{i}.k"), stored(k)), (format!("{i}.v"), stored(v))]);
         }
         let mut lens = like.clone();
         lens.points.clear();
@@ -1010,7 +1016,12 @@ impl Session {
                 let mut shape = t.shape().to_vec();
                 let time = shape.len() - 2;
                 shape[time] = len;
-                take(format!("{i}.{name}"), t.dtype(), &shape)
+                let name = format!("{i}.{name}");
+                if !t.dtype().is_quantized() {
+                    return take(name, t.dtype(), &shape);
+                }
+                let bytes = [&shape[..time + 1], &[t.dtype().bytes(shape[time + 1])]].concat();
+                Ok(Tensor::from_bytes(&take(name, DType::U8, &bytes)?.to_bytes(), &shape, t.dtype(), &Device::cpu()))
             };
             *cache = KvCache::of(read("k", &k)?, read("v", &v)?);
         }
@@ -1086,6 +1097,17 @@ impl<'a> Shares<'a> {
 }
 
 /// What came out for each sequence, one after another along `axis`.
+/// Keys or values as a file of safetensors has them: blocks as bytes.
+fn stored(t: Tensor) -> Tensor {
+    if !t.dtype().is_quantized() {
+        return t;
+    }
+    let mut shape = t.shape().to_vec();
+    let head = shape.last_mut().unwrap();
+    *head = t.dtype().bytes(*head);
+    Tensor::from_bytes(&t.to_bytes(), &shape, DType::U8, &Device::cpu())
+}
+
 fn joined(all: Vec<Tensor>, axis: isize) -> Tensor {
     match &all[..] {
         [one] => one.clone(),
@@ -1527,24 +1549,24 @@ impl Model {
     pub(crate) fn pick(&self, session: &Session, pieces: &[Piece]) -> Session {
         let c = &self.config;
         let one = |(cache, layer): (&KvCache, &Layer)| {
-            let Some((k, v)) = cache.get() else { return cache.clone() };
+            if cache.is_empty() {
+                return cache.clone();
+            }
             let rope = c.local_rope.as_ref().filter(|_| layer.window.is_some()).unwrap_or(&c.rope);
             // YaRN makes them longer too, and they already are.
             let long = rope.yarn.map_or(1.0, |y| y.magnitude);
-            let (keys, values): (Vec<_>, Vec<_>) = (pieces.iter())
-                .map(|&Piece { from, to, len }| {
-                    let mut key = k.narrow(-2, from, len);
-                    if from != to {
-                        let (cos, sin) = tables_of(rope, &[[from.abs_diff(to); 3]], c.axes, k.device());
-                        let back = if from > to { -1.0 } else { 1.0 };
-                        let turn = |t: &Tensor, by: f32| (t * by).expand(&[len, t.shape()[1]]);
-                        let exact = key.to_dtype(DType::F32);
-                        key = rope.rotate(&exact, &turn(&cos, 1.0 / long), &turn(&sin, back / long)).to_dtype(k.dtype());
-                    }
-                    (key, v.narrow(-2, from, len))
-                })
-                .unzip();
-            KvCache::of(joined(keys, -2), joined(values, -2))
+            let part = |&Piece { from, to, len }: &Piece| {
+                let part = cache.narrow(from, len);
+                let Some((key, value)) = part.get().filter(|_| from != to) else { return part };
+                let (cos, sin) = tables_of(rope, &[[from.abs_diff(to); 3]], c.axes, key.device());
+                let back = if from > to { -1.0 } else { 1.0 };
+                let turn = |t: &Tensor, by: f32| (t * by).expand(&[len, t.shape()[1]]);
+                let exact = key.to_dtype(DType::F32);
+                let turned = rope.rotate(&exact, &turn(&cos, 1.0 / long), &turn(&sin, back / long));
+                KvCache::of(turned.to_dtype(key.dtype()), value)
+            };
+            let parts: Vec<KvCache> = pieces.iter().map(part).collect();
+            KvCache::cat(&parts.iter().collect::<Vec<_>>())
         };
         Session::of(session.caches.iter().zip(&self.layers).map(one).collect())
     }
@@ -1612,9 +1634,14 @@ impl Model {
     /// Runs `tokens` on their own and returns the logits after `count` of them from `first` on,
     /// `[count, vocabulary]`.
     pub fn logits(&self, tokens: &[u32], first: usize, count: usize) -> Tensor {
-        if self.looped.is_some() {
+        self.logits_with(tokens, first, count, None)
+    }
+
+    /// The same with keys and values stored as `cache`.
+    pub(crate) fn logits_with(&self, tokens: &[u32], first: usize, count: usize, cache: Option<DType>) -> Tensor {
+        if self.looped.is_some() || cache.is_some() {
             let wanted = Vec::from_iter(first as u32..(first + count) as u32);
-            let own = &mut [(tokens.len(), &mut self.session(None))];
+            let own = &mut [(tokens.len(), &mut self.session(cache))];
             let x = self.layers(self.embed(tokens), None, own, 0, None, &wanted);
             return self.head(&x.expect("wanted rows"));
         }

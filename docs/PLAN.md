@@ -170,7 +170,7 @@ Las imágenes y el audio son entrada no fiable: límite de bytes, de píxeles y 
 | Expertos en RAM y el resto en la GPU | llama.cpp, Strata, inferrax | Hecho: los justos para que quepa lo demás, o `--n-cpu-moe`. Falta medirlo en una GPU, y tener en ella los más usados |
 | Capas densas en SSD | llama.cpp (por el mapeo) | Hecho en CPU (`forja::io::Pager`). Falta leer del SSD a la GPU |
 | Expertos en SSD | Strata, inferrax | Después del anterior |
-| Caché KV en 8 y 4 bits | llama.cpp, vLLM | |
+| Caché KV en 8 y 4 bits | llama.cpp, vLLM | 8 bits hecho (`--cache q8_0`), rápido solo en CPU. Faltan los kernels de GPU y los 4 bits |
 | Descargar la caché KV a RAM y disco | Strata, vLLM | Las conversaciones que nadie usa ya van a los dos (`--cache-ram`, `--cache-disk`); falta la de un texto que se está escribiendo |
 | Repartir cada matriz entre GPU | llama.cpp, vLLM | `forja::collective` ya tiene las sumas y los repartos |
 | Paralelismo de datos y de expertos, varias máquinas | vLLM | `forja-remote` es la base. Lo último |
@@ -193,7 +193,7 @@ Las imágenes y el audio son entrada no fiable: límite de bytes, de píxeles y 
 | Mamba 2 | 7 | No está; Mamba 1 sí |
 | RWKV 7 | 7 | No está; RWKV 6 sí |
 | Atención dispersa (DSA) y su índice | 11 | No está |
-| Caché KV cuantizada | 10 | Sin comprobar |
+| Caché KV cuantizada | 10 | `q8_0` sí; en GPU, lenta |
 | Lanzar de una vez un tramo grabado (`cuGraph`) | 4b | `Graph::capture` ya graba; falta esto (`t_b9bfa84e`) |
 
 LayerNorm, ALiBi, atención cruzada, `gelu` exacta, ReLU, convoluciones y la regla delta ya están.

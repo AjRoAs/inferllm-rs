@@ -4,7 +4,7 @@
 use crate::model::observe;
 use crate::{Model, Tokenizer};
 use forja::io::Imatrix;
-use forja::{Error, Result, Tensor};
+use forja::{DType, Error, Result, Tensor};
 
 /// The tokens of a text in chunks of `size`, without the last one if it is short. As in llama.cpp,
 /// each chunk starts with the BOS token, in place of its first one, if the model uses it.
@@ -50,10 +50,11 @@ pub struct Perplexity {
 }
 
 /// The perplexity of the second half of every chunk, which has the first half as context.
-/// `each` gets the value so far after every chunk.
+/// Keys and values are stored as `cache`. `each` gets the value so far after every chunk.
 pub fn perplexity(
     model: &Model,
     chunks: &[Vec<u32>],
+    cache: Option<DType>,
     mut each: impl FnMut(usize, f64),
 ) -> Perplexity {
     let (mut sum, mut squares, mut tokens) = (0.0f64, 0.0f64, 0usize);
@@ -61,7 +62,7 @@ pub fn perplexity(
         for (i, chunk) in chunks.iter().enumerate() {
             let first = chunk.len() / 2;
             let next = &chunk[first + 1..];
-            let logits = model.logits(chunk, first, next.len());
+            let logits = model.logits_with(chunk, first, next.len(), cache);
             let ids = next.iter().map(|&t| t as i32).collect();
             let ids = Tensor::from_i32(ids, &[next.len(), 1], logits.device());
             for v in logits.log_softmax(-1).take_along_axis(1, &ids).to_vec() {

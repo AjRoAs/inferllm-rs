@@ -10,7 +10,7 @@ use inferllm_rs::{Model, Source, Tokenizer};
 use small::{Dir, setup};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use texts::{All, Got, finish, greedy, open, tokens};
+use texts::{All, Got, finish, greedy, open, open_heads, tokens};
 
 fn kept(name: &str) -> (Model, Tokenizer) {
     let source = Source::open(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name), &setup()).unwrap();
@@ -41,11 +41,11 @@ fn ask(batch: &mut Batch, prompt: &[u32], mark: Option<usize>) -> Got {
 /// With every kind of state, what one run read is there for the next one, and the text is the same.
 #[test]
 fn another_run_goes_on_from_the_files() {
-    let mut models = vec![("small", open("disk"))];
+    let mut models = vec![("small", open("disk")), ("one", open_heads("disk-heads", 1, 1))];
     models.extend(["small-qwen35", "small-mamba", "small-dory", "small-qwen3moe"].map(|name| (name, kept(name))));
     for (name, (model, tokenizer)) in models {
         let text = |n, seed| -> Vec<u32> { tokens(n, seed).iter().map(|t| t % model.vocabulary() as u32).collect() };
-        for cache in [None, Some(DType::F16)] {
+        for cache in [None, Some(if name == "one" { DType::Q8_0 } else { DType::F16 })] {
             let dir = Dir::new(&format!("disk-{name}-{cache:?}"));
             let run = |most: u64, id: u64| Batch::new(&model, &tokenizer, 2, 4096, cache).disk(&dir.0, most, id).unwrap();
             let without = |prompt: &[u32], mark| ask(&mut Batch::new(&model, &tokenizer, 1, 4096, cache), prompt, mark);

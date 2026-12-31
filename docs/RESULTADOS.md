@@ -468,6 +468,28 @@ Mamba se midió en otra tanda, tras quitar copias alrededor de sus productos: al
 
 Tokens por segundo al escribir. El texto es el mismo que con memoria de sobra. Con 1100 MiB se releen 13 de 24 capas por token (0,7 GiB), y manda el disco. Una sola medida corta, así que las diferencias pequeñas no significan nada.
 
+### Caché en 8 bits
+
+31 de diciembre de 2026, el mismo procesador de 4 núcleos, solo CPU. Tokens por segundo al escribir 24 tras unos 2.000: medianas de 2 a 4 rondas alternadas, con bastante ruido. llama.cpp con `-ctk`, `-ctv` y `-fa on`. En Falcon3, inferllm-rs parte de 2.294 tokens y llama.cpp de 2.066.
+
+| Modelo | Caché | inferllm-rs | llama.cpp | Perplejidad en inferllm-rs |
+|---|---|---:|---:|---:|
+| Qwen3-0.6B `Q8_0` | `f32` | 15,0 | | 24,79 |
+| | `f16` | 18,4 | 10,2 | 24,80 |
+| | `q8_0` | 21,7 | 11,3 | 24,88 |
+| Falcon3-1B `Q4_K_M` | `f32` | 12,3 | | 20,12 |
+| | `f16` | 16,1 | 13,8 | 20,11 |
+| | `q8_0` | 15,4 | 12,5 | 20,08 |
+| SmolLM2-135M `Q8_0` | `f32` | | | 28,89 |
+| | `f16` | | | 28,82 |
+| | `q8_0` | | | 28,90 |
+
+- **Memoria** por token de Qwen3-0.6B: 224 KiB en `f32`, 112 en `f16` y 59,5 en `q8_0`.
+- **Perplejidad:** 12 trozos de 512 tokens de la documentación de forja, con un error de 1,2 a 1,7. No se distinguen. El texto greedy sí puede cambiar.
+- **Por qué va más rápido:** con textos largos manda leer la caché de la memoria, y abrirla cuesta menos que traer cuatro veces más bytes.
+- **`f16`** iba antes a unos 10,5 en Qwen3: abría 8 números cada vez, no 16.
+- **Sin medir:** GPU, y procesadores sin AVX-512.
+
 ### Salida con formato: máscara por estado
 
 30 de diciembre de 2026, RTX 5070 Laptop, Dory 2.0 `q8_0`, `--loops 1`, vocabulario de 131.072 tokens, temperatura 0. Una petición cada vez, sin repetir rondas.

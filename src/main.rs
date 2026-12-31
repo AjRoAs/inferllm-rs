@@ -1,5 +1,5 @@
 //! `inferllm-rs generate -m MODEL -p PROMPT [-n 64] [--temp 0] [--top-k 40]
-//! [--top-p 0.95] [--min-p 0.05] [--seed 1] [--cache f16|f32] [--ids] [--no-display-prompt]`
+//! [--top-p 0.95] [--min-p 0.05] [--seed 1] [--cache f32|f16|q8_0] [--ids] [--no-display-prompt]`
 //!
 //! MODEL is a GGUF file or the directory of a model of Hugging Face, with its `config.json`,
 //! `tokenizer.json` and safetensors, quantized (GPTQ, AWQ, bitsandbytes...) or not.
@@ -12,7 +12,7 @@
 //! `--vars` gives the template variables, such as `{"enable_thinking": false}`.
 //!
 //! `inferllm-rs serve -m MODEL|--models-dir DIR [--host 127.0.0.1] [--port 8080] [--parallel 4]
-//! [-c 8192] [--api-key KEY] [--cache f16|f32] [--no-webui]`: a page to talk with the model and to
+//! [-c 8192] [--api-key KEY] [--cache f32|f16|q8_0] [--no-webui]`: a page to talk with the model and to
 //! choose, download and delete those of the directory, OpenAI's `/v1/chat/completions` and `/v1/completions`, and the
 //! API of llama.cpp's server (`/completion`, `/infill`, `/tokenize`, `/props`...), only for this
 //! machine unless `--host` says otherwise. `-c` is for each text. The key can come in
@@ -38,7 +38,7 @@
 //! choice leaves a text that another program wrote and by how much, or the most likely tokens at each
 //! position of it.
 //!
-//! `inferllm-rs bench -m MODEL [-p 512] [-n 128] [-r 3] [--parallel 16] [--cache f16|f32]`: tokens
+//! `inferllm-rs bench -m MODEL [-p 512] [-n 128] [-r 3] [--parallel 16] [--cache f32|f16|q8_0]`: tokens
 //! per second reading a prompt of `-p` tokens and generating `-n`, as `llama-bench` measures them.
 //! `--parallel` also generates that many texts at once.
 //!
@@ -540,6 +540,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cache = match args.cache()? {
         "f32" => None,
         "f16" => Some(DType::F16),
+        "q8_0" => Some(DType::Q8_0),
         other => return Err(format!("cache type {other}").into()),
     };
     let loops = args.number::<usize>("--loops")?;
@@ -604,14 +605,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if calibrates {
             source.calibrates()?;
         }
-        let source = source.place(&setup, size, None)?;
+        let source = source.place(&setup, size, cache.filter(|_| command == "perplexity"))?;
         let mut model = source.load()?;
         let progress = |i: usize, of: usize| {
             eprint!("\r{}/{of}, {:.0} s", i + 1, start.elapsed().as_secs_f64());
         };
         if command == "perplexity" {
             let p = setup.run(|| {
-                text::perplexity(&model, &chunks, |i, so_far| {
+                text::perplexity(&model, &chunks, cache, |i, so_far| {
                     progress(i, count);
                     eprint!(", {so_far:.4}  ");
                 })

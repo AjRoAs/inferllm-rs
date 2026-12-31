@@ -121,7 +121,7 @@ def main():
     p.add_argument("--tokens", type=int, default=128)
     p.add_argument("--wait", type=float, default=0, help="seconds to wait for a quiet machine")
     p.add_argument("--threads", type=int, default=0, help="of both programs; 0 leaves their defaults")
-    p.add_argument("--cache", default="f32", choices=["f32", "f16"], help="of inferllm-rs")
+    p.add_argument("--cache", default="f32", choices=["f32", "f16", "q8_0"], help="of inferllm-rs")
     p.add_argument("--forja-args", default="")
     p.add_argument("--llama-args", default="")
     p.add_argument("--port", type=int, default=18400)

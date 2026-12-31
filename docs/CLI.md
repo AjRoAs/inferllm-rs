@@ -49,7 +49,7 @@ Diferencias que quedan:
 - `-c` en `server` es de cada texto, no el total entre los huecos. En `cli` limita cada respuesta y guarda sitio, pero la conversación puede crecer hasta el contexto del modelo.
 - `cli -p MENSAJE` responde una vez y termina.
 - `-no-cnv` no vale en `cli`: para seguir un texto está `completion`.
-- La caché es `f32`, no `f16`. `-ctk` y `-ctv` tienen que ser iguales.
+- La caché es `f32`, no `f16`. De los tipos de `-ctk` y `-ctv` están `f32`, `f16` y `q8_0`, y los dos tienen que ser iguales.
 - `--chat-template llama3` usa [la plantilla de ese nombre](#plantillas-por-nombre). llama.cpp solo lo hace con `--no-jinja`, salvo `chatml`.
 - `-r` no devuelve el turno a mitad de un texto: no hay modo interactivo en `completion`.
 - De las variables `LLAMA_ARG_*` se leen [las de lo que hay aquí](#variables).
@@ -127,7 +127,7 @@ inferllm-rs chat -hf Qwen/Qwen3-0.6B-GGUF:Q8_0
 | `-n` (`--predict`, `--n-predict`) | `generate` `chat` `serve` `bench` | Tokens como máximo. -1: hasta llenar el contexto |
 | `-c` (`--ctx-size`, `--ctx`) | casi todas | Contexto. En `serve`, de cada texto; 0 es el del modelo. La memoria se toma según crecen los textos. En `perplexity` y las que calibran, tamaño del trozo (512) |
 | `--loops` | las que cargan un modelo para usarlo | Vueltas de las capas que se repiten (`dory2`), de 1 al máximo del modelo. Sin ella, las del archivo. En los demás modelos es un error |
-| `--cache` | `generate` `chat` `serve` `bench` | `f32` o `f16` (también `-ctk` y `-ctv`, juntas) |
+| `--cache` | `generate` `chat` `serve` `bench` `perplexity` | `f32`, `f16` o `q8_0` (también `-ctk` y `-ctv`, juntas) |
 | `--no-display-prompt`, `--ids` | `generate` | No repite el prompt; escribe los ids en la salida de errores |
 | `--draft` (`-md`, `--model-draft`), `--draft-tokens` (`--draft-max`, `--draft-n`) | `generate` `serve` | [Modelo pequeño que adelanta tokens](API.md#modelo-borrador), y cuántos (4). En `generate`, el texto acaba donde el contexto del modelo |
 | `-hfd` (`-hfrd`, `--hf-repo-draft`, `--spec-draft-hf`) | `generate` `serve` | El modelo borrador por el nombre de su repositorio, [como `-hf`](#modelos-de-hugging-face-por-su-nombre). Con `--draft ARCHIVO`, ese archivo del repositorio. `-hft` y `--offline` valen para los dos modelos |

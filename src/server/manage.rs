@@ -1094,6 +1094,7 @@ mod tests {
             let config = Config::from_metadata(&first_metadata(&file)).unwrap();
             assert_eq!(config.token_bytes(DType::F32), Some(2 * 36 * 8 * 128 * 4));
             assert_eq!(config.token_bytes(DType::F16), Some(2 * 36 * 8 * 128 * 2));
+            assert_eq!(config.token_bytes(DType::Q8_0), Some(2 * 36 * 8 * 136));
         }
         for cut in 0..known {
             let some = first_metadata(&file[..cut]);

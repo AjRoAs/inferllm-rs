@@ -1,7 +1,7 @@
 """Greedy generation of inferllm-rs against llama.cpp, prompt by prompt.
 
 Usage: python scripts/compare_llama.py LLAMA_DIR INFERLLM MODEL.gguf [MODEL.gguf ...]
-       [--device cpu] [-n 128] [--cache f16|f32] [--llama-device none]
+       [--device cpu] [-n 128] [--cache f32|f16|q8_0] [--llama-device none]
        [--long BOXES] [--file TEXT ...] [--llama-args ARGS] [--forja-args ARGS]
 
 LLAMA_DIR holds llama-completion and llama-tokenize. llama.cpp runs on its CPU backend unless

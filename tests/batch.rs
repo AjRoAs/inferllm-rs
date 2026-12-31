@@ -10,7 +10,7 @@ use forja::nn::KvPool;
 use inferllm_rs::batch::{Batch, Event, Extra, Request};
 use inferllm_rs::model::{BATCH, Next, Part};
 use inferllm_rs::{Chat, Model, Sampler, Source, Template, Tokenizer, generate};
-use texts::{All, Got, alone, finish, greedy, open, step, tokens};
+use texts::{All, Got, alone, finish, greedy, open, open_heads, step, tokens};
 
 /// The logits of sequences of different lengths, together and alone.
 #[test]
@@ -75,7 +75,7 @@ fn a_prompt_in_parts_gives_the_logits_of_the_whole() {
 /// others are being written.
 #[test]
 fn every_text_is_the_one_it_gives_alone() {
-    let (model, tokenizer) = open("alone");
+    let ((many, tokenizer), (one, _)) = (open("alone"), open_heads("alone-one", 1, 1));
     let texts: Vec<(Vec<u32>, usize, Sampler)> = (0..13)
         .map(|i| {
             let length = [1, 300, 17, 64, 1100, 2, 129, 513, 40, 512, 7, 90, 33][i];
@@ -86,8 +86,8 @@ fn every_text_is_the_one_it_gives_alone() {
             (tokens(length, i as u64 + 1), 3 + i * 5 % 37, sampler)
         })
         .collect();
-    for cache in [None, Some(DType::F16)] {
-        let mut batch = Batch::new(&model, &tokenizer, 3, 4096, cache);
+    for (model, cache) in [(&many, None), (&many, Some(DType::F16)), (&one, Some(DType::Q8_0))] {
+        let mut batch = Batch::new(model, &tokenizer, 3, 4096, cache);
         let (mut all, mut ids) = (All::new(), Vec::new());
         for (prompt, max, sampler) in &texts {
             let (prompt, sampler) = (prompt.clone(), sampler.clone());
@@ -103,7 +103,7 @@ fn every_text_is_the_one_it_gives_alone() {
         for (id, (prompt, max, sampler)) in ids.iter().zip(&texts) {
             let mut sampler = sampler.clone();
             let session = &mut model.session(cache);
-            let want = generate(&model, session, &tokenizer, &mut sampler, prompt, *max, |_| {});
+            let want = generate(model, session, &tokenizer, &mut sampler, prompt, *max, |_| {});
             assert_eq!(all[id].tokens, want, "prompt of {} tokens, cache {cache:?}", prompt.len());
             let last = if want.len() == *max { Event::Length } else { Event::End };
             assert_eq!(all[id].last, Some(last));
@@ -154,13 +154,13 @@ fn a_known_beginning_is_not_read_again() {
 /// A conversation that loses its slot goes on from where it was, if there is room for it on the host.
 #[test]
 fn what_loses_its_slot_waits_on_the_host() {
-    let (model, tokenizer) = open("parked");
-    for cache in [None, Some(DType::F16)] {
+    let ((many, tokenizer), (one, _)) = (open("parked"), open_heads("parked-one", 1, 1));
+    for (model, cache) in [(&many, None), (&many, Some(DType::F16)), (&one, Some(DType::Q8_0))] {
         let mut session = model.session(cache);
         forja::no_grad(|| model.forward(&tokens(10, 1), &mut session));
         let position = session.caches().iter().map(|c| c.bytes()).sum::<usize>() / 10;
         let run = |shelf: usize| {
-            let mut batch = Batch::new(&model, &tokenizer, 1, 4096, cache).park(shelf);
+            let mut batch = Batch::new(model, &tokenizer, 1, 4096, cache).park(shelf);
             let mut all = All::new();
             let mut ask = |prompt: &[u32]| {
                 let id = batch.submit(Request { ignore_end: true, ..greedy(prompt.to_vec(), 20) }).unwrap();
@@ -534,4 +534,24 @@ fn each_text_has_its_adapters() {
     for wrong in [vec![1.0], vec![f32::NAN, 1.0]] {
         assert!(batch.submit(Request { strengths: Some(wrong), ..greedy(vec![1], 1) }).is_err());
     }
+}
+
+/// Pieces of a cache in blocks go to other positions, and a head that does not fill words is refused before anything.
+#[test]
+fn pieces_of_a_cache_in_blocks() {
+    let (model, tokenizer) = open_heads("blocks", 1, 1);
+    let mut batch = Batch::new(&model, &tokenizer, 1, 4096, Some(DType::Q8_0));
+    let mut all = All::new();
+    let (a, b, c) = (tokens(100, 1), tokens(70, 2), tokens(90, 3));
+    for (prompt, cached) in [([&a[..], &b, &c].concat(), 0), ([&a[..], &c].concat(), 189)] {
+        let id = batch.submit_with(greedy(prompt, 5), Extra { reuse: 16, start: None }).unwrap();
+        finish(&mut batch, &mut all);
+        assert_eq!(all[&id].cached, cached);
+    }
+
+    let dir = small::Dir::new("short-heads");
+    small::write(&dir, 2);
+    let place = |cache| Source::open(&dir.0, &small::setup()).unwrap().place(&small::setup(), 64, Some(cache));
+    assert!(place(DType::F16).is_ok());
+    assert!(place(DType::Q8_0).err().unwrap().to_string().contains("multiple of 64"));
 }
