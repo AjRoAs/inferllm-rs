@@ -351,11 +351,12 @@ fn serve(
     if let Some(dir) = models.as_ref().filter(|dir| !dir.is_dir()) {
         return Err(format!("--models-dir {}: there is no such directory", dir.display()).into());
     }
-    let own = ["--alias", "--loops", "--template", "--chat-template", "--lora", "--lora-scaled"].into_iter().find(|name| args.has(name));
+    let own = ["--alias", "--loops", "--template", "--chat-template", "--lora", "--lora-scaled", "--draft"].into_iter().find(|name| args.has(name));
     let first = match (args.get("-m"), own) {
         (Some(path), _) => {
             let (name, loras) = (args.get("--alias").map(str::to_string), args.loras()?);
-            Some(Wish { path: path.into(), name, loops, template, loras, ..Wish::default() })
+            let draft = args.get("--draft").map(Into::into);
+            Some(Wish { path: path.into(), name, loops, template, loras, draft, ..Wish::default() })
         }
         (None, _) if models.is_none() => return Err("missing -m MODEL, or --models-dir DIR to choose one later".into()),
         (None, Some(name)) => return Err(format!("{name} is for the model of -m").into()),
@@ -367,6 +368,8 @@ fn serve(
         page: !args.has("--no-webui"),
         // llama.cpp writes "choose for me" as -1.
         parallel: args.number::<i64>("--parallel")?.filter(|&n| n != -1).unwrap_or(4).max(1) as usize,
+        draft_tokens: args.number("--draft-tokens")?.unwrap_or(4),
+        draft_least: args.number("--draft-p-min")?.unwrap_or(0.0),
         // In MiB, and -1 is without limit.
         park: match args.number::<i64>("--cache-ram")? {
             Some(mib) => usize::try_from(mib).map_or(usize::MAX, |mib| mib.saturating_mul(1 << 20)),

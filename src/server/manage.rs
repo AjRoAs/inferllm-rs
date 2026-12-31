@@ -8,6 +8,7 @@
 //! `curl` downloads, because this program has no TLS.
 
 use super::*;
+use crate::batch::can_draft;
 use crate::model::Config;
 use crate::source::{Lora, Metadata};
 use forja::Setup;
@@ -46,6 +47,8 @@ pub struct Wish {
     pub template: Option<String>,
     /// LoRA adapters, for all the texts.
     pub loras: Vec<Lora>,
+    /// A small model that guesses what comes next: see [`Batch::draft`].
+    pub draft: Option<PathBuf>,
 }
 
 /// A device, and the id that its memory is asked by, if any.
@@ -54,6 +57,7 @@ pub(super) type Known = (Json, Option<String>);
 /// A model in memory.
 pub struct Loaded {
     pub(super) model: Model,
+    pub(super) draft: Option<Model>,
     pub(super) face: Arc<Face>,
     pub(super) setup: Setup,
 }
@@ -69,6 +73,8 @@ pub(super) struct Face {
     pub context: usize,
     /// Whether it goes back only to some positions: see [`Text::mark`].
     pub linear: bool,
+    /// Whether a small model guesses for it.
+    pub drafts: bool,
     /// The device and the types.
     pub about: String,
     pub wish: Wish,
@@ -116,10 +122,26 @@ impl Options {
             Some(n) => (n.min(whole), n.min(whole).saturating_mul(self.parallel)),
         };
         // Files come from outside: one that breaks something ends its loading, not the server.
-        let place = || forja::attempt(|| source.place(&setup, room, self.cache)?.load());
+        let place = || {
+            forja::attempt(|| {
+                // First, for the large one to see what memory is left.
+                let small = match &wish.draft {
+                    Some(path) => {
+                        let small = Source::open(path, &setup)?;
+                        Some((small.tokenizer()?, small.place(&setup, room, self.cache)?.load()?))
+                    }
+                    None => None,
+                };
+                let model = source.place(&setup, room, self.cache)?.load()?;
+                if let Some((tokens, small)) = &small {
+                    can_draft((&model, &tokenizer), (small, tokens))?;
+                }
+                Ok((model, small.map(|(_, small)| small)))
+            })
+        };
         let model = catch_unwind(AssertUnwindSafe(place));
         let model = model.unwrap_or_else(|_| Err(forja::Error::Format("the model is not valid".into())));
-        let model = model.and_then(|model| model).inspect_err(|_| release(&setup))?;
+        let (model, draft) = model.and_then(|model| model).inspect_err(|_| release(&setup))?;
         let file = wish.path.file_name().map(|n| n.to_string_lossy().trim_end_matches(".gguf").to_string());
         let face = Face {
             name: wish.name.clone().or(file).unwrap_or("model".into()),
@@ -128,6 +150,7 @@ impl Options {
             longest: tokenizer.longest(),
             context,
             linear: !model.session(None).can_rewind(),
+            drafts: draft.is_some(),
             about: setup.describe(),
             wish: wish.clone(),
             strengths: Mutex::new(wish.loras.iter().map(|l| l.strength).collect()),
@@ -136,7 +159,7 @@ impl Options {
             waiting: AtomicUsize::new(0),
             tokenizer,
         };
-        Ok(Loaded { model, face: Arc::new(face), setup })
+        Ok(Loaded { model, draft, face: Arc::new(face), setup })
     }
 }
 

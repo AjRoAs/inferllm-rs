@@ -303,10 +303,21 @@ Hay `--parallel` huecos, y cada uno recuerda lo último que leyó. Cuando otra p
 - **Tamaño:** el de sus claves y valores, sin el sitio reservado para crecer. En los modelos recurrentes se guardan también las copias del estado.
 - **Se pierden** al cambiar de modelo y al apagar el servidor.
 
+## Modelo borrador
+
+Con `serve -m GRANDE --draft PEQUEÑO`, el pequeño adelanta hasta `--draft-tokens` tokens de cada texto que se está escribiendo, y el grande los lee todos en el mismo paso. Un adelanto vale si coincide con el token que el grande saca de sus propias probabilidades.
+
+- **El texto es el mismo que sin él,** con cualquier muestreo, gramática, herramienta o adaptador. Un paso con más filas puede redondear distinto la última cifra en algún dispositivo, y eso cambiaría un token muy de vez en cuando.
+- **Compensa si acierta mucho y es mucho más pequeño.** `/metrics` dice cuántos tokens adelanta y cuántos valen. Si fallan muchos, sube `--draft-p-min` o baja `--draft-tokens`. Con varios textos a la vez ahorra menos.
+- **Los dos modelos deben tener los mismos tokens,** salvo hasta 128 al final. No va con modelos recurrentes. Lo contrario es un error al cargar.
+- **Es del modelo de `-m`:** los que se cargan después van sin él.
+- Usa el mismo dispositivo, `--quant` y `--cache` que el grande. Relee la conversación si esta cambia de hueco.
+
 ## Cuando se acaba la memoria del dispositivo
 
 No se para el servidor ni se pierde lo leído. Por este orden:
 
+1. **Se vacía el [modelo borrador](#modelo-borrador),** si lo hay, y descansa hasta que acabe un texto.
 1. **Salen las conversaciones que nadie usa,** a la RAM si caben en `--cache-ram`.
 2. **La petición más nueva vuelve a la cola** hasta que acabe otra. Con sitio en la RAM sigue desde donde estaba; sin él, relee.
 3. **La que queda sola lee en trozos cada vez menores,** que necesitan menos memoria.
@@ -325,12 +336,13 @@ En los modelos recurrentes, las peticiones del paso que se cortó vuelven a la �
 | `tokens_predicted_total` | Tokens escritos, sin contar el que acaba el texto |
 | `tokens_predicted_seconds_total` | Tiempo escribiendo, sumado por cada texto: con varios a la vez pasa del que da el reloj |
 | `n_decode_total` | Pasos del modelo |
+| `spec_decode_num_draft_tokens_total`, `spec_decode_num_accepted_tokens_total` | Tokens que adelantó el modelo borrador, y los que valieron |
 | `n_tokens_max` | Tokens del texto más largo, con su prompt |
 | `prompt_tokens_seconds`, `predicted_tokens_seconds` | Tokens por segundo **desde la petición anterior a `/metrics`**; el segundo, de un solo texto. Con varios que preguntan, usa `rate()` con los totales |
 | `requests_processing`, `requests_deferred` | Textos con hueco, y los que esperan uno |
 | `n_busy_slots_per_decode` | Media de textos en cada paso |
 
-Faltan las de decodificación especulativa (`spec_decode_*`), que el servidor no hace.
+Los tokens adelantados son 0 sin [modelo borrador](#modelo-borrador).
 
 ## Diferencias con llama-server
 

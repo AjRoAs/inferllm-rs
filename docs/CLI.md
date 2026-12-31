@@ -90,7 +90,7 @@ Entre paréntesis, los otros nombres que valen.
 | `--loops` | las que cargan un modelo para usarlo | Vueltas de las capas que se repiten (`dory2`), de 1 al máximo del modelo. Sin ella, las del archivo. En los demás modelos es un error |
 | `--cache` | `generate` `chat` `serve` `bench` | `f32` o `f16` (también `-ctk` y `-ctv`, juntas) |
 | `--no-display-prompt`, `--ids` | `generate` | No repite el prompt; escribe los ids en la salida de errores |
-| `--draft` (`-md`, `--model-draft`), `--draft-tokens` (`--draft-max`, `--draft-n`) | `generate` | Modelo pequeño que adelanta tokens, y cuántos (4). No va con gramática, `--repeat-penalty`, `--repeat-last-n`, DRY, XTC ni Mirostat |
+| `--draft` (`-md`, `--model-draft`), `--draft-tokens` (`--draft-max`, `--draft-n`) | `generate` `serve` | [Modelo pequeño que adelanta tokens](API.md#modelo-borrador), y cuántos (4). En `generate` no va con gramática, `--repeat-penalty`, `--repeat-last-n`, DRY, XTC ni Mirostat |
 | `--rope-scaling`, `--rope-scale`, `--rope-orig-ctx` (`--yarn-orig-ctx`) | `generate` `chat` `margin` `logprobs` | `none`, `linear`, `yarn` o `ntk`, el factor y el contexto original |
 
 ### Muestreo (`generate`, `chat`, `serve`)
@@ -140,6 +140,7 @@ Solo en `generate` y `chat`:
 | `--host`, `--port` | `127.0.0.1`, 8080 | Dónde escucha |
 | `--parallel` (`-np`) | 4 | Textos a la vez; el resto espera. En `bench`, cuántos medir |
 | `--cache-ram` (`-cram`) | 8192, o un cuarto de la RAM si es menos | MiB de RAM para las [conversaciones que pierden su hueco](API.md#conversaciones-que-pierden-su-hueco); 0 no guarda ninguna y -1 no pone límite |
+| `--draft-p-min` | 0 | El [modelo borrador](API.md#modelo-borrador) deja de adelantar tokens ante uno con menos probabilidad que esta |
 | `--api-key`, `--api-key-file` | | Una sola clave. Mejor en `INFERLLM_API_KEY` o `LLAMA_API_KEY`: la línea de comandos la ven otros usuarios de la máquina |
 | `--alias` (`-a`) | nombre del archivo | Nombre del modelo en las respuestas |
 | `--models-dir` | | Carpeta con los modelos que se pueden cargar, descargar y borrar desde la página o la [API](API.md#modelos). Con ella `-m` no hace falta: arranca sin modelo |

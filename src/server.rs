@@ -67,6 +67,9 @@ pub struct Options {
     pub parallel: usize,
     /// Bytes of the memory of the host for the conversations that lose their place: see [`Batch::park`].
     pub park: usize,
+    /// Tokens that [`Wish::draft`] guesses at each step, and how likely each one has to be.
+    pub draft_tokens: usize,
+    pub draft_least: f32,
     /// Tokens of a text, prompt included. Without it, all that the model takes.
     pub context: Option<usize>,
     /// How keys and values are stored.
@@ -466,12 +469,18 @@ impl Host<'_> {
         loop {
             let order = match next.take() {
                 None => inbox.recv().ok(),
-                Some(Loaded { model, face, setup }) => {
+                Some(Loaded { model, draft, face, setup }) => {
                     let (parallel, cache) = (self.options.parallel, self.options.cache);
-                    let batch = || Batch::new(&model, &face.tokenizer, parallel, face.context, cache).park(self.options.park);
+                    let batch = || {
+                        let batch = Batch::new(&model, &face.tokenizer, parallel, face.context, cache).park(self.options.park);
+                        match &draft {
+                            Some(draft) => batch.draft(draft, self.options.draft_tokens.max(1), self.options.draft_least),
+                            None => batch,
+                        }
+                    };
                     let order = setup.run(|| forja::no_grad(|| run(batch(), inbox, &face, &self.metrics)));
                     self.state().current = None;
-                    drop(model);
+                    drop((model, draft));
                     manage::release(&setup);
                     order
                 }

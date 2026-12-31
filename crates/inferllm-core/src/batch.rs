@@ -10,11 +10,16 @@
 //!
 //! Texts with other strengths for the LoRA adapters of the model go through it in a pass of their own.
 
+mod draft;
+
+pub use draft::can_draft;
+
 use crate::grammar::{Grammar, GrammarState, NO_TOKEN};
 use crate::model::{BATCH, Next, Part};
 use crate::{Model, Sampler, Session, TokenLogprob, Tokenizer};
 use forja::nn::KvPool;
 use forja::{DType, Device, Error, Result};
+use draft::{Drafter, Guess};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -78,6 +83,9 @@ pub struct Pass {
     pub busy: usize,
     /// Tokens of the longest of them.
     pub longest: usize,
+    /// Tokens that the draft model guessed, and how many were right.
+    pub drafted: usize,
+    pub accepted: usize,
 }
 
 struct Job {
@@ -179,6 +187,9 @@ pub struct Batch<'a> {
     parked: Vec<Parked>,
     /// Bytes that `parked` may take.
     shelf: usize,
+    /// See [`Batch::draft`].
+    drafter: Option<Drafter<'a>>,
+    cache: Option<DType>,
     context: usize,
     clock: u64,
     last: Pass,
@@ -209,6 +220,8 @@ impl<'a> Batch<'a> {
             waiting: VecDeque::new(),
             parked: Vec::new(),
             shelf: 0,
+            drafter: None,
+            cache,
             context: context.min(model.config.context),
             clock: 0,
             last: Pass::default(),
@@ -219,6 +232,14 @@ impl<'a> Batch<'a> {
     /// from there if they come back. The ones used longest ago leave first. Without it nothing waits.
     pub fn park(mut self, bytes: usize) -> Batch<'a> {
         self.shelf = bytes;
+        self
+    }
+
+    /// Has `model`, a small one that [`can_draft`], guess up to `most` tokens of each text at every step, for the
+    /// large one to read together. It stops before a token whose probability is under `least`.
+    pub fn draft(mut self, model: &'a Model, most: usize, least: f32) -> Batch<'a> {
+        assert!(!self.linear() && model.session(None).can_rewind(), "a state that does not go back");
+        self.drafter = Some(Drafter::new(model, self.slots.len(), self.cache, most, least));
         self
     }
 
@@ -467,8 +488,20 @@ impl<'a> Batch<'a> {
         });
         let mut room = self.rows.max(self.slots.len());
         let mut takes = vec![0; self.slots.len()];
+        let most = self.drafter.as_ref().filter(|d| !d.paused).map_or(0, |d| d.most);
+        let mut guesses = Vec::new();
         for i in order {
             let slot = &self.slots[i];
+            if let Some(job) = slot.job.as_ref().filter(|_| most > 0) {
+                // The one that comes after all of them is not a guess.
+                let most = most.min(job.limit - job.tokens.len() - 1).min(room.saturating_sub(1));
+                let writes = slot.left() == 1 && !slot.seen.is_empty();
+                if !writes || most > 0 {
+                    let most = if writes { most } else { 0 };
+                    guesses.push((i, most));
+                    room -= most;
+                }
+            }
             takes[i] = slot.left().min(room);
             if let (Cache::Own(session), Some(job)) = (&slot.cache, &slot.job) {
                 takes[i] = takes[i].min(session.stop(job.mark, job.tokens.len()) - slot.seen.len());
@@ -483,11 +516,13 @@ impl<'a> Batch<'a> {
             pass.busy += 1;
             pass.longest = pass.longest.max(slot.seen.len() + take);
         }
-        let (ready, logits) = match forja::attempt(|| self.run(&takes)) {
-            Ok(done) => {
-                self.last = pass;
-                done
-            }
+        let done = forja::attempt(|| {
+            let guessed = self.guess(&guesses);
+            let (ready, logits) = self.run(&takes, &guessed);
+            (guessed, ready, logits)
+        });
+        let (guessed, ready, logits) = match done {
+            Ok(done) => done,
             Err(e) => {
                 self.recover(e, &takes, &mut events);
                 return events;
@@ -496,7 +531,7 @@ impl<'a> Batch<'a> {
 
         let needs_vocab = ready
             .iter()
-            .any(|&i| self.slots[i].job.as_ref().is_some_and(|j| j.grammar.is_some()));
+            .any(|&(i, _)| self.slots[i].job.as_ref().is_some_and(|j| j.grammar.is_some()));
         if needs_vocab && self.vocab.is_none() {
             let n = self.model.vocabulary();
             let vocab = (0..n as u32)
@@ -511,50 +546,79 @@ impl<'a> Batch<'a> {
             self.vocab = Some(vocab);
         }
 
-        for (i, row) in ready.into_iter().zip(logits.chunks_exact(self.model.vocabulary())) {
+        let (mut rows, slots) = (logits.chunks_exact(self.model.vocabulary()), self.slots.len());
+        for (i, count) in ready {
             let slot = &mut self.slots[i];
-            let job = slot.job.as_mut().expect("it has run");
-            let mask = job.grammar.as_mut().map(|st| {
-                let vocab = self.vocab.as_ref().expect("built above");
-                st.allowed_tokens(vocab, |id| !job.ignore_end && self.tokenizer.is_end(id))
-            });
-            let (id, logprob) = job.sampler.sample_with(row, &job.tokens, job.prompt_len, mask);
-            let last = if mask.is_some_and(|mask| !mask[id as usize]) {
-                Some(Event::Failed(NO_TOKEN.into()))
-            } else if self.tokenizer.is_end(id) && !job.ignore_end {
-                Some(Event::End)
-            } else {
-                if let Some(st) = &mut job.grammar {
-                    let bytes = &self.vocab.as_ref().expect("built above")[id as usize];
-                    st.advance(bytes);
-                }
-                job.tokens.push(id);
-                if let Some(lp) = logprob {
-                    events.push((job.id, Event::Logprob(lp)));
-                }
-                events.push((job.id, Event::Token(id)));
-                if job.grammar.as_ref().is_some_and(|st| st.can_finish() && st.first_bytes().is_empty()) {
+            pass.drafted += count - 1;
+            // After the token that was there, and after each guess while they are right.
+            for (row, guess) in rows.by_ref().take(count).collect::<Vec<_>>().into_iter().zip(0..) {
+                let job = slot.job.as_mut().expect("it has run");
+                let mask = job.grammar.as_mut().map(|st| {
+                    let vocab = self.vocab.as_ref().expect("built above");
+                    st.allowed_tokens(vocab, |id| !job.ignore_end && self.tokenizer.is_end(id))
+                });
+                let (id, logprob) = job.sampler.sample_with(row, &job.tokens, job.prompt_len, mask);
+                let last = if mask.is_some_and(|mask| !mask[id as usize]) {
+                    Some(Event::Failed(NO_TOKEN.into()))
+                } else if self.tokenizer.is_end(id) && !job.ignore_end {
                     Some(Event::End)
                 } else {
-                    (job.tokens.len() >= job.limit).then_some(Event::Length)
+                    if let Some(st) = &mut job.grammar {
+                        let bytes = &self.vocab.as_ref().expect("built above")[id as usize];
+                        st.advance(bytes);
+                    }
+                    job.tokens.push(id);
+                    if let Some(lp) = logprob {
+                        events.push((job.id, Event::Logprob(lp)));
+                    }
+                    events.push((job.id, Event::Token(id)));
+                    if job.grammar.as_ref().is_some_and(|st| st.can_finish() && st.first_bytes().is_empty()) {
+                        Some(Event::End)
+                    } else {
+                        (job.tokens.len() >= job.limit).then_some(Event::Length)
+                    }
+                };
+                if let Some(last) = last {
+                    events.push((job.id, last));
+                    slot.job = None;
+                    self.clock += 1;
+                    slot.used = self.clock;
+                    // Somebody left: the others may fit again.
+                    self.allowed = slots;
+                    self.rows = BATCH;
+                    self.drafter.iter_mut().for_each(|d| d.paused = false);
+                    break;
                 }
-            };
-            if let Some(last) = last {
-                events.push((job.id, last));
-                slot.job = None;
-                self.clock += 1;
-                slot.used = self.clock;
-                // Somebody left: the others may fit again.
-                self.allowed = self.slots.len();
-                self.rows = BATCH;
+                if guessed[i].get(guess) != Some(&id) {
+                    break;
+                }
+                slot.seen.push(id);
+                pass.accepted += 1;
+            }
+            if let (Cache::Pooled(id), 2..) = (&slot.cache, count) {
+                self.pool.truncate(*id, slot.seen.len());
             }
         }
+        self.last = pass;
         events
     }
 
-    /// Runs the next `takes[i]` tokens of each slot `i`, with a pass for each model there is. Returns the slots that
-    /// have none left, and the logits of each of them one after another.
-    fn run(&mut self, takes: &[usize]) -> (Vec<usize>, Vec<f32>) {
+    /// What the draft model says that comes next in each slot, up to as many tokens as `most` says of some of them.
+    fn guess(&mut self, most: &[(usize, usize)]) -> Vec<Vec<u32>> {
+        let Some(drafter) = self.drafter.as_mut().filter(|_| !most.is_empty()) else {
+            return vec![Vec::new(); self.slots.len()];
+        };
+        let texts = most.iter().filter_map(|&(slot, most)| {
+            let job = self.slots[slot].job.as_ref()?;
+            Some(Guess { slot, tokens: &job.tokens, most, endless: job.ignore_end })
+        });
+        drafter.guess(&texts.collect::<Vec<_>>(), self.tokenizer, self.model.vocabulary())
+    }
+
+    /// Runs the next `takes[i]` tokens of each slot `i`, with a pass for each model there is, and what is `guessed` that
+    /// comes after its last one. Returns the slots that have none left with how many rows of logits, and those of each
+    /// of them one after another.
+    fn run(&mut self, takes: &[usize], guessed: &[Vec<u32>]) -> (Vec<(usize, usize)>, Vec<f32>) {
         let mut passes: Vec<(Option<Arc<Model>>, Vec<usize>)> = Vec::new();
         for (i, slot) in self.slots.iter().enumerate() {
             let Some(job) = slot.job.as_ref().filter(|_| takes[i] > 0) else { continue };
@@ -566,7 +630,7 @@ impl<'a> Batch<'a> {
         let (mut ready, mut logits) = (Vec::new(), Vec::new());
         for (model, of) in passes {
             let takes: Vec<usize> = (0..takes.len()).map(|i| if of.contains(&i) { takes[i] } else { 0 }).collect();
-            let (some, more) = self.pass(model.as_deref().unwrap_or(self.model), &takes);
+            let (some, more) = self.pass(model.as_deref().unwrap_or(self.model), &takes, guessed);
             ready.extend(some);
             logits.extend(more);
         }
@@ -574,7 +638,7 @@ impl<'a> Batch<'a> {
     }
 
     /// [`Batch::run`] of the slots that go through the same model.
-    fn pass(&mut self, model: &Model, takes: &[usize]) -> (Vec<usize>, Vec<f32>) {
+    fn pass(&mut self, model: &Model, takes: &[usize], guessed: &[Vec<u32>]) -> (Vec<(usize, usize)>, Vec<f32>) {
         let (mut ids, mut tokens, mut ready) = (Vec::new(), Vec::new(), Vec::new());
         let linear = self.linear();
         for (i, slot) in self.slots.iter_mut().enumerate() {
@@ -587,9 +651,10 @@ impl<'a> Batch<'a> {
                 slot.cache = Cache::Pooled(self.pool.insert(&session.caches));
             }
             if let (Cache::Pooled(id), Some(job)) = (&slot.cache, &slot.job) {
-                ids.push(*id);
                 tokens.push(job.tokens[slot.seen.len()]);
-                ready.push(i);
+                tokens.extend_from_slice(&guessed[i]);
+                ids.resize(tokens.len(), *id);
+                ready.push((i, 1 + guessed[i].len()));
             }
         }
         let mut parts = Vec::new();
@@ -599,7 +664,7 @@ impl<'a> Batch<'a> {
                 let tokens = &job.tokens[slot.seen.len()..][..takes[i]];
                 parts.push(Part { tokens, session, logits });
                 if logits {
-                    ready.push(i);
+                    ready.push((i, 1));
                 }
             }
         }
@@ -616,7 +681,7 @@ impl<'a> Batch<'a> {
     }
 
     /// After a step of `takes` cut short, which leaves caches half written. Without memory, those that nobody uses go
-    /// first, and then the newest text goes back to the queue until another one ends; what they had waits on the host,
+    /// first, after what the draft model has, and then the newest text goes back to the queue until another one ends; what they had waits on the host,
     /// if it may: see [`Batch::park`]. The others go on from where they were. A text that does not fit alone, not even
     /// with nothing else on the device, fails, and so do all of them if the device has another problem.
     fn recover(&mut self, e: Error, takes: &[usize], events: &mut Vec<(u64, Event)>) {
@@ -637,6 +702,12 @@ impl<'a> Batch<'a> {
                 }
             };
             slot.seen.truncate(len);
+        }
+        // What the draft model has read can be read again soon, and the texts do without it.
+        if let Some(drafter) = self.drafter.as_mut().filter(|d| !d.paused) {
+            drafter.forget();
+            drafter.paused = true;
+            return;
         }
         let idle = |i: &usize| self.slots[*i].job.is_none() && !self.slots[*i].seen.is_empty();
         let mut leaving: Vec<usize> = (0..self.slots.len()).filter(idle).collect();
@@ -681,6 +752,7 @@ impl<'a> Batch<'a> {
     /// Forgets what the slots have read, and gives the memory back.
     fn wipe(&mut self) {
         self.pool.clear();
+        self.drafter.iter_mut().for_each(Drafter::forget);
         for slot in &mut self.slots {
             slot.cache = Cache::Own(self.empty.clone());
             slot.seen.clear();
@@ -710,8 +782,11 @@ mod tests {
             let source = Source::open(dir, &forja::Setup::from_args(&mut vec!["--device=cpu".to_string()]).unwrap()).unwrap();
             let (model, tokenizer) = (source.load().unwrap(), source.tokenizer().unwrap());
             let text = |i: usize| (0..60 + i).map(|t| ((t * t * 7 + t * i + i) % model.vocabulary()) as u32).collect();
-            let run = |shelf: usize, every: usize| {
+            let run = |shelf: usize, every: usize, most: usize| {
                 let mut batch = Batch::new(&model, &tokenizer, 3, 4096, None).park(shelf);
+                if most > 0 {
+                    batch = batch.draft(&model, most, 0.0);
+                }
                 let (mut texts, mut read, mut steps, mut again) = (vec![Vec::new(); 5], 0, 0, 0);
                 for i in 0..5 {
                     let sampler = Sampler::greedy();
@@ -733,7 +808,7 @@ mod tests {
                     if every > 0 && steps % every == 0 && batch.slots.iter().filter(|s| s.job.is_some()).count() > 1 {
                         let before: usize = batch.slots.iter().filter(|s| s.job.is_some()).map(|s| s.seen.len()).sum();
                         let takes: Vec<usize> = batch.slots.iter().map(|s| s.left().min(1)).collect();
-                        forja::no_grad(|| batch.run(&takes));
+                        forja::no_grad(|| batch.run(&takes, &vec![Vec::new(); 3]));
                         batch.recover(Error::OutOfMemory("a test".into()), &takes, &mut Vec::new());
                         let have = batch.slots.iter().map(|s| s.seen.len()).chain(batch.parked.iter().map(|p| p.seen.len()));
                         again += before.saturating_sub(have.sum());
@@ -741,13 +816,14 @@ mod tests {
                 }
                 (texts, read, again)
             };
-            let (want, total, _) = run(0, 0);
+            let (want, total, _) = run(0, 0, 0);
             assert!(want.iter().all(|t| t.len() == 12), "{name}");
             for every in [3, 4, 7] {
-                let [(lost, more, _), (kept, less, again)] = [0, usize::MAX].map(|shelf| run(shelf, every));
+                let [(lost, more, _), (kept, less, again)] = [0, usize::MAX].map(|shelf| run(shelf, every, 0));
                 assert!(lost == want && kept == want, "{name}, every {every} steps");
                 assert!(more > total && less < more, "{name}, every {every} steps: {total}, {more}, {less}");
                 if model.session(None).can_rewind() {
+                    assert!(run(usize::MAX, every, 3).0 == want, "{name}, every {every} steps with a draft");
                     assert_eq!((less, again), (total, 0), "{name}, every {every} steps");
                 }
             }

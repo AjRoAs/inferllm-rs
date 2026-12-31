@@ -139,7 +139,7 @@ impl Server<'_> {
             return Err(Refusal(503, "no slot available".into(), None));
         }
         let one = |(id, slot): (usize, Option<Working>)| {
-            let mut out = json!({"id": id, "n_ctx": self.context, "speculative": false,
+            let mut out = json!({"id": id, "n_ctx": self.context, "speculative": self.face.drafts,
                 "is_processing": slot.is_some()});
             if let Some(w) = slot {
                 out["id_task"] = w.id.into();
