@@ -141,12 +141,33 @@ Valen en las tres rutas de texto y en `/infill`, salvo lo que diga la columna. U
 | `grammar` | | Gramática GBNF |
 | `json_schema` | | Esquema JSON. `{}` es cualquier objeto |
 | `response_format` | | `text`, `json_object` o `json_schema`, como en OpenAI |
+| `structured_outputs` | | Como en vLLM: `choice`, `regex`, `json`, `grammar` o `json_object` ([abajo](#listas-de-opciones-y-expresiones-regulares)) |
 | `n` | 1 | Textos por prompt. En las de llama.cpp también `n_cmpl` |
 | `stream` | `false` | Respuesta por partes ([SSE](#streaming)) |
 
-Solo una de `grammar`, `json_schema` y `response_format`. En las rutas de OpenAI, `presence_penalty` y `frequency_penalty` ven solo la respuesta, salvo que se dé `repeat_penalty` o `repeat_last_n`: entonces ven los últimos tokens, prompt incluido, como en llama.cpp.
+Solo una de `grammar`, `json_schema`, `response_format` y `structured_outputs`. En las rutas de OpenAI, `presence_penalty` y `frequency_penalty` ven solo la respuesta, salvo que se dé `repeat_penalty` o `repeat_last_n`: entonces ven los últimos tokens, prompt incluido, como en llama.cpp.
 
 **Son un error si se activan**, y se aceptan con el valor que las apaga: `adaptive_target`, `n_indent`, `t_max_predict_ms`, `reasoning_budget_tokens`, `grammar_lazy` y `post_sampling_probs`.
+
+### Listas de opciones y expresiones regulares
+
+`structured_outputs` lleva una sola de estas:
+
+| Campo | La respuesta es |
+|---|---|
+| `choice` | Uno de los textos de la lista: `{"choice": ["sí", "no"]}` |
+| `regex` | Un texto que cumple la expresión de principio a fin: `{"regex": "\\d{4}-\\d{2}"}` |
+| `json` | JSON según el esquema, dado como objeto o como texto |
+| `grammar` | Lo que admite la gramática, en GBNF |
+| `json_object` | Con `true`, cualquier objeto JSON |
+
+Con el cliente de OpenAI se manda en `extra_body={"structured_outputs": {"choice": ["sí", "no"]}}`.
+
+- **Expresiones:** `.`, `[...]`, `|`, grupos con o sin nombre, `*`, `+`, `?`, `{2,5}`, `\d`, `\w`, `\s` y sus contrarias, `\x41`, `\u0041`, `^` al principio y `$` al final. `.` no admite el salto de línea.
+- **`\d`, `\w` y `\s` son solo de ASCII:** para la ñ o las tildes, `[\wñá-ú]`.
+- **Son un error:** `\b`, `\p{...}`, mirar delante o detrás, referencias a un grupo, opciones como `(?i)` y más de 50 grupos anidados.
+- **Una expresión sin tope, como `\w+`, puede no acabar:** pon `{1,40}` o `max_tokens`.
+- **No están** `structural_tag`, `whitespace_pattern`, `disable_any_whitespace` ni `disable_additional_properties`. Las antiguas `guided_choice`, `guided_regex`, `guided_json` y `guided_grammar` son un error, como aviso de que hay que cambiarlas.
 
 **Se ignoran**, porque no cambian el texto o no hay nada que hacer: `cache_prompt` (la caché se reutiliza siempre), `id_slot`, `n_keep`, `n_cache_reuse`, `return_progress` y `sse_ping_interval`.
 

@@ -1,4 +1,5 @@
-//! Constrained decoding over byte-level grammars: GBNF, JSON objects, and JSON Schema.
+//! Constrained decoding over byte-level grammars: GBNF, JSON objects, JSON Schema, regular expressions and lists of
+//! texts.
 //!
 //! A [`Grammar`] compiles to right-recursive rules over byte sets (`[u64; 4]`) and nonterminals.
 //! [`GrammarState`] tracks the active call stacks byte by byte. Stacks that share what is under their
@@ -11,6 +12,10 @@ use serde_json::{Map, Value as Json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+mod regex;
+
+/// The last character of Unicode.
+const LAST_CHAR: u32 = 0x10ffff;
 /// Sets of stacks and unions of two that one byte can make before the grammar is refused.
 const MAX_MADE: usize = 20_000;
 /// Positions of the longest stack before the grammar is refused: [`Stacks`] goes down them by recursion.
@@ -338,6 +343,20 @@ impl Grammar {
         GbnfParser::new(src).parse()
     }
 
+    /// One of these texts, whole.
+    pub fn choice(texts: &[&str]) -> Result<Grammar> {
+        let mut b = Builder::new();
+        let root = b.reserve("root");
+        let alts = texts.iter().map(|text| b.literal(text)).collect();
+        b.set(root, alts);
+        b.finish().possible()
+    }
+
+    /// The texts that match a regular expression from start to end. See the module `regex` for what it takes.
+    pub fn regex(src: &str) -> Result<Grammar> {
+        regex::parse(src)
+    }
+
     /// A grammar matching any JSON object (`{ ... }`).
     pub fn json_object() -> Grammar {
         let mut b = Builder::new();
@@ -616,6 +635,50 @@ impl Builder {
 
     fn literal(&self, s: &str) -> Alt {
         s.as_bytes().iter().map(|&b| Elem::Byte(ByteSet::singleton(b))).collect()
+    }
+
+    /// One character of these ranges, in UTF-8.
+    fn chars(&mut self, ranges: &[(u32, u32)]) -> Alt {
+        let (mut ascii, mut alts) = (ByteSet::empty(), Vec::new());
+        let mut work = ranges.to_vec();
+        while let Some((lo, hi)) = work.pop() {
+            // Apart, those of each length, and without the surrogates, which are not characters.
+            let ends = [0x7f, 0x7ff, 0xd7ff, 0xdfff, 0xffff];
+            if let Some(end) = ends.into_iter().find(|&end| lo <= end && end < hi) {
+                work.extend([(lo, end), (end + 1, hi)]);
+                continue;
+            }
+            // Below the first byte that changes, all of them.
+            let low = [0x3f, 0xfff, 0x3ffff].into_iter().find(|low| lo > 0x7f && lo & !low != hi & !low && (lo & low != 0 || hi & low != *low));
+            if let Some(low) = low {
+                let middle = if lo & low != 0 { lo | low } else { (hi & !low) - 1 };
+                work.extend([(lo, middle), (middle + 1, hi)]);
+                continue;
+            }
+            // Only surrogates have no character here.
+            let (Some(from), Some(to)) = (char::from_u32(lo), char::from_u32(hi)) else { continue };
+            let (mut a, mut b) = ([0; 4], [0; 4]);
+            let (from, to) = (from.encode_utf8(&mut a).as_bytes(), to.encode_utf8(&mut b).as_bytes());
+            if let (&[from], &[to]) = (from, to) {
+                ascii.insert_range(from, to);
+                continue;
+            }
+            let of = |(&from, &to): (&u8, &u8)| {
+                let mut set = ByteSet::empty();
+                set.insert_range(from, to);
+                Elem::Byte(set)
+            };
+            alts.push(from.iter().zip(to).map(of).collect());
+        }
+        if !ascii.is_empty() {
+            alts.push(vec![Elem::Byte(ascii)]);
+        }
+        if alts.len() == 1 {
+            return alts.remove(0);
+        }
+        let id = self.fresh("chars");
+        self.set(id, alts);
+        vec![Elem::Rule(id)]
     }
 
     fn ws_rule(&mut self) -> usize {
@@ -1189,6 +1252,8 @@ fn resolve_ref<'a>(root: &'a Json, ptr: &str) -> Option<&'a Json> {
 // ---------------------------------------------------------------------------
 
 struct GbnfParser<'a> {
+    text: &'a str,
+    /// Its bytes.
     src: &'a [u8],
     pos: usize,
     builder: Builder,
@@ -1197,6 +1262,7 @@ struct GbnfParser<'a> {
 impl<'a> GbnfParser<'a> {
     fn new(src: &'a str) -> GbnfParser<'a> {
         GbnfParser {
+            text: src,
             src: src.as_bytes(),
             pos: 0,
             builder: Builder::new(),
@@ -1391,82 +1457,62 @@ impl<'a> GbnfParser<'a> {
         }
     }
 
-    fn parse_escape(&mut self) -> Result<u8> {
-        let Some(c) = self.peek() else {
-            return Err(err("unterminated escape"));
-        };
-        self.pos += 1;
-        match c {
-            b'n' => Ok(b'\n'),
-            b'r' => Ok(b'\r'),
-            b't' => Ok(b'\t'),
-            b'\\' => Ok(b'\\'),
-            b'"' => Ok(b'"'),
-            b']' => Ok(b']'),
-            b'[' => Ok(b'['),
-            b'x' => {
-                if self.pos + 2 > self.src.len() {
-                    return Err(err("short \\x escape"));
-                }
-                let hex = std::str::from_utf8(&self.src[self.pos..self.pos + 2])
-                    .map_err(|_| err("invalid \\x escape"))?;
-                let v = u8::from_str_radix(hex, 16).map_err(|_| err("invalid \\x escape"))?;
-                self.pos += 2;
-                Ok(v)
-            }
-            other => Ok(other),
+    /// A character, or a `\\` and what follows.
+    fn parse_char(&mut self) -> Result<char> {
+        let rest = &self.text[self.pos..];
+        let mut chars = rest.chars();
+        let (c, next) = (chars.next(), chars.next());
+        let Some(c) = c else { return Err(err("unterminated text or character class")) };
+        self.pos += c.len_utf8();
+        if c != '\\' {
+            return Ok(c);
         }
+        let Some(c) = next else { return Err(err("unterminated escape")) };
+        self.pos += c.len_utf8();
+        let digits = match c {
+            'n' => return Ok('\n'),
+            'r' => return Ok('\r'),
+            't' => return Ok('\t'),
+            'x' => 2,
+            'u' => 4,
+            'U' => 8,
+            c if c.is_ascii_alphanumeric() => return Err(err(format!("unknown escape \\{c}"))),
+            c => return Ok(c),
+        };
+        let hex = rest.get(2..2 + digits).filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        let Some(c) = hex.and_then(|hex| u32::from_str_radix(hex, 16).ok()).and_then(char::from_u32) else {
+            return Err(err(format!("\\{c} needs the {digits} hexadecimal digits of a character")));
+        };
+        self.pos += digits;
+        Ok(c)
     }
 
     fn parse_literal(&mut self) -> Result<Alt> {
         self.pos += 1; // opening '"'
-        let mut out = Vec::new();
-        while let Some(b) = self.peek() {
-            self.pos += 1;
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => out.push(Elem::Byte(ByteSet::singleton(self.parse_escape()?))),
-                other => out.push(Elem::Byte(ByteSet::singleton(other))),
-            }
+        let mut text = String::new();
+        while !self.eat(b"\"") {
+            text.push(self.parse_char()?);
         }
-        Err(err("unterminated string literal"))
+        Ok(self.builder.literal(&text))
     }
 
     fn parse_char_class(&mut self) -> Result<Alt> {
         self.pos += 1; // opening '['
-        let negate = self.peek() == Some(b'^');
-        if negate {
-            self.pos += 1;
-        }
-        let mut set = ByteSet::empty();
-        let mut first = true;
-        while let Some(b) = self.peek() {
-            if b == b']' && !first {
+        let negate = self.eat(b"^");
+        let mut ranges = Vec::new();
+        while ranges.is_empty() || !self.eat(b"]") {
+            let lo = self.parse_char()? as u32;
+            let mut hi = lo;
+            if self.peek() == Some(b'-') && self.src.get(self.pos + 1).is_some_and(|&n| n != b']') {
                 self.pos += 1;
-                if negate {
-                    set = set.invert();
-                }
-                return Ok(vec![Elem::Byte(set)]);
+                hi = self.parse_char()? as u32;
             }
-            first = false;
-            self.pos += 1;
-            let lo = if b == b'\\' { self.parse_escape()? } else { b };
-            if self.peek() == Some(b'-')
-                && self.src.get(self.pos + 1).is_some_and(|&n| n != b']')
-            {
-                self.pos += 1;
-                let hi_raw = self.peek().ok_or_else(|| err("unterminated char class"))?;
-                self.pos += 1;
-                let hi = if hi_raw == b'\\' { self.parse_escape()? } else { hi_raw };
-                if hi < lo {
-                    return Err(err("inverted character range"));
-                }
-                set.insert_range(lo, hi);
-            } else {
-                set.insert(lo);
+            if hi < lo {
+                return Err(err("inverted character range"));
             }
+            ranges.push((lo, hi));
         }
-        Err(err("unterminated character class"))
+        Ok(self.builder.chars(&if negate { regex::others(ranges) } else { ranges }))
     }
 }
 
@@ -1500,6 +1546,48 @@ mod tests {
         assert!(Grammar::gbnf("root ::= root \"a\" | root \"b\"").is_err());
         assert!(Grammar::gbnf("root ::= a\na ::= root").is_err());
         assert!(Grammar::json_schema(&json!({"enum": []})).is_err());
+    }
+
+    /// Texts and classes are of characters, as in llama.cpp, and not of bytes.
+    #[test]
+    fn gbnf_reads_characters() {
+        let takes = |src: &str, text: &str| matches(&Grammar::gbnf(src).unwrap(), text);
+        assert!(takes("root ::= [á-ú]+", "áñú") && !takes("root ::= [á-ú]+", "ā"));
+        assert!(takes(r#"root ::= [^"\n]"#, "€") && !takes(r#"root ::= [^"\n]"#, "\"") && !takes("root ::= [^ñ]", "ñ"));
+        assert!(takes(r#"root ::= "\xf1\u20ac\U0001F600" [\x41-\u00ff\-]"#, "ñ€😀é") && takes(r"root ::= []\]a]+", "]a"));
+        // Half a character is not one.
+        let mut st = Grammar::gbnf("root ::= [^a]").unwrap().state();
+        st.advance(&[0xc3]);
+        assert!(!st.can_finish() && !st.is_dead());
+        for src in [r#"root ::= "\q""#, r#"root ::= "\u12""#, r#"root ::= "\ud800""#, "root ::= [a", "root ::= \"a", "root ::= [b-a]", "root ::= [", "root ::= \"\\"] {
+            assert!(Grammar::gbnf(src).is_err(), "{src}");
+        }
+    }
+
+    #[test]
+    fn characters_of_a_range() {
+        let ends = [0, 1, 0x40, 0x7f, 0x80, 0xbf, 0xc0, 0x7ff, 0x800, 0xfff, 0x1000, 0x1234, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0xffff, 0x10000, 0x12345, 0x3ffff, 0x40000, LAST_CHAR];
+        for lo in ends {
+            for hi in ends.into_iter().filter(|&hi| hi >= lo && !(lo >= 0xd800 && hi <= 0xdfff)) {
+                let mut b = Builder::new();
+                let root = b.reserve("root");
+                let alt = b.chars(&[(lo, hi)]);
+                b.set(root, vec![alt]);
+                let g = b.finish();
+                let near = ends.into_iter().flat_map(|c| [c.saturating_sub(1), c, c + 1]).chain((0..60).map(|i| i * 18_517));
+                for c in near.filter_map(char::from_u32) {
+                    assert_eq!(matches(&g, &c.to_string()), (lo..=hi).contains(&(c as u32)), "{c:?} in {lo:x}-{hi:x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn choices() {
+        let g = Grammar::choice(&["sí", "no", "no sé"]).unwrap();
+        assert!(["sí", "no", "no sé"].iter().all(|text| matches(&g, text)));
+        assert!(["", "s", "no s", "sí "].iter().all(|text| !matches(&g, text)));
+        assert!(Grammar::choice(&[]).is_err());
     }
 
     #[test]
