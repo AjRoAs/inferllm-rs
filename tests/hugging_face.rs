@@ -226,3 +226,81 @@ fn calibrated_models_are_written_and_read_back() {
         }
     }
 }
+
+/// `-hf` downloads a model once, and goes on without connection. A script in place of `curl` is the site.
+#[cfg(unix)]
+#[test]
+fn a_model_by_the_name_of_its_repository() {
+    use std::os::unix::fs::PermissionsExt;
+    let (made, site, cache) = (Dir::new("hub-made"), Dir::new("hub-site"), Dir::new("hub-cache"));
+    write(&made, 2);
+    std::fs::create_dir(site.0.join("Q8")).unwrap();
+    let file = site.0.join("Q8/small-Q8_0.gguf");
+    Source::open(&made.0, &setup()).unwrap().save(&file).unwrap();
+    let size = std::fs::metadata(&file).unwrap().len();
+    std::fs::write(site.0.join("bad-F16.gguf"), "<html>").unwrap();
+    let list = json!([
+        {"path": "README.md", "size": 5}, {"path": "Q8/small-Q8_0.gguf", "size": size}, {"path": "bad-F16.gguf", "size": size},
+    ]);
+    std::fs::write(site.0.join("list"), list.to_string()).unwrap();
+    // Writes what it is asked for, and goes on with what there is as `--continue-at -`.
+    let script = r#"#!/bin/sh
+for a; do last=$a; [ "$before" = --output ] && out=$a; before=$a; done
+echo "$last" >> "$SITE/asked"
+[ -e "$SITE/down" ] && { echo "curl: (6) Could not resolve host" >&2; exit 6; }
+case $last in
+https://huggingface.co/api/models/own/small-GGUF/tree/main*) cat "$SITE/list" ;;
+https://huggingface.co/own/small-GGUF/resolve/main/*)
+    file=$SITE/${last#*resolve/main/}
+    if [ "$out" ]; then
+        there=0; [ -e "$out" ] && there=$(wc -c < "$out")
+        tail -c +$((there + 1)) "$file" >> "$out"
+    else head -c 65536 "$file"; fi ;;
+*) echo "curl: (22) The requested URL returned error: 404" >&2; exit 22 ;;
+esac
+"#;
+    std::fs::write(site.0.join("curl"), script).unwrap();
+    std::fs::set_permissions(site.0.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |model: &[&str]| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_inferllm-rs"));
+        command.args(["tokenize", "-p", "hello"]).args(model).env("INFERLLM_CACHE", &cache.0).env("SITE", &site.0);
+        let path = format!("{}:{}", site.0.display(), std::env::var("PATH").unwrap());
+        let out = command.env("PATH", path).output().unwrap();
+        let asked = std::fs::read_to_string(site.0.join("asked")).unwrap_or_default().lines().count();
+        let _ = std::fs::remove_file(site.0.join("asked"));
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (out.status.success(), text(&out.stdout), text(&out.stderr), asked)
+    };
+    let want = run(&["-m", file.to_str().unwrap()]);
+    assert!(want.0 && want.3 == 0, "{}", want.2);
+    assert!(!run(&["-hf", "own/small-GGUF", "--offline"]).0);
+    // Some of it came before.
+    let folder = cache.0.join("own--small-GGUF/Q8");
+    std::fs::create_dir_all(&folder).unwrap();
+    let part = folder.join("own--small-GGUF--Q8--small-Q8_0.gguf.part");
+    std::fs::write(&part, &std::fs::read(&file).unwrap()[..1000]).unwrap();
+    // The list, the start and the file.
+    let first = run(&["-hf", "own/small-GGUF"]);
+    assert_eq!((first.0, &first.1, first.3), (true, &want.1, 3), "{}", first.2);
+    assert!(!part.exists());
+    assert_eq!(std::fs::read(folder.join("small-Q8_0.gguf")).unwrap(), std::fs::read(&file).unwrap());
+    let again = run(&["-hf", "https://huggingface.co/own/small-GGUF:q8_0"]);
+    assert_eq!((again.0, &again.1, again.3), (true, &want.1, 1), "{}", again.2);
+    for (model, why) in [
+        (vec!["-hf", "own/small-GGUF:Q4_K_M"], "Its files: Q8/small-Q8_0.gguf, bad-F16.gguf"),
+        (vec!["-hf", "own/small-GGUF", "-hff", "bad-F16.gguf"], "is not the file of the repository"),
+        (vec!["-hf", "own/other"], "404"),
+        (vec!["-hf", "small"], "is not a repository"),
+        (vec!["-hf", "own/small-GGUF", "-m", "x"], "cannot go together"),
+        (vec!["-m", "x", "--offline"], "are for the model of -hf"),
+    ] {
+        let (ok, _, said, _) = run(&model);
+        assert!(!ok && said.contains(why), "{model:?}: {said}");
+    }
+    std::fs::write(site.0.join("down"), "").unwrap();
+    let down = run(&["-hf", "own/small-GGUF"]);
+    assert_eq!((down.0, &down.1), (true, &want.1), "{}", down.2);
+    assert!(down.2.contains("Could not resolve host"), "{}", down.2);
+    let offline = run(&["-hf", "own/small-GGUF", "-hff", "Q8/small-Q8_0.gguf", "--offline"]);
+    assert_eq!((offline.0, &offline.1, offline.3), (true, &want.1, 0), "{}", offline.2);
+}

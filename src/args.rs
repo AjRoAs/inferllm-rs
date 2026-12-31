@@ -18,6 +18,10 @@ const RUN: &[&str] =
 /// Not `gptq` and `awq`, which copy the tensors that they do not quantize from the files.
 const ADAPT: &[&str] =
     &["generate", "chat", "serve", "margin", "logprobs", "bench", "perplexity", "imatrix", "convert"];
+/// Those that take a GGUF file, which is what `-hf` downloads.
+const HUB: &[&str] = &[
+    "generate", "chat", "serve", "margin", "logprobs", "bench", "perplexity", "imatrix", "convert", "tokenize", "template",
+];
 const ALL: &[&str] = &[];
 
 struct Opt {
@@ -39,6 +43,9 @@ const fn flag(names: &'static [&'static str], commands: &'static [&'static str])
 
 const OPTIONS: &[Opt] = &[
     with(&["-m", "--model"], ALL),
+    with(&["-hf", "--hf-repo", "-hfr"], HUB),
+    with(&["-hff", "--hf-file"], HUB),
+    flag(&["--offline"], HUB),
     with(&["--device", "-dev"], ALL),
     with(&["-ngl", "--gpu-layers", "--n-gpu-layers"], ALL),
     with(&["--dtype"], ALL),
@@ -229,6 +236,11 @@ impl Args {
             given.push((option.names[0], value.unwrap_or_default()));
         }
         Ok(Args { command, llama, given })
+    }
+
+    /// Gives the path of a model as if it came in `-m`.
+    pub fn set_model(&mut self, path: String) {
+        self.given.push(("-m", path));
     }
 
     /// The value of an option by its name here. Given twice, the last one counts.

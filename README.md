@@ -8,6 +8,7 @@ Generación de texto con modelos GGUF y de Hugging Face sobre [forja-rs](https:/
 
 ```sh
 cargo run --release -- generate -m Qwen3-0.6B-Q8_0.gguf -p "The capital of France is" -n 64
+cargo run --release -- chat -hf Qwen/Qwen3-0.6B-GGUF:Q8_0                 # lo descarga la primera vez
 cargo run --release -- generate -m Qwen3-0.6B-GPTQ-Int4/ -p "..."          # directorio de Hugging Face
 cargo run --release -- generate -m model.gguf -p "..." --device cuda:0 --temp 0.7 --seed 3
 cargo run --release -- generate -m model.gguf -p "..." --device cuda:0 --quant q4_k,output=q8_0
@@ -122,8 +123,8 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 - `gptq` y `awq` dejan sin cuantizar la tabla de embeddings y la matriz de salida, y solo parten de un directorio de Hugging Face.
 - **Varios textos a la vez en CUDA** generan entre 1,00 y 1,34 veces lo que llama.cpp en los cuatro modelos medidos, de 0,5B a 8B, y con pesos cuantizados en la CPU un texto puede salir distinto que solo ([medidas](docs/RESULTADOS.md#varias-peticiones-a-la-vez)).
 - **De la API de llama.cpp faltan** embeddings, rerank, guardar slots y cambiar `/props`: responden 501 o 405. Son un error si se activan: `adaptive_target`, `n_indent`, `t_max_predict_ms`, `post_sampling_probs` y `grammar_lazy`. Un texto que corta las repeticiones de DRY y empieza por un carácter de varios tokens corta también ahí; en llama.cpp no. Se ignoran `cache_prompt`, `id_slot`, `n_keep`, `n_cache_reuse`, `return_progress` y `sse_ping_interval`; `id_slot` es siempre -1 en las respuestas, y `/slots` no da los parámetros de cada texto. La misma semilla no da el mismo texto que en llama.cpp: el generador es otro.
-- **De la línea de comandos de llama.cpp faltan** `-hf`, las variables `LLAMA_ARG_*`, las plantillas por nombre, `--reverse-prompt` y las opciones de lo que falta en la API. Son un error, salvo las variables, que no se leen.
-- **El gestor de modelos** no comprueba el hash de lo que descarga y no entra en repositorios que piden permiso. La página no guarda las conversaciones.
+- **De la línea de comandos de llama.cpp faltan** las variables `LLAMA_ARG_*`, las plantillas por nombre, `--reverse-prompt` y las opciones de lo que falta en la API. Son un error, salvo las variables, que no se leen.
+- **El gestor de modelos y `-hf`** no comprueban el hash de lo que descargan y no entran en repositorios que piden permiso. La página no guarda las conversaciones.
 - **El servidor** rechaza con un error lo que cambiaría la respuesta y no hace: `echo`, `suffix`, imágenes y sonido. Los campos que no conoce los ignora sin avisar. No cifra (sin HTTPS) y solo compara una clave.
 - Un cliente que cierra su mitad de escritura de la conexión cuenta como uno que se va, y su texto se cancela.
 - La caché se reutiliza desde el principio del prompt; un trozo común en medio se vuelve a leer. Con `serve --cache-disk` sigue ahí tras reiniciar.

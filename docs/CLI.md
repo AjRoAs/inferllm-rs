@@ -51,7 +51,7 @@ Diferencias que quedan:
 - `-no-cnv` no vale en `cli`: para seguir un texto está `completion`.
 - La caché es `f32`, no `f16`. `-ctk` y `-ctv` tienen que ser iguales.
 - `--chat-template` toma una plantilla de Jinja, no el nombre de una de llama.cpp.
-- No se leen las variables `LLAMA_ARG_*`, solo `LLAMA_API_KEY`. No hay `-hf`: el modelo tiene que estar en el disco.
+- No se leen las variables `LLAMA_ARG_*`, solo `LLAMA_API_KEY`.
 - `Vulkan0` no vale como dispositivo: la numeración es otra. Usa los ids de forja, `gpu:0`.
 
 ## Opciones
@@ -63,6 +63,9 @@ Entre paréntesis, los otros nombres que valen.
 | Opción | Qué hace |
 |---|---|
 | `-m` (`--model`) | Archivo GGUF o directorio de Hugging Face |
+| `-hf` (`--hf-repo`, `-hfr`) | En vez de `-m`, un archivo GGUF por el nombre de su repositorio: `AUTOR/MODELO[:CUANTIZACIÓN]`. [Más](#modelos-de-hugging-face-por-su-nombre). No vale en `gptq` ni `awq` |
+| `-hff` (`--hf-file`) | Con `-hf`, un archivo concreto del repositorio |
+| `--offline` | Con `-hf`, usa lo ya descargado sin conectarse |
 | `--device` (`-dev`) | `cpu`, `gpu:0`, `cuda:0`, `best`, `auto`, `cuda:0+cpu`, `20@cuda:0+cpu`. También `CUDA0`, `CUDA0,CUDA1`, `ROCm0` y `none` |
 | `-ngl` (`--gpu-layers`, `--n-gpu-layers`) | Capas en la GPU, como en llama.cpp, donde la salida cuenta como una. 0 y 1: todo en la CPU. Más de las que hay: todas y la salida, con la tabla de entrada en la CPU. 99 o más, `all`, `auto` o -1: todo en la GPU. Sin `--device`, en el mejor dispositivo |
 | `--dtype` | `f32`, `f16`, `bf16`, `tf32`. Con `tf32` las GPU de NVIDIA (CUDA y Vulkan) leen antes los prompts, a cambio de redondear las activaciones: [medidas](RESULTADOS.md#dory-20-dory2) |
@@ -70,6 +73,20 @@ Entre paréntesis, los otros nombres que valen.
 | `--imatrix` | Matriz de importancia para `--quant` |
 | `--lora`, `--lora-scaled` | Adaptadores LoRA: `ARCHIVO,...` y `ARCHIVO:FUERZA,...`, que se pueden repetir. Con un modelo GGUF, un adaptador GGUF; con un directorio de Hugging Face, uno de PEFT. No vale en `gptq`, `awq`, `tokenize` ni `template`. [Más](#adaptadores-lora) |
 | `-t` (`--threads`) | Hilos de la CPU |
+
+### Modelos de Hugging Face por su nombre
+
+```sh
+inferllm-rs chat -hf Qwen/Qwen3-0.6B-GGUF:Q8_0
+```
+
+- **Se descarga una vez,** con el `curl` del sistema. Si se corta, la misma orden sigue donde estaba.
+- **Qué archivo:** el de la cuantización que se pida. Sin ella, `Q4_K_M`; si no está, `Q8_0`; si tampoco, el primero. Como en llama.cpp.
+- **Dónde queda:** en `INFERLLM_CACHE`, o en `inferllm-rs` dentro de la carpeta de caché del usuario (`~/.cache` en Linux, `~/Library/Caches` en macOS, `%LOCALAPPDATA%` en Windows). No comparte la de llama.cpp ni la de Hugging Face, y nada la limpia.
+- **Sin conexión** usa lo que haya, y lo avisa. Con conexión pregunta cada vez por la lista de archivos.
+- **Si el repositorio cambia** sigue con el archivo que hay, y lo avisa: bórralo para tener el nuevo. Solo lo nota si cambia el tamaño.
+- **Antes de bajarlo entero** mira si la arquitectura está admitida.
+- **No están** los repositorios que piden permiso, los que no tienen GGUF, `-hft`, `-hfd` ni el `mmproj` de las imágenes.
 
 ### Adaptadores LoRA
 

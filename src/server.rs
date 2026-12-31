@@ -19,7 +19,7 @@ mod metrics;
 mod parts;
 mod responses;
 
-pub use manage::{Loaded, Wish};
+pub use manage::{Loaded, Wish, from_hub};
 
 use crate::batch::{self, Batch, Event, Request as Text, Working};
 use crate::grammar::Grammar;

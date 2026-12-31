@@ -19,6 +19,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::MutexGuard;
 
+mod hub;
+pub use hub::from_hub;
+
 const SITE: &str = "https://huggingface.co";
 /// Files that come at the same time.
 const MAX_DOWNLOADS: usize = 4;
