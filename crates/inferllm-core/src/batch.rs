@@ -16,7 +16,7 @@ mod draft;
 pub use disk::{directory, fingerprint};
 pub use draft::can_draft;
 
-use crate::grammar::{Grammar, GrammarState, NO_TOKEN};
+use crate::grammar::{Grammar, GrammarState};
 use crate::model::{BATCH, Next, Part};
 use crate::{Model, Sampler, Session, TokenLogprob, Tokenizer};
 use forja::nn::KvPool;
@@ -638,7 +638,7 @@ impl<'a> Batch<'a> {
                 });
                 let (id, logprob) = job.sampler.sample_with(row, &job.tokens, job.prompt_len, mask);
                 let last = if mask.is_some_and(|mask| !mask[id as usize]) {
-                    Some(Event::Failed(NO_TOKEN.into()))
+                    Some(Event::Failed(job.grammar.as_ref().expect("it gave the mask").stuck().into()))
                 } else if self.tokenizer.is_end(id) && !job.ignore_end {
                     Some(Event::End)
                 } else {

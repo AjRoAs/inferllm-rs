@@ -1,7 +1,8 @@
 //! Constrained decoding over byte-level grammars: GBNF, JSON objects, and JSON Schema.
 //!
 //! A [`Grammar`] compiles to right-recursive rules over byte sets (`[u64; 4]`) and nonterminals.
-//! [`GrammarState`] tracks the active call stacks byte by byte. It keeps every set of stacks it has
+//! [`GrammarState`] tracks the active call stacks byte by byte. Stacks that share what is under their
+//! top are kept once ([`Stacks`]), because an ambiguous grammar has many. It keeps every set of stacks it has
 //! been in, where each byte leads from there and the token mask: a text goes through few different
 //! ones, and going through the vocabulary again would take longer than the model.
 
@@ -10,8 +11,10 @@ use serde_json::{Map, Value as Json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-/// Maximum active call stacks kept at a single byte position to bound pathological grammars.
-const MAX_STACKS: usize = 512;
+/// Sets of stacks and unions of two that one byte can make before the grammar is refused.
+const MAX_MADE: usize = 20_000;
+/// Positions of the longest stack before the grammar is refused: [`Stacks`] goes down them by recursion.
+const MAX_LONGEST: usize = 1000;
 /// Rules open at once, which is how deep a text can nest.
 const MAX_DEPTH: usize = 128;
 /// Bytes that a [`GrammarState`] keeps, more or less, before it starts again from where it is.
@@ -73,7 +76,19 @@ type Rule = Vec<Alt>;
 /// A compiled byte-level context-free grammar with `rules[0]` as its root.
 #[derive(Clone, Debug)]
 pub struct Grammar {
-    rules: Arc<Vec<Rule>>,
+    shape: Arc<Shape>,
+}
+
+/// The rules, and what is known of them before any text.
+#[derive(Debug)]
+struct Shape {
+    rules: Vec<Rule>,
+    /// Which ones take the empty text.
+    empty: Vec<bool>,
+    /// The number of the cycle that each one that the root reaches is in, alone or with others: it goes after those
+    /// that can start with it.
+    group: Vec<usize>,
+    members: Vec<Vec<usize>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -83,8 +98,114 @@ struct Pos {
     elem: usize,
 }
 
-/// Active call stacks, each either empty (accepting) or ending at an [`Elem::Byte`].
-type Stacks = Vec<Vec<Pos>>;
+/// A set of call stacks, by its number in [`Stacks`].
+type Set = usize;
+/// Without stacks, and with only the empty one.
+const NONE: Set = 0;
+const DONE: Set = 1;
+
+/// The stacks by what they have on top: where a rule goes on, never at its end, and the set of those that are under it.
+/// Equal sets have the same number.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Node {
+    /// The empty stack is one of them.
+    done: bool,
+    tops: Arc<[(Pos, Set)]>,
+    /// Positions of the shortest one and of the longest one.
+    depth: (usize, usize),
+}
+
+#[derive(Clone, Debug)]
+struct Stacks {
+    nodes: Vec<Node>,
+    ids: HashMap<Node, Set>,
+    unions: HashMap<(Set, Set), Set>,
+    /// Bytes, more or less.
+    kept: usize,
+    /// Past this many sets and unions, those that come out are not right.
+    most: usize,
+}
+
+impl Stacks {
+    fn new() -> Stacks {
+        let mut new = Stacks { nodes: Vec::new(), ids: HashMap::new(), unions: HashMap::new(), kept: 0, most: 0 };
+        new.set(false, Vec::new());
+        new.set(true, Vec::new());
+        new
+    }
+
+    /// The set with these tops, in order and each once.
+    fn set(&mut self, done: bool, tops: Vec<(Pos, Set)>) -> Set {
+        let depths = || tops.iter().map(|&(_, under)| self.nodes[under].depth);
+        let least = if done { 0 } else { depths().map(|d| d.0 + 1).min().unwrap_or(0) };
+        let depth = (least, depths().map(|d| d.1 + 1).max().unwrap_or(0));
+        let node = Node { done, tops: tops.into(), depth };
+        if let Some(&id) = self.ids.get(&node) {
+            return id;
+        }
+        self.kept += 150 + size_of::<(Pos, Set)>() * node.tops.len();
+        self.ids.insert(node.clone(), self.nodes.len());
+        self.nodes.push(node);
+        self.nodes.len() - 1
+    }
+
+    fn made(&self) -> usize {
+        self.nodes.len() + self.unions.len()
+    }
+
+    fn union(&mut self, a: Set, b: Set) -> Set {
+        let (a, b) = (a.min(b), a.max(b));
+        if a == b || a == NONE || self.made() > self.most {
+            return b;
+        }
+        if let Some(&all) = self.unions.get(&(a, b)) {
+            return all;
+        }
+        let (Node { done, tops: x, .. }, Node { done: other, tops: y, .. }) = (self.nodes[a].clone(), self.nodes[b].clone());
+        let mut tops = Vec::with_capacity(x.len() + y.len());
+        let (mut x, mut y) = (x.iter().copied().peekable(), y.iter().copied().peekable());
+        loop {
+            tops.push(match (x.peek(), y.peek()) {
+                (Some(&(p, under)), Some(&(q, more))) if p == q => {
+                    x.next();
+                    y.next();
+                    (p, self.union(under, more))
+                }
+                (Some((p, _)), Some((q, _))) if p > q => y.next().expect("just seen"),
+                (Some(_), _) => x.next().expect("just seen"),
+                (None, Some(_)) => y.next().expect("just seen"),
+                (None, None) => break,
+            });
+        }
+        let all = self.set(done || other, tops);
+        self.unions.insert((a, b), all);
+        self.kept += 50;
+        all
+    }
+
+    /// Those of `under` with `top` on them, or none if all go over [`MAX_DEPTH`].
+    fn push(&mut self, top: Pos, under: Set) -> Set {
+        if under == NONE || self.nodes[under].depth.0 >= MAX_DEPTH {
+            return NONE;
+        }
+        if self.nodes[under].depth.1 >= MAX_LONGEST {
+            self.most = 0;
+        }
+        self.set(false, vec![(top, under)])
+    }
+
+    /// Takes `set` from another [`Stacks`].
+    fn copy(&mut self, from: &Stacks, set: Set, known: &mut HashMap<Set, Set>) -> Set {
+        if let Some(&here) = known.get(&set) {
+            return here;
+        }
+        let node = &from.nodes[set];
+        let tops = node.tops.iter().map(|&(top, under)| (top, self.copy(from, under, known))).collect();
+        let here = self.set(node.done, tops);
+        known.insert(set, here);
+        here
+    }
+}
 
 /// Incremental parsing state for a [`Grammar`].
 #[derive(Clone, Debug)]
@@ -92,7 +213,10 @@ pub struct GrammarState {
     grammar: Grammar,
     /// Those it has been in. The first one has no stacks: nothing can follow.
     states: Vec<State>,
-    ids: HashMap<Arc<Stacks>, usize>,
+    ids: HashMap<Set, usize>,
+    stacks: Stacks,
+    /// Some set was too large to know what can come next.
+    lost: bool,
     /// Bytes in `states`, more or less.
     kept: usize,
     now: usize,
@@ -100,7 +224,8 @@ pub struct GrammarState {
 
 #[derive(Clone, Debug)]
 struct State {
-    stacks: Arc<Stacks>,
+    /// The empty stack, if the text can end here, and those with an [`Elem::Byte`] on top.
+    stacks: Set,
     first: ByteSet,
     /// Where each byte leads, or 0 if it is not known yet.
     next: Box<[u32; 256]>,
@@ -108,10 +233,103 @@ struct State {
 }
 
 /// Why a text ends when what it has can neither go on nor finish.
-pub(crate) const NO_TOKEN: &str = "grammar: no token of the model can come next";
+const NO_TOKEN: &str = "grammar: no token of the model can come next";
+
+const TOO_AMBIGUOUS: &str = "grammar: too ambiguous: the same text can be read in too many ways";
 
 fn err(msg: impl Into<String>) -> Error {
     Error::Format(format!("grammar: {}", msg.into()))
+}
+
+impl Shape {
+    fn new(rules: Vec<Rule>) -> Shape {
+        // Which rules take the empty text: those with an alternative where all of them do.
+        let alts: Vec<(usize, &Alt)> = rules.iter().enumerate().flat_map(|(id, rule)| rule.iter().map(move |alt| (id, alt))).collect();
+        let (mut empty, mut users) = (vec![false; rules.len()], vec![Vec::new(); rules.len()]);
+        let mut missing: Vec<usize> = alts.iter().map(|(_, alt)| alt.len()).collect();
+        for (i, (_, alt)) in alts.iter().enumerate() {
+            for elem in *alt {
+                if let Elem::Rule(target) = elem {
+                    users[*target].push(i);
+                }
+            }
+        }
+        let mut work: Vec<usize> = (0..alts.len()).filter(|&i| missing[i] == 0).collect();
+        while let Some(i) = work.pop() {
+            if !std::mem::replace(&mut empty[alts[i].0], true) {
+                for &user in &users[alts[i].0] {
+                    missing[user] -= 1;
+                    work.extend((missing[user] == 0).then_some(user));
+                }
+            }
+        }
+        // What each rule can start with.
+        let (mut starts, mut from) = (vec![Vec::new(); rules.len()], vec![Vec::new(); rules.len()]);
+        for (id, alt) in alts {
+            for elem in alt {
+                let Elem::Rule(target) = *elem else { break };
+                starts[id].push(target);
+                from[target].push(id);
+                if !empty[target] {
+                    break;
+                }
+            }
+        }
+        // Kosaraju's components, without recursion because grammars come from outside.
+        let mut reached = vec![false; rules.len()];
+        let mut work = vec![0];
+        while let Some(id) = work.pop() {
+            if !std::mem::replace(&mut reached[id], true) {
+                work.extend(rules[id].iter().flatten().filter_map(|e| if let Elem::Rule(target) = e { Some(*target) } else { None }));
+            }
+        }
+        let (mut seen, mut order) = (vec![false; rules.len()], Vec::new());
+        for first in (0..rules.len()).filter(|&id| reached[id]) {
+            let mut work = vec![(first, false)];
+            while let Some((id, done)) = work.pop() {
+                if done {
+                    order.push(id);
+                } else if !std::mem::replace(&mut seen[id], true) {
+                    work.push((id, true));
+                    work.extend(starts[id].iter().map(|&target| (target, false)));
+                }
+            }
+        }
+        let (mut group, mut members) = (vec![usize::MAX; rules.len()], Vec::new());
+        for first in order.into_iter().rev() {
+            let mut together = Vec::new();
+            let mut work = vec![first];
+            while let Some(id) = work.pop() {
+                if reached[id] && group[id] == usize::MAX {
+                    group[id] = members.len();
+                    together.push(id);
+                    work.extend(&from[id]);
+                }
+            }
+            if !together.is_empty() {
+                members.push(together);
+            }
+        }
+        Shape { rules, empty, group, members }
+    }
+
+    /// The rules of a cycle that starts again before reading anything and has more to read behind, which would never
+    /// end. Without anything behind, one more turn adds no text. Only those that the root reaches count.
+    fn left_recursion(&self) -> Option<&[usize]> {
+        let again = |rule: usize, alt: &Alt| {
+            for elem in alt.iter().take(alt.len().saturating_sub(1)) {
+                let Elem::Rule(target) = *elem else { return false };
+                if self.group[target] == self.group[rule] {
+                    return true;
+                }
+                if !self.empty[target] {
+                    return false;
+                }
+            }
+            false
+        };
+        self.members.iter().find(|all| all.iter().any(|&rule| self.rules[rule].iter().any(|alt| again(rule, alt)))).map(Vec::as_slice)
+    }
 }
 
 impl Grammar {
@@ -152,7 +370,11 @@ impl Grammar {
 
     /// The same, or an error if it takes no text at all.
     fn possible(self) -> Result<Grammar> {
-        if self.state().is_dead() {
+        let state = self.state();
+        if state.lost {
+            return Err(Error::Format(TOO_AMBIGUOUS.into()));
+        }
+        if state.is_dead() {
             return Err(err("no text matches it"));
         }
         Ok(self)
@@ -160,85 +382,37 @@ impl Grammar {
 
     /// Initial state at the beginning of generation.
     pub fn state(&self) -> GrammarState {
-        let (mut out, mut seen) = (Vec::new(), HashSet::new());
-        for alt in 0..self.rules[0].len() {
-            self.expand(vec![Pos { rule: 0, alt, elem: 0 }], 0, &mut out, &mut seen);
-        }
         let mut state = GrammarState {
             grammar: self.clone(),
             states: Vec::new(),
             ids: HashMap::new(),
+            stacks: Stacks::new(),
+            lost: false,
             kept: 0,
             now: 0,
         };
-        state.restart(out);
+        state.keep(NONE);
+        let first = (0..self.shape.rules[0].len()).map(|alt| (Pos { rule: 0, alt, elem: 0 }, DONE)).collect();
+        let first = state.expand(first);
+        state.now = state.keep(first);
         state
-    }
-
-    /// Follows finished rules and references from `stack` until every stack is either empty or
-    /// pointing at an [`Elem::Byte`]. The rules from `base` on were opened after the last byte.
-    fn expand(&self, stack: Vec<Pos>, base: usize, out: &mut Stacks, seen: &mut HashSet<(usize, Vec<Pos>)>) {
-        let mut work = vec![(base, stack)];
-        while let Some((mut base, mut s)) = work.pop() {
-            if out.len() >= MAX_STACKS {
-                break;
-            }
-            // Close finished rules.
-            while let Some(&top) = s.last() {
-                if top.elem < self.rules[top.rule][top.alt].len() {
-                    break;
-                }
-                s.pop();
-                if let Some(parent) = s.last_mut() {
-                    parent.elem += 1;
-                }
-            }
-            base = base.min(s.len());
-            if !seen.insert((base, s.clone())) {
-                continue;
-            }
-            let Some(&top) = s.last() else {
-                out.push(s);
-                continue;
-            };
-            let alt = &self.rules[top.rule][top.alt];
-            match alt[top.elem] {
-                Elem::Byte(set) if set.is_empty() => {}
-                Elem::Byte(_) => out.push(s),
-                Elem::Rule(target) => {
-                    // Opening again a rule that has read nothing would never end.
-                    if s[base..].iter().any(|p| p.rule == target) {
-                        continue;
-                    }
-                    // A rule with nothing left after this one is done: without closing it here, the
-                    // characters of a string would pile up.
-                    if top.elem + 1 == alt.len() {
-                        s.pop();
-                        base = base.min(s.len());
-                    }
-                    if s.len() >= MAX_DEPTH {
-                        continue;
-                    }
-                    for alt in (0..self.rules[target].len()).rev() {
-                        let mut child = s.clone();
-                        child.push(Pos { rule: target, alt, elem: 0 });
-                        work.push((base, child));
-                    }
-                }
-            }
-        }
     }
 }
 
 impl GrammarState {
     /// Whether the current prefix is a complete, valid sentence of the grammar.
     pub fn can_finish(&self) -> bool {
-        self.states[self.now].stacks.iter().any(Vec::is_empty)
+        self.stacks.nodes[self.states[self.now].stacks].done
     }
 
     /// Whether no continuation is possible.
     pub fn is_dead(&self) -> bool {
         self.now == 0
+    }
+
+    /// Why no token can come next, when [`Self::allowed_tokens`] has none.
+    pub(crate) fn stuck(&self) -> &'static str {
+        if self.lost { TOO_AMBIGUOUS } else { NO_TOKEN }
     }
 
     /// Bitset of every byte accepted as the next byte.
@@ -255,7 +429,7 @@ impl GrammarState {
     }
 
     /// Which tokens can come next. End tokens can iff [`Self::can_finish`]. Call it always with the
-    /// same vocabulary: the masks are kept.
+    /// same vocabulary: the masks are kept. None can if it is not possible to know: see [`Self::stuck`].
     pub fn allowed_tokens(&mut self, vocab: &[Vec<u8>], is_end: impl Fn(u32) -> bool) -> &[bool] {
         if self.states[self.now].mask.is_none() {
             let finish = self.can_finish();
@@ -272,6 +446,9 @@ impl GrammarState {
                     at != 0
                 });
             }
+            if self.lost {
+                mask.fill(false);
+            }
             self.kept += mask.len();
             self.states[self.now].mask = Some(mask);
         }
@@ -287,56 +464,109 @@ impl GrammarState {
         if next[byte as usize] != 0 {
             return next[byte as usize] as usize;
         }
-        let (mut out, mut seen) = (Vec::new(), HashSet::new());
-        for stack in stacks.iter() {
-            if let Some(&top) = stack.last()
-                && let Elem::Byte(set) = self.grammar.rules[top.rule][top.alt][top.elem]
-                && set.contains(byte)
-            {
-                let mut stack = stack.clone();
-                stack.last_mut().expect("it has a top").elem += 1;
-                self.grammar.expand(stack, usize::MAX, &mut out, &mut seen);
-            }
-        }
-        let to = self.keep(out);
+        let tops = self.stacks.nodes[*stacks].tops.clone();
+        let of = |&(top, under): &(Pos, Set)| match self.grammar.shape.rules[top.rule][top.alt][top.elem] {
+            Elem::Byte(set) if set.contains(byte) => Some((Pos { elem: top.elem + 1, ..top }, under)),
+            _ => None,
+        };
+        let work = tops.iter().filter_map(of).collect();
+        let set = self.expand(work);
+        let to = self.keep(set);
         self.states[from].next[byte as usize] = to as u32;
         to
     }
 
+    /// The stacks with a byte on top, or empty, that come from being at each position with each set under it: what
+    /// ends is closed, and what comes next is opened. A rule opens once, with all that can follow it.
+    fn expand(&mut self, mut work: Vec<(Pos, Set)>) -> Set {
+        let shape = self.grammar.shape.clone();
+        let stacks = &mut self.stacks;
+        stacks.most = stacks.made() + MAX_MADE;
+        let (mut done, mut out) = (false, BTreeMap::new());
+        // What follows the rules of each group to open. In a cycle nothing is behind, so all of it is under each rule.
+        let mut opened: BTreeMap<usize, Set> = BTreeMap::new();
+        // Goes from a position through what can be empty. True if it gets to the end of the rule.
+        let mut read = |stacks: &mut Stacks, opened: &mut BTreeMap<usize, Set>, mut pos: Pos, under: Set| {
+            let alt = &shape.rules[pos.rule][pos.alt];
+            while let Some(elem) = alt.get(pos.elem) {
+                match elem {
+                    Elem::Byte(set) => {
+                        if !set.is_empty() {
+                            let all = out.entry(pos).or_insert(NONE);
+                            *all = stacks.union(*all, under);
+                        }
+                        return false;
+                    }
+                    Elem::Rule(target) => {
+                        pos.elem += 1;
+                        let group = shape.group[*target];
+                        // A rule with nothing left after this one is done: without closing it here, the characters of
+                        // a string would pile up.
+                        let behind = if pos.elem == alt.len() { under } else { stacks.push(pos, under) };
+                        let all = opened.entry(group).or_insert(NONE);
+                        *all = stacks.union(*all, behind);
+                        if !shape.empty[*target] {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        };
+        let mut seen = HashSet::new();
+        while let Some((pos, under)) = work.pop() {
+            if stacks.made() > stacks.most {
+                break;
+            }
+            if seen.insert((pos, under)) && read(stacks, &mut opened, pos, under) {
+                done |= stacks.nodes[under].done;
+                work.extend(stacks.nodes[under].tops.iter());
+            }
+        }
+        while let Some((group, under)) = opened.pop_first() {
+            for &rule in &shape.members[group] {
+                for alt in 0..shape.rules[rule].len() {
+                    // Who opened it has gone on already if it is empty.
+                    read(stacks, &mut opened, Pos { rule, alt, elem: 0 }, under);
+                }
+            }
+            // They open each other with the same behind.
+            opened.remove(&group);
+        }
+        if stacks.made() > stacks.most {
+            self.lost = true;
+            return NONE;
+        }
+        stacks.set(done, out.into_iter().filter(|&(_, under)| under != NONE).collect())
+    }
+
     /// The number of the state with these stacks.
-    fn keep(&mut self, mut stacks: Stacks) -> usize {
-        stacks.sort_unstable();
-        stacks.dedup();
+    fn keep(&mut self, stacks: Set) -> usize {
         if let Some(&id) = self.ids.get(&stacks) {
             return id;
         }
         let mut first = ByteSet::empty();
-        for top in stacks.iter().filter_map(|s| s.last()) {
-            if let Elem::Byte(set) = self.grammar.rules[top.rule][top.alt][top.elem] {
+        for (top, _) in self.stacks.nodes[stacks].tops.iter() {
+            if let Elem::Byte(set) = self.grammar.shape.rules[top.rule][top.alt][top.elem] {
                 first.union_with(set);
             }
         }
-        let positions: usize = stacks.iter().map(Vec::len).sum();
-        self.kept += 1200 + size_of::<Vec<Pos>>() * stacks.len() + size_of::<Pos>() * positions;
-        let stacks = Arc::new(stacks);
-        self.ids.insert(stacks.clone(), self.states.len());
+        self.kept += 1200;
+        self.ids.insert(stacks, self.states.len());
         self.states.push(State { stacks, first, next: Box::new([0; 256]), mask: None });
         self.states.len() - 1
     }
 
-    /// Forgets every state and goes to the one with these stacks.
-    fn restart(&mut self, stacks: Stacks) {
-        self.states.clear();
-        self.ids.clear();
-        self.kept = 0;
-        self.keep(Vec::new());
-        self.now = self.keep(stacks);
-    }
-
     /// Forgets the other states if they take too much. Numbers from before are not valid after it.
     fn trim(&mut self) {
-        if self.kept > MAX_KEPT {
-            self.restart(self.states[self.now].stacks.to_vec());
+        if self.kept + self.stacks.kept > MAX_KEPT {
+            let old = std::mem::replace(&mut self.stacks, Stacks::new());
+            let now = self.stacks.copy(&old, self.states[self.now].stacks, &mut HashMap::new());
+            self.states.clear();
+            self.ids.clear();
+            self.kept = 0;
+            self.keep(NONE);
+            self.now = self.keep(now);
         }
     }
 }
@@ -381,7 +611,7 @@ impl Builder {
     }
 
     fn finish(self) -> Grammar {
-        Grammar { rules: Arc::new(self.rules) }
+        Grammar { shape: Arc::new(Shape::new(self.rules)) }
     }
 
     fn literal(&self, s: &str) -> Alt {
@@ -958,77 +1188,6 @@ fn resolve_ref<'a>(root: &'a Json, ptr: &str) -> Option<&'a Json> {
 // GBNF parser
 // ---------------------------------------------------------------------------
 
-/// The rules of a cycle that starts again before reading anything and has more to read behind, which
-/// [`Grammar::expand`] would leave out. Without anything behind, one more turn adds no text. Only those that the root
-/// reaches count.
-fn left_recursion(rules: &[Rule]) -> Option<Vec<usize>> {
-    // Which rules take the empty text: those with an alternative where all of them do.
-    let alts: Vec<(usize, &Alt)> = rules.iter().enumerate().flat_map(|(id, rule)| rule.iter().map(move |alt| (id, alt))).collect();
-    let (mut empty, mut users) = (vec![false; rules.len()], vec![Vec::new(); rules.len()]);
-    let mut missing: Vec<usize> = alts.iter().map(|(_, alt)| alt.len()).collect();
-    for (i, (_, alt)) in alts.iter().enumerate() {
-        for elem in *alt {
-            if let Elem::Rule(target) = elem {
-                users[*target].push(i);
-            }
-        }
-    }
-    let mut work: Vec<usize> = (0..alts.len()).filter(|&i| missing[i] == 0).collect();
-    while let Some(i) = work.pop() {
-        if !std::mem::replace(&mut empty[alts[i].0], true) {
-            for &user in &users[alts[i].0] {
-                missing[user] -= 1;
-                work.extend((missing[user] == 0).then_some(user));
-            }
-        }
-    }
-    // What each rule can start with, and whether something is behind.
-    let (mut starts, mut from) = (vec![Vec::new(); rules.len()], vec![Vec::new(); rules.len()]);
-    for (id, alt) in alts {
-        for (i, elem) in alt.iter().enumerate() {
-            let Elem::Rule(target) = *elem else { break };
-            starts[id].push((target, i + 1 < alt.len()));
-            from[target].push(id);
-            if !empty[target] {
-                break;
-            }
-        }
-    }
-    // Kosaraju's components, without recursion because grammars come from outside.
-    let mut reached = vec![false; rules.len()];
-    let mut work = vec![0];
-    while let Some(id) = work.pop() {
-        if !std::mem::replace(&mut reached[id], true) {
-            work.extend(rules[id].iter().flatten().filter_map(|e| if let Elem::Rule(target) = e { Some(*target) } else { None }));
-        }
-    }
-    let (mut seen, mut order) = (vec![false; rules.len()], Vec::new());
-    for first in (0..rules.len()).filter(|&id| reached[id]) {
-        let mut work = vec![(first, false)];
-        while let Some((id, done)) = work.pop() {
-            if done {
-                order.push(id);
-            } else if !std::mem::replace(&mut seen[id], true) {
-                work.push((id, true));
-                work.extend(starts[id].iter().map(|&(target, _)| (target, false)));
-            }
-        }
-    }
-    let mut group = vec![usize::MAX; rules.len()];
-    for first in order.into_iter().rev() {
-        let mut work = vec![first];
-        while let Some(id) = work.pop() {
-            if reached[id] && group[id] == usize::MAX {
-                group[id] = first;
-                work.extend(&from[id]);
-            }
-        }
-    }
-    let within = |id: &usize| reached[*id] && starts[*id].iter().any(|&(target, more)| more && group[target] == group[*id]);
-    let bad = (0..rules.len()).find(within)?;
-    Some((0..rules.len()).filter(|&id| group[id] == group[bad]).collect())
-}
-
 struct GbnfParser<'a> {
     src: &'a [u8],
     pos: usize,
@@ -1072,7 +1231,8 @@ impl<'a> GbnfParser<'a> {
                 return Err(err(format!("undefined rule {name:?}")));
             }
         }
-        if let Some(cycle) = left_recursion(&self.builder.rules) {
+        let grammar = self.builder.finish();
+        if let Some(cycle) = grammar.shape.left_recursion() {
             // The others of the cycle are groups and repetitions.
             let name = cycle.iter().find_map(|id| defined.get(id)).map_or("root", String::as_str);
             return Err(err(format!(
@@ -1080,7 +1240,7 @@ impl<'a> GbnfParser<'a> {
                  as in r ::= \"b\" \"a\"* and not r ::= r \"a\" | \"b\""
             )));
         }
-        self.builder.finish().possible()
+        grammar.possible()
     }
 
     fn peek(&self) -> Option<u8> {
@@ -1393,8 +1553,7 @@ mod tests {
     /// Whatever grammar is taken, it takes the texts that its rules make, and no others.
     #[test]
     fn small_grammars_take_all_their_texts() {
-        // Longer ones of grammars this ambiguous go over `MAX_STACKS`.
-        const LONG: usize = 3;
+        const LONG: usize = 6;
         let texts: Vec<String> = (0..=LONG).flat_map(|n| (0..1 << n).map(move |k| (0..n).map(|i| if k >> i & 1 == 0 { 'a' } else { 'b' }).collect())).collect();
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
         let mut random = |n: u64| {
@@ -1423,10 +1582,10 @@ mod tests {
             };
             taken += 1;
             // The texts of each rule, from those of the others until nothing is new.
-            let mut made = vec![HashSet::<String>::new(); g.rules.len()];
+            let mut made = vec![HashSet::<String>::new(); g.shape.rules.len()];
             loop {
                 let before: usize = made.iter().map(HashSet::len).sum();
-                for (id, rule) in g.rules.iter().enumerate() {
+                for (id, rule) in g.shape.rules.iter().enumerate() {
                     for alt in rule {
                         let mut all = HashSet::from([String::new()]);
                         for elem in alt {
@@ -1446,8 +1605,43 @@ mod tests {
             for text in &texts {
                 assert_eq!(matches(&g, text), made[0].contains(text), "{text:?} in\n{src}");
             }
+            // The same when it forgets what it had at each byte.
+            for text in texts.iter().filter(|text| text.len() == LONG) {
+                let mut st = g.state();
+                for i in 0..LONG {
+                    st.kept = MAX_KEPT;
+                    st.advance(&text.as_bytes()[i..=i]);
+                    assert_eq!(st.can_finish(), made[0].contains(&text[..=i]), "{text:?} in\n{src}");
+                }
+            }
         }
         assert!(taken > 500 && refused > 500, "{taken} taken, {refused} refused");
+    }
+
+    #[test]
+    fn ambiguous_grammars() {
+        // Each text can be read in more ways than there could be one by one.
+        for src in [
+            "root ::= y? \"a\" | \"b\" \"b\" | y\nx ::= y? y* root |\ny ::= \"a\" \"a\"* | \"a\" root? x?",
+            r#"root ::= "a" root root | "a" root | "a""#,
+            r#"root ::= ("a"* "a"*)* "b"?"#,
+        ] {
+            let g = Grammar::gbnf(src).unwrap();
+            assert!(matches(&g, &"a".repeat(300)), "{src}");
+            assert!(!matches(&g, &format!("{}c", "a".repeat(300))), "{src}");
+        }
+        // Past the limit it says so, and does not end the text as if it were complete.
+        let mut st = Grammar::gbnf(r#"root ::= "a" root root | "a" root | "a""#).unwrap().state();
+        st.advance("a".repeat(900).as_bytes());
+        assert!(st.can_finish());
+        st.advance("a".repeat(200).as_bytes());
+        assert!(!st.can_finish());
+        assert_eq!(st.allowed_tokens(&[b"a".to_vec(), Vec::new()], |id| id == 1), [false, false]);
+        assert_eq!(st.stuck(), TOO_AMBIGUOUS);
+        // Before any text, without running out of stack.
+        let chain: String = (0..50_000).map(|i| format!("r{i} ::= r{} \"a\" | r{} | \"b\"\n", i + 1, i + 1)).collect();
+        let why = Grammar::gbnf(&format!("root ::= r0\n{chain}r50000 ::= \"c\"\n")).unwrap_err().to_string();
+        assert!(why.contains(TOO_AMBIGUOUS), "{why}");
     }
 
     #[test]
