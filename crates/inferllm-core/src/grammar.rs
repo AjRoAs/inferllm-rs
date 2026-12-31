@@ -958,6 +958,77 @@ fn resolve_ref<'a>(root: &'a Json, ptr: &str) -> Option<&'a Json> {
 // GBNF parser
 // ---------------------------------------------------------------------------
 
+/// The rules of a cycle that starts again before reading anything and has more to read behind, which
+/// [`Grammar::expand`] would leave out. Without anything behind, one more turn adds no text. Only those that the root
+/// reaches count.
+fn left_recursion(rules: &[Rule]) -> Option<Vec<usize>> {
+    // Which rules take the empty text: those with an alternative where all of them do.
+    let alts: Vec<(usize, &Alt)> = rules.iter().enumerate().flat_map(|(id, rule)| rule.iter().map(move |alt| (id, alt))).collect();
+    let (mut empty, mut users) = (vec![false; rules.len()], vec![Vec::new(); rules.len()]);
+    let mut missing: Vec<usize> = alts.iter().map(|(_, alt)| alt.len()).collect();
+    for (i, (_, alt)) in alts.iter().enumerate() {
+        for elem in *alt {
+            if let Elem::Rule(target) = elem {
+                users[*target].push(i);
+            }
+        }
+    }
+    let mut work: Vec<usize> = (0..alts.len()).filter(|&i| missing[i] == 0).collect();
+    while let Some(i) = work.pop() {
+        if !std::mem::replace(&mut empty[alts[i].0], true) {
+            for &user in &users[alts[i].0] {
+                missing[user] -= 1;
+                work.extend((missing[user] == 0).then_some(user));
+            }
+        }
+    }
+    // What each rule can start with, and whether something is behind.
+    let (mut starts, mut from) = (vec![Vec::new(); rules.len()], vec![Vec::new(); rules.len()]);
+    for (id, alt) in alts {
+        for (i, elem) in alt.iter().enumerate() {
+            let Elem::Rule(target) = *elem else { break };
+            starts[id].push((target, i + 1 < alt.len()));
+            from[target].push(id);
+            if !empty[target] {
+                break;
+            }
+        }
+    }
+    // Kosaraju's components, without recursion because grammars come from outside.
+    let mut reached = vec![false; rules.len()];
+    let mut work = vec![0];
+    while let Some(id) = work.pop() {
+        if !std::mem::replace(&mut reached[id], true) {
+            work.extend(rules[id].iter().flatten().filter_map(|e| if let Elem::Rule(target) = e { Some(*target) } else { None }));
+        }
+    }
+    let (mut seen, mut order) = (vec![false; rules.len()], Vec::new());
+    for first in (0..rules.len()).filter(|&id| reached[id]) {
+        let mut work = vec![(first, false)];
+        while let Some((id, done)) = work.pop() {
+            if done {
+                order.push(id);
+            } else if !std::mem::replace(&mut seen[id], true) {
+                work.push((id, true));
+                work.extend(starts[id].iter().map(|&(target, _)| (target, false)));
+            }
+        }
+    }
+    let mut group = vec![usize::MAX; rules.len()];
+    for first in order.into_iter().rev() {
+        let mut work = vec![first];
+        while let Some(id) = work.pop() {
+            if reached[id] && group[id] == usize::MAX {
+                group[id] = first;
+                work.extend(&from[id]);
+            }
+        }
+    }
+    let within = |id: &usize| reached[*id] && starts[*id].iter().any(|&(target, more)| more && group[target] == group[*id]);
+    let bad = (0..rules.len()).find(within)?;
+    Some((0..rules.len()).filter(|&id| group[id] == group[bad]).collect())
+}
+
 struct GbnfParser<'a> {
     src: &'a [u8],
     pos: usize,
@@ -1000,6 +1071,14 @@ impl<'a> GbnfParser<'a> {
             if self.builder.rules[id].is_empty() && !defined.contains_key(&id) {
                 return Err(err(format!("undefined rule {name:?}")));
             }
+        }
+        if let Some(cycle) = left_recursion(&self.builder.rules) {
+            // The others of the cycle are groups and repetitions.
+            let name = cycle.iter().find_map(|id| defined.get(id)).map_or("root", String::as_str);
+            return Err(err(format!(
+                "rule {name:?} can start with itself (left recursion): write what repeats after it, \
+                 as in r ::= \"b\" \"a\"* and not r ::= r \"a\" | \"b\""
+            )));
         }
         self.builder.finish().possible()
     }
@@ -1276,6 +1355,99 @@ mod tests {
         assert!(matches(&g, &format!(r#"{{"{long}": ["{long}", "{long}"]}}"#)));
         assert!(matches(&g, &format!(r#"{{"a": [{}1]}}"#, "1, ".repeat(5000))));
         assert!(matches(&g, &format!(r#"{{"a": {}1{}}}"#, "[".repeat(30), "]".repeat(30))));
+    }
+
+    #[test]
+    fn left_recursion_is_refused() {
+        for (src, name) in [
+            (r#"root ::= root "a" | "b""#, "root"),
+            ("root ::= \"x\" list\nlist ::= list \",\" [0-9] | [0-9]", "list"),
+            // Through others, a group, what may be empty and a repetition.
+            ("root ::= y \"z\"\ny ::= root | \"b\"", "root"),
+            (r#"root ::= (root "a" | "b")"#, "root"),
+            (r#"root ::= "c"? root "a" | "b""#, "root"),
+            (r#"root ::= (root "a")* "b""#, "root"),
+            // One more turn could read more, although it can also read nothing.
+            (r#"root ::= root "a"? | "b""#, "root"),
+        ] {
+            let why = Grammar::gbnf(src).unwrap_err().to_string();
+            assert!(why.contains(&format!("{name:?} can start with itself")), "{src}: {why}");
+        }
+        for (src, text) in [
+            // Recursion elsewhere, turns that add nothing, and a rule that nobody uses.
+            (r#"root ::= "a" root | "b""#, "aab"),
+            (r#"root ::= "(" root ")" root | "" "#, "(())()"),
+            (r#"root ::= root | "b""#, "b"),
+            (r#"root ::= (("a"?)* "c"?)* "b""#, "aacab"),
+            ("root ::= \"b\"\nother ::= other \"a\" | \"b\"", "b"),
+        ] {
+            assert!(matches(&Grammar::gbnf(src).unwrap(), text), "{src}");
+        }
+        // A long chain takes no time and no stack.
+        let mut chain: String = (0..50_000).map(|i| format!("r{i} ::= r{} \"a\"? | \"b\"\n", i + 1)).collect();
+        chain += "r50000 ::= \"c\"\n";
+        assert!(Grammar::gbnf(&format!("root ::= \"x\" r0\n{chain}")).is_ok());
+        assert!(Grammar::gbnf(&format!("root ::= \"x\" r0\n{}", chain.replace("\"c\"", "r0 \"c\""))).is_err());
+    }
+
+    /// Whatever grammar is taken, it takes the texts that its rules make, and no others.
+    #[test]
+    fn small_grammars_take_all_their_texts() {
+        // Longer ones of grammars this ambiguous go over `MAX_STACKS`.
+        const LONG: usize = 3;
+        let texts: Vec<String> = (0..=LONG).flat_map(|n| (0..1 << n).map(move |k| (0..n).map(|i| if k >> i & 1 == 0 { 'a' } else { 'b' }).collect())).collect();
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) % n
+        };
+        let (mut taken, mut refused) = (0, 0);
+        for _ in 0..3000 {
+            let mut src = String::new();
+            for name in ["root", "x", "y"] {
+                let alts: Vec<String> = (0..1 + random(3)).map(|_| {
+                    let items = random(4);
+                    let item = |_| format!("{}{}", ["\"a\"", "\"b\"", "root", "x", "y"][random(5) as usize], ["", "", "", "?", "*"][random(5) as usize]);
+                    (0..items).map(item).collect::<Vec<_>>().join(" ")
+                }).collect();
+                src += &format!("{name} ::= {}\n", alts.join(" | "));
+            }
+            let g = match Grammar::gbnf(&src) {
+                Ok(g) => g,
+                Err(e) => {
+                    refused += usize::from(e.to_string().contains("itself"));
+                    continue;
+                }
+            };
+            taken += 1;
+            // The texts of each rule, from those of the others until nothing is new.
+            let mut made = vec![HashSet::<String>::new(); g.rules.len()];
+            loop {
+                let before: usize = made.iter().map(HashSet::len).sum();
+                for (id, rule) in g.rules.iter().enumerate() {
+                    for alt in rule {
+                        let mut all = HashSet::from([String::new()]);
+                        for elem in alt {
+                            let next: HashSet<String> = match elem {
+                                Elem::Byte(set) => ["a", "b"].iter().filter(|c| set.contains(c.as_bytes()[0])).map(|c| c.to_string()).collect(),
+                                Elem::Rule(target) => made[*target].clone(),
+                            };
+                            all = all.iter().flat_map(|a| next.iter().map(move |b| format!("{a}{b}"))).filter(|t| t.len() <= LONG).collect();
+                        }
+                        made[id].extend(all);
+                    }
+                }
+                if made.iter().map(HashSet::len).sum::<usize>() == before {
+                    break;
+                }
+            }
+            for text in &texts {
+                assert_eq!(matches(&g, text), made[0].contains(text), "{text:?} in\n{src}");
+            }
+        }
+        assert!(taken > 500 && refused > 500, "{taken} taken, {refused} refused");
     }
 
     #[test]

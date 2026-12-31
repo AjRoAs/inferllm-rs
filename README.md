@@ -108,7 +108,8 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 - **Qwen3.5 no puede volver atrás a cualquier posición:** su atención lineal guarda un resumen, no cada una. Vuelve a los puntos que guardó `Session::keep`, y `chat` y el servidor guardan uno al final de cada mensaje del usuario ([cuáles y cuánto ocupan](docs/API.md#caché-de-los-modelos-recurrentes)). Sus capas que adivinan varios tokens (`mtp`) no se usan, y GPTQ y AWQ no lo admiten.
 - **Dory 2.0** y Mamba, igual. Dory no se reparte entre dispositivos, `gptq` y `awq` no lo admiten, y solo funciona con una caché por vuelta (`recurrent_kv_cache_mode = per_loop`).
 - **Gemma 2 y 3 27B** tienen otra escala de atención, puesta según llama.cpp, pero no se han probado.
-- **Gramáticas GBNF con recursión por la izquierda** (`root ::= root "a" | "b"`): se ignoran las alternativas que la usan. Solo es un error si no queda ninguna.
+- **Gramáticas GBNF con recursión por la izquierda** (`root ::= root "a" | "b"`): son un error, como en llama.cpp. Escríbelas con una repetición: `root ::= "b" "a"*`.
+- **Gramáticas muy ambiguas:** se siguen 512 lecturas a la vez y 128 reglas anidadas. Lo que pasa de ahí se descarta sin aviso, y algún texto válido puede no salir.
 - **NTK** solo está comprobado contra las frecuencias de transformers: llama.cpp no lo tiene.
 - **Jinja:** faltan `include`, `call`, herencia y bucles recursivos. `| safe` no escapa el texto que se le suma, como sí hace Jinja2.
 - De Hugging Face, lo que no se reconoce es un error al abrir, no un texto malo: otros tipos de modelo o de RoPE, ventanas de atención, otro pre-tokenizador, bitsandbytes de 8 bits o tensores de más.
