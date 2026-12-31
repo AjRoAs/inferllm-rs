@@ -1487,22 +1487,6 @@ impl Model {
         self.head(&last).reshape(&[self.vocabulary()])
     }
 
-    /// Runs `tokens` after the ones already in `s` and returns the logits `[tokens.len(), vocab]`
-    /// after every token (for speculative decoding verification).
-    pub fn forward_all(&self, tokens: &[u32], s: &mut Session) -> Tensor {
-        assert!(!tokens.is_empty(), "no tokens to run");
-        let end = s.len() + tokens.len();
-        let mut out = Vec::new();
-        for part in tokens.chunks(BATCH) {
-            let wanted: Vec<u32> = (0..part.len() as u32).collect();
-            let x = self
-                .layers(self.embed(part), None, &mut [(part.len(), s)], end, None, &wanted)
-                .expect("wanted rows");
-            out.push(self.head(&x));
-        }
-        joined(out, 0)
-    }
-
     /// Runs the tokens of several sequences at once, each after the ones already in its cache, and
     /// returns the logits `[wanted, vocabulary]` after the token of each one of `next` and then after
     /// the last token of every part that wants them, or `None` if none does.

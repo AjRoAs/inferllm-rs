@@ -1,13 +1,12 @@
-//! Speculative decoding tests: at `temperature == 0`, output must be bit-for-bit identical to
-//! standard generation regardless of lookahead or draft model disagreement.
+//! With a draft model, right or wrong, the texts are those without it.
 
 mod small;
 
 use forja::io;
-use forja::{Device, Rng, Setup, Tensor};
+use forja::{Device, Rng, Tensor};
 use inferllm_rs::batch::{Batch, Event, Request, can_draft};
 use inferllm_rs::grammar::Grammar;
-use inferllm_rs::{Sampler, Source, generate, generate_speculative};
+use inferllm_rs::{Sampler, Source};
 use serde_json::json;
 use small::{Dir, setup, write};
 use std::collections::BTreeMap;
@@ -71,148 +70,6 @@ fn write_draft(dir: &Dir, seed: u64) {
         "model": {"type": "BPE", "vocab": vocab, "merges": ["h e", ["he", "l"]]},
     });
     std::fs::write(dir.0.join("tokenizer.json"), tokenizer.to_string()).unwrap();
-}
-
-#[test]
-fn greedy_speculative_matches_standard_generation_exactly() {
-    let target_dir = Dir::new("spec-target");
-    write(&target_dir, 2);
-    let draft_dir = Dir::new("spec-draft");
-    write_draft(&draft_dir, 42);
-
-    let cfg = setup();
-    let target_src = Source::open(&target_dir.0, &cfg).unwrap();
-    let target = target_src.load().unwrap();
-    let tokenizer = target_src.tokenizer().unwrap();
-    let draft = Source::open(&draft_dir.0, &cfg).unwrap().load().unwrap();
-
-    let prompts = ["hello", "the end, hello there", "42", "a b c d e f"];
-    for prompt_text in prompts {
-        let prompt = tokenizer.encode(prompt_text, true);
-        for max in [1, 7, 32] {
-            let mut base_sampler = Sampler::greedy();
-            let mut base_session = target.session(None);
-            let want = generate(
-                &target,
-                &mut base_session,
-                &tokenizer,
-                &mut base_sampler,
-                &prompt,
-                max,
-                |_| {},
-            );
-
-            // 1. Self-draft (draft == target): 100% acceptance and far fewer target steps.
-            for lookahead in [1, 4, 8] {
-                let mut t_sess = target.session(None);
-                let mut d_sess = target.session(None);
-                let mut s = Sampler::greedy();
-                let mut streamed = Vec::new();
-                let (got, stats) = generate_speculative(
-                    &target,
-                    &mut t_sess,
-                    &target,
-                    &mut d_sess,
-                    &tokenizer,
-                    &mut s,
-                    &prompt,
-                    max,
-                    lookahead,
-                    |id| streamed.push(id),
-                )
-                .unwrap();
-                assert_eq!(got, want, "self-draft mismatch ({prompt_text:?}, max={max}, k={lookahead})");
-                assert_eq!(streamed, want);
-                assert_eq!(stats.tokens, want.len());
-                assert_eq!(stats.accepted, stats.drafted, "self-draft must accept every draft token");
-                if want.len() >= 10 && lookahead == 4 {
-                    assert!(
-                        stats.target_steps < want.len(),
-                        "expected fewer target steps than tokens ({} vs {})",
-                        stats.target_steps,
-                        want.len()
-                    );
-                }
-            }
-
-            // 2. Different smaller 1-layer draft model: frequent rejections + KV cache rewinds,
-            // yet exact bit-for-bit identical output.
-            for lookahead in [1, 3, 6] {
-                let mut t_sess = target.session(None);
-                let mut d_sess = draft.session(None);
-                let mut s = Sampler::greedy();
-                let mut streamed = Vec::new();
-                let (got, stats) = generate_speculative(
-                    &target,
-                    &mut t_sess,
-                    &draft,
-                    &mut d_sess,
-                    &tokenizer,
-                    &mut s,
-                    &prompt,
-                    max,
-                    lookahead,
-                    |id| streamed.push(id),
-                )
-                .unwrap();
-                assert_eq!(got, want, "small-draft mismatch ({prompt_text:?}, max={max}, k={lookahead})");
-                assert_eq!(streamed, want);
-                assert_eq!(stats.tokens, want.len());
-            }
-        }
-    }
-}
-
-#[test]
-fn stochastic_speculative_and_validation() {
-    let target_dir = Dir::new("spec-stoch-t");
-    write(&target_dir, 2);
-    let draft_dir = Dir::new("spec-stoch-d");
-    write_draft(&draft_dir, 99);
-
-    let cfg = setup();
-    let target_src = Source::open(&target_dir.0, &cfg).unwrap();
-    let target = target_src.load().unwrap();
-    let tokenizer = target_src.tokenizer().unwrap();
-    let draft = Source::open(&draft_dir.0, &cfg).unwrap().load().unwrap();
-
-    let prompt = tokenizer.encode("hello world", true);
-    let mut s = Sampler::new(0.8, 20, 0.95, 0.05, 123);
-    let (out, stats) = generate_speculative(
-        &target,
-        &mut target.session(None),
-        &draft,
-        &mut draft.session(None),
-        &tokenizer,
-        &mut s,
-        &prompt,
-        24,
-        4,
-        |_| {},
-    )
-    .unwrap();
-    assert!(!out.is_empty() && out.len() <= 24);
-    assert_eq!(stats.tokens, out.len());
-    assert!(out.iter().all(|&id| !tokenizer.is_end(id)));
-
-    // Models that cannot rewind (Mamba) must be refused cleanly.
-    let mamba_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/small-mamba");
-    let mamba_src = Source::open(mamba_dir, &Setup::new(&Device::cpu())).unwrap();
-    let mamba = mamba_src.load().unwrap();
-    let mamba_tok = mamba_src.tokenizer().unwrap();
-    let err = generate_speculative(
-        &mamba,
-        &mut mamba.session(None),
-        &mamba,
-        &mut mamba.session(None),
-        &mamba_tok,
-        &mut Sampler::greedy(),
-        &[1, 2, 3],
-        8,
-        4,
-        |_| {},
-    );
-    assert!(err.is_err());
 }
 
 /// Texts of all lengths in fewer slots, with every kind of sampler, are the same with a draft model as without it.
@@ -299,4 +156,43 @@ fn a_batch_with_a_draft_writes_the_same() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/small-qwen3moe");
     let other = Source::open(dir, &setup()).unwrap().tokenizer().unwrap();
     assert!(can_draft((&target, &tokenizer), (&draft, &other)).is_err());
+}
+
+/// `generate --draft` writes what `generate` writes, with everything that chooses the tokens.
+#[test]
+fn the_command_writes_the_same_with_a_draft() {
+    let (target, small) = (Dir::new("command-target"), Dir::new("command-draft"));
+    write(&target, 2);
+    write_draft(&small, 7);
+    let device = std::env::var("FORJA_TEST_DEVICE").unwrap_or("cpu".into());
+    let prompt = "hello there, ".repeat(35);
+    let run = |more: &[&str]| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_inferllm-rs"));
+        command.args(["generate", "--device", &device, "-p", &prompt, "--ids", "-m"]).arg(&target.0).args(more);
+        let out = command.output().unwrap();
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{more:?}: {log}");
+        let ids = log.lines().find(|l| l.starts_with("generated ids")).unwrap().to_string();
+        (out.stdout, ids, log)
+    };
+    let drafts = [&target, &small].map(|d| d.0.to_str().unwrap());
+    let greedy = ["--temp", "0"];
+    let all: [&[&str]; 6] = [
+        &greedy,
+        &["--temp", "0.8", "--seed", "3"],
+        &["--temp", "0", "--grammar", "root ::= [a-c]+ \"x\"? [0-9]*"],
+        &["--temp", "0.7", "--seed", "4", "--repeat-penalty", "1.3", "--repeat-last-n", "64"],
+        &["--temp", "0.9", "--seed", "5", "--mirostat", "2"],
+        &["--temp", "0.9", "--seed", "6", "--dry-multiplier", "0.8", "--xtc-probability", "0.5"],
+    ];
+    for options in all {
+        let want = run(&[options, &["-n", "60"]].concat());
+        for draft in drafts {
+            let got = run(&[options, &["-n", "60", "--draft", draft, "--draft-p-min", "0.01"]].concat());
+            assert!((&got.0, &got.1) == (&want.0, &want.1), "{options:?} with {draft}: {} for {}", got.1, want.1);
+            assert!(got.2.contains("speculative: "), "{}", got.2);
+        }
+    }
+    let none = [&greedy[..], &["-n", "0"]].concat();
+    assert_eq!(run(&[&none[..], &["--draft", drafts[1]]].concat()).0, run(&none).0);
 }

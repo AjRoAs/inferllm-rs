@@ -116,7 +116,7 @@ const OPTIONS: &[Opt] = &[
     flag(&["--ids"], &["generate"]),
     with(&["--draft", "-md", "--model-draft"], &["generate", "serve"]),
     with(&["--draft-tokens", "--draft-max", "--draft-n"], &["generate", "serve"]),
-    with(&["--draft-p-min"], &["serve"]),
+    with(&["--draft-p-min"], &["generate", "serve"]),
     with(&["--rope-scaling"], TEXT),
     with(&["--rope-scale"], TEXT),
     with(&["--rope-orig-ctx", "--yarn-orig-ctx"], TEXT),

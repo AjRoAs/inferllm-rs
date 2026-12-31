@@ -305,10 +305,10 @@ Hay `--parallel` huecos, y cada uno recuerda lo último que leyó. Cuando otra p
 
 ## Modelo borrador
 
-Con `serve -m GRANDE --draft PEQUEÑO`, el pequeño adelanta hasta `--draft-tokens` tokens de cada texto que se está escribiendo, y el grande los lee todos en el mismo paso. Un adelanto vale si coincide con el token que el grande saca de sus propias probabilidades.
+Con `serve -m GRANDE --draft PEQUEÑO`, y lo mismo en `generate`, el pequeño adelanta hasta `--draft-tokens` tokens de cada texto que se está escribiendo, y el grande los lee todos en el mismo paso. Un adelanto vale si coincide con el token que el grande saca de sus propias probabilidades.
 
 - **El texto es el mismo que sin él,** con cualquier muestreo, gramática, herramienta o adaptador. Un paso con más filas puede redondear distinto la última cifra en algún dispositivo, y eso cambiaría un token muy de vez en cuando.
-- **Compensa si acierta mucho y es mucho más pequeño.** `/metrics` dice cuántos tokens adelanta y cuántos valen. Si fallan muchos, sube `--draft-p-min` o baja `--draft-tokens`. Con varios textos a la vez ahorra menos.
+- **Compensa si acierta mucho y es mucho más pequeño.** `/metrics`, o `generate` al acabar, dice cuántos tokens adelanta y cuántos valen. Si fallan muchos, sube `--draft-p-min` o baja `--draft-tokens`. Con varios textos a la vez ahorra menos.
 - **Los dos modelos deben tener los mismos tokens,** salvo hasta 128 al final. No va con modelos recurrentes. Lo contrario es un error al cargar.
 - **Es del modelo de `-m`:** los que se cargan después van sin él.
 - Usa el mismo dispositivo, `--quant` y `--cache` que el grande. Relee la conversación si esta cambia de hueco.
