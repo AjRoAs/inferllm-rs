@@ -96,7 +96,6 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 | Estados recurrentes: punto de control también al acabar el sistema y las herramientas | | Los que hay están al final del último mensaje y cada 4096 tokens: otra conversación con el mismo sistema lo relee si es más corto. `/completion` solo tiene los de cada 4096 |
 | Reutilizar un trozo del medio del prompt | llama.cpp (`n_cache_reuse`) | No sirve con estados recurrentes |
 | `grammar_triggers` con expresiones regulares (tipos 2 y 3) | llama.cpp | Hoy son un error. Hace falta un motor de búsqueda, como `regex-lite` |
-| Token de Hugging Face en el gestor de modelos | llama.cpp | |
 | Beam search, embeddings como prompt | vLLM | Al final: poco uso |
 | Embeddings, rerank y clasificación | llama.cpp, vLLM | Fase 6 |
 | `/v1/audio/*`, `/v1/realtime`, `/tts`, `/v1/images/generations` | según el motor | Fase 9 |

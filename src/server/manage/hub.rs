@@ -69,10 +69,6 @@ pub fn from_hub(text: &str, file: Option<&str>, token: Option<&str>, offline: bo
         return Err(format!("{text}: there is no quantization after the colon"));
     }
     let token = token.map(str::trim).filter(|token| !token.is_empty());
-    // It is written inside quotes for `curl`.
-    if token.is_some_and(|token| !token.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))) {
-        return Err("the token of Hugging Face has characters that no token has".into());
-    }
     let repo = repository(name).map_err(|e| e.1)?;
     let dir = folder()?.join(repo.replace('/', "--"));
     let path = |name: &str| dir.join(name);

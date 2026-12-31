@@ -368,10 +368,27 @@ fn start(curl: &mut Command, token: Option<&str>) -> Result<Child, String> {
     let Some(token) = token else {
         return curl.spawn().map_err(no_curl);
     };
+    // It is written inside quotes.
+    if !token.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)) {
+        return Err("the token of Hugging Face has characters that no token has".into());
+    }
     let mut child = curl.args(["--config", "-"]).stdin(Stdio::piped()).spawn().map_err(no_curl)?;
     // One that ends without reading says why by itself.
     let _ = child.stdin.take().map(|mut to| io::Write::write_fmt(&mut to, format_args!( "header = \"Authorization: Bearer {token}\"\n")));
     Ok(child)
+}
+
+/// What `curl` says when it fails, and what to do.
+fn refused(why: &[u8], token: Option<&str>) -> String {
+    let why = String::from_utf8_lossy(why).trim().to_string();
+    let more = match why.rsplit(' ').next() {
+        Some("429") => " (too many requests: wait some minutes)",
+        Some("401") if token.is_some() => " (there is no such repository, or the token is not valid)",
+        Some("403") if token.is_some() => " (accept the conditions of the repository in its page first)",
+        Some("401" | "403") => " (there is no such repository, or it asks for permission: see HF_TOKEN in docs/CLI.md)",
+        _ => "",
+    };
+    why + more
 }
 
 /// What the site answers, after its headers if `more` asks for them.
@@ -380,15 +397,7 @@ fn fetch(address: &str, more: &[&str], token: Option<&str>) -> Result<Vec<u8>, R
     curl.args(["--max-time", "30", "--max-filesize", "16M"]).args(more).arg(address);
     let out = start(&mut curl, token).and_then(|child| child.wait_with_output().map_err(no_curl)).map_err(gateway)?;
     if !out.status.success() {
-        let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let more = match why.rsplit(' ').next() {
-            Some("429") => " (too many requests: wait some minutes)",
-            Some("401") if token.is_some() => " (there is no such repository, or the token is not valid)",
-            Some("403") if token.is_some() => " (accept the conditions of the repository in its page first)",
-            Some("401" | "403") => " (there is no such repository, or it asks for permission: see HF_TOKEN in docs/CLI.md)",
-            _ => "",
-        };
-        return Err(gateway(why + more));
+        return Err(gateway(refused(&out.stderr, token)));
     }
     Ok(out.stdout)
 }
@@ -627,9 +636,9 @@ impl Download {
                     }
                 };
                 if !status.success() {
-                    let mut why = String::new();
-                    let _ = child.stderr.take().map(|mut e| io::Read::read_to_string(&mut e, &mut why));
-                    return Err(format!("{file}: {}", why.trim()));
+                    let mut why = Vec::new();
+                    let _ = child.stderr.take().map(|mut e| io::Read::read_to_end(&mut e, &mut why));
+                    return Err(format!("{file}: {}", refused(&why, self.token.as_deref())));
                 }
             }
             let mut start = [0; 4];
@@ -853,7 +862,8 @@ impl Host<'_> {
             }
             "/models/files" => {
                 let repo = repository(&text("repo")?.unwrap_or_default())?;
-                let files = remote_files(&repo, None)?;
+                let token = self.options.hub_token.as_deref();
+                let files = remote_files(&repo, token)?;
                 let one = |(file, parts): &Whole| {
                     let size: u64 = parts.iter().map(|(_, size)| size).sum();
                     json!({"file": file, "size": size, "parts": parts.len()})
@@ -862,7 +872,7 @@ impl Host<'_> {
                 let first = files.iter().map(|(file, _)| file).find(|file| !local(file).to_lowercase().contains("mmproj"));
                 let cache = self.options.cache.unwrap_or(DType::F32);
                 let range = format!("0-{}", HEADER - 1);
-                let start = first.map(|file| fetch(&format!("{SITE}/{repo}/resolve/main/{file}"), &["--range", &range], None));
+                let start = first.map(|file| fetch(&format!("{SITE}/{repo}/resolve/main/{file}"), &["--range", &range], token));
                 // Without it, only the size of the context is not known.
                 let start = start.and_then(Result::ok).unwrap_or_default();
                 let (each, problem) = look_inside(&start, cache);
@@ -872,7 +882,7 @@ impl Host<'_> {
                 let dir = self.directory()?.to_path_buf();
                 let repo = repository(&text("repo")?.unwrap_or_default())?;
                 let file = text("file")?.unwrap_or_default();
-                let Some((_, parts)) = remote_files(&repo, None)?.into_iter().find(|(name, _)| *name == file) else {
+                let Some((_, parts)) = remote_files(&repo, self.options.hub_token.as_deref())?.into_iter().find(|(name, _)| *name == file) else {
                     return Err(Refusal(404, format!("{repo} has no GGUF file {file:?}"), None));
                 };
                 self.download(repo, parts, dir)?;
@@ -986,7 +996,8 @@ impl Host<'_> {
             return conflict(format!("{MAX_DOWNLOADS} downloads at once are the most"));
         }
         let id = self.answers.fetch_add(1, Relaxed);
-        let one = Download { id, repo, parts, dir, token: None, stop: AtomicBool::new(false), error: Mutex::new(None) };
+        let token = self.options.hub_token.clone();
+        let one = Download { id, repo, parts, dir, token, stop: AtomicBool::new(false), error: Mutex::new(None) };
         let one = Arc::new(one);
         all.push(one.clone());
         let list = self.downloads.clone();

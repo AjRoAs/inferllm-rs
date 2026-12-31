@@ -83,7 +83,7 @@ Entre paréntesis, los otros nombres que valen.
 | `-m` (`--model`) | Archivo GGUF o directorio de Hugging Face |
 | `-hf` (`--hf-repo`, `-hfr`) | En vez de `-m`, un archivo GGUF por el nombre de su repositorio: `AUTOR/MODELO[:CUANTIZACIÓN]`. [Más](#modelos-de-hugging-face-por-su-nombre). No vale en `gptq` ni `awq` |
 | `-hff` (`--hf-file`) | Con `-hf`, un archivo concreto del repositorio |
-| `-hft` (`--hf-token`) | Con `-hf`, el token de Hugging Face. Mejor en `HF_TOKEN`: la línea de comandos la ven otros usuarios de la máquina |
+| `-hft` (`--hf-token`) | Con `-hf`, `-hfd` o `--models-dir`, el token de Hugging Face. Mejor en `HF_TOKEN`: la línea de comandos la ven otros usuarios de la máquina |
 | `--offline` | Con `-hf`, usa lo ya descargado sin conectarse |
 | `--device` (`-dev`) | `cpu`, `gpu:0`, `cuda:0`, `best`, `auto`, `cuda:0+cpu`, `20@cuda:0+cpu`. También `CUDA0`, `CUDA0,CUDA1`, `ROCm0` y `none` |
 | `-ngl` (`--gpu-layers`, `--n-gpu-layers`) | Capas en la GPU, como en llama.cpp, donde la salida cuenta como una. 0 y 1: todo en la CPU. Más de las que hay: todas y la salida, con la tabla de entrada en la CPU. 99 o más, `all`, `auto` o -1: todo en la GPU. Sin `--device`, en el mejor dispositivo |

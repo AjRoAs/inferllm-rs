@@ -65,6 +65,8 @@ pub struct Options {
     pub setup: Vec<String>,
     /// Where the models that clients can load are.
     pub models: Option<PathBuf>,
+    /// Of a user of Hugging Face, to download from the repositories that ask for permission.
+    pub hub_token: Option<String>,
     /// Whether `/` is a page to talk with the model.
     pub page: bool,
     /// Texts generated at once; the others wait.

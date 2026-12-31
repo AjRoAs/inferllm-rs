@@ -358,6 +358,12 @@ fn defaults(args: &Args, vars: Map<String, Json>) -> Result<Map<String, Json>, B
     Ok(out)
 }
 
+/// The token of a user of Hugging Face, if there is one.
+fn hub_token(args: &Args) -> Option<String> {
+    let token = args.get("-hft").map(str::to_string).or_else(|| std::env::var("HF_TOKEN").ok())?;
+    Some(token.trim().to_string()).filter(|token| !token.is_empty())
+}
+
 fn serve(
     args: &Args,
     cache: Option<DType>,
@@ -386,6 +392,7 @@ fn serve(
     let options = server::Options {
         setup: args.setup(|| forja::Device::best().id())?,
         models,
+        hub_token: hub_token(args),
         autoload: args.has("--models-autoload"),
         models_max: match args.number::<usize>("--models-max")? {
             Some(0) => return Err("--models-max must be from 1 on".into()),
@@ -463,8 +470,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("-m and -hf cannot go together".into());
     }
     let small = args.get("-hfd").map(str::to_string);
-    if from_hub.is_none() && (args.has("-hff") || small.is_none() && (args.has("-hft") || args.has("--offline"))) {
-        return Err("-hff, -hft and --offline are for the model of -hf".into());
+    let hub = from_hub.is_some() || small.is_some();
+    if from_hub.is_none() && args.has("-hff") || !hub && args.has("--offline") {
+        return Err("-hff and --offline are for the model of -hf".into());
+    }
+    if !hub && args.has("-hft") && !(args.command == "serve" && args.has("--models-dir")) {
+        return Err("-hft is for the model of -hf, or for --models-dir".into());
     }
     if small.is_some() && from_hub.is_none() && !args.has("-m") {
         return Err("-hfd is for the model of -m or -hf".into());
@@ -477,7 +488,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // As in llama.cpp, with -hfd the draft model is a file of its repository.
     for (name, file, option) in [(from_hub, "-hff", "-m"), (small, "--draft", "--draft")] {
         let Some(name) = name else { continue };
-        let token = args.get("-hft").map(str::to_string).or_else(|| std::env::var("HF_TOKEN").ok());
+        let token = hub_token(&args);
         let path = server::from_hub(&name, args.get(file), token.as_deref(), args.has("--offline"))?;
         args.set_model(option, path.into_os_string().into_string().map_err(|path| format!("{path:?} is not UTF-8"))?);
     }

@@ -227,6 +227,16 @@ fn calibrated_models_are_written_and_read_back() {
     }
 }
 
+/// A program that ends with the test.
+struct Running(std::process::Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// `-hf` downloads a model once, and goes on without connection. A script in place of `curl` is the site.
 #[cfg(unix)]
 #[test]
@@ -248,6 +258,7 @@ fn a_model_by_the_name_of_its_repository() {
 for a; do case $a in https://*) last=$a ;; esac; [ "$before" = --output ] && out=$a; before=$a; done
 echo "$last" >> "$SITE/asked"
 case " $* " in *" --config - "*) sent=$(cat) ;; esac
+case $last in */tree/*) [ -e "$SITE/listed" ] && sent='header = "Authorization: Bearer hf_good"' ;; esac
 [ -e "$SITE/closed" ] && [ "$sent" != 'header = "Authorization: Bearer hf_good"' ] &&
     { echo "curl: (22) The requested URL returned error: 401" >&2; exit 22; }
 [ -e "$SITE/down" ] && { echo "curl: (6) Could not resolve host" >&2; exit 6; }
@@ -312,6 +323,7 @@ esac
         (vec!["-hf", "small"], "is not a repository"),
         (vec!["-hf", "own/small-GGUF", "-m", "x"], "cannot go together"),
         (vec!["-m", "x", "--offline"], "are for the model of -hf"),
+        (vec!["-m", "x", "-hft", "y"], "or for --models-dir"),
     ] {
         let (ok, _, said, _) = run(&model);
         assert!(!ok && said.contains(why), "{model:?}: {said}");
@@ -344,6 +356,56 @@ esac
         let (ok, _, said) = bin(&line);
         assert!(!ok && said.contains(why), "{line:?}: {said}");
     }
+    // The manager of models of the server, with the token and without it.
+    std::fs::write(site.0.join("closed"), "").unwrap();
+    for token in [None, Some("hf_good")] {
+        let models = Dir::new("hub-models");
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_inferllm-rs"));
+        command.args(["serve", "--device", "cpu", "--port", &port.to_string(), "--models-dir"]).arg(&models.0);
+        command.env("SITE", &site.0).env("PATH", format!("{}:{}", site.0.display(), std::env::var("PATH").unwrap()));
+        command.env_remove("HF_TOKEN").envs(token.map(|token| ("HF_TOKEN", token)));
+        let _server = Running(command.stderr(std::process::Stdio::null()).spawn().unwrap());
+        let ask = |line: &str, body: &str| {
+            use std::io::{Read, Write};
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let mut to = loop {
+                match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(to) => break to,
+                    Err(e) => assert!(std::time::Instant::now() < end, "{e}"),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            let head = format!("Host: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close", body.len());
+            write!(to, "{line} HTTP/1.1\r\n{head}\r\n\r\n{body}").unwrap();
+            let mut said = String::new();
+            to.read_to_string(&mut said).unwrap();
+            said
+        };
+        let wanted = r#"{"repo": "own/small-GGUF", "file": "Q8/small-Q8_0.gguf"}"#;
+        let files = ask("POST /models/files", wanted);
+        let said = ask("POST /models/download", wanted);
+        if token.is_none() {
+            assert!(files.contains("see HF_TOKEN") && said.contains("see HF_TOKEN"), "{files}\n{said}");
+            // The site lists the files of those that ask for permission, and does not give them.
+            std::fs::write(site.0.join("listed"), "").unwrap();
+            ask("POST /models/download", wanted);
+        } else {
+            assert!(files.contains("\"token_bytes\":") && !files.contains("\"token_bytes\":null"), "{files}");
+        }
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let there = loop {
+            let all = ask("GET /models", "");
+            assert!(!all.contains("hf_good"));
+            if all.contains("see HF_TOKEN") || models.0.join("small-Q8_0.gguf").exists() {
+                break models.0.join("small-Q8_0.gguf").exists();
+            }
+            assert!(std::time::Instant::now() < end, "{all}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(there, token.is_some());
+    }
+    std::fs::remove_file(site.0.join("closed")).unwrap();
     std::fs::write(site.0.join("down"), "").unwrap();
     let down = run(&["-hf", "own/small-GGUF"]);
     assert_eq!((down.0, &down.1), (true, &want.1), "{}", down.2);
