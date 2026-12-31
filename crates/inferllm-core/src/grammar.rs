@@ -16,6 +16,10 @@ mod regex;
 
 /// The last character of Unicode.
 const LAST_CHAR: u32 = 0x10ffff;
+/// Elements that repetitions can add, because a few characters can ask for many.
+const MAX_SIZE: usize = 100_000;
+/// Groups of GBNF one inside another, as in llama.cpp.
+const MAX_GROUPS: usize = 256;
 /// Sets of stacks and unions of two that one byte can make before the grammar is refused.
 const MAX_MADE: usize = 20_000;
 /// Positions of the longest stack before the grammar is refused: [`Stacks`] goes down them by recursion.
@@ -69,7 +73,7 @@ impl ByteSet {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Elem {
     Byte(ByteSet),
     Rule(usize),
@@ -598,6 +602,8 @@ struct Builder {
     rules: Vec<Rule>,
     names: HashMap<String, usize>,
     next_id: usize,
+    /// Those of [`MAX_SIZE`].
+    size: usize,
 }
 
 impl Builder {
@@ -606,6 +612,7 @@ impl Builder {
             rules: Vec::new(),
             names: HashMap::new(),
             next_id: 0,
+            size: 0,
         }
     }
 
@@ -635,6 +642,44 @@ impl Builder {
 
     fn literal(&self, s: &str) -> Alt {
         s.as_bytes().iter().map(|&b| Elem::Byte(ByteSet::singleton(b))).collect()
+    }
+
+    fn grow(&mut self, by: usize) -> Result<()> {
+        self.size += by;
+        if self.size > MAX_SIZE { Err(err("too large")) } else { Ok(()) }
+    }
+
+    /// `one` from `min` to `max` times, or without end.
+    fn repeat(&mut self, mut one: Alt, min: usize, max: Option<usize>) -> Result<Alt> {
+        if one.is_empty() || max == Some(0) {
+            return Ok(Vec::new());
+        }
+        // The copies share a rule, so that repetitions of repetitions do not multiply.
+        if one.len() > 1 && max.unwrap_or(min + 1) > 1 {
+            let id = self.fresh("rep");
+            self.set(id, vec![one]);
+            one = vec![Elem::Rule(id)];
+        }
+        self.grow(min.max(max.unwrap_or(0)))?;
+        let mut out = one.repeat(min);
+        match max {
+            None => {
+                let more = self.fresh("star");
+                one.push(Elem::Rule(more));
+                self.set(more, vec![one, Vec::new()]);
+                out.push(Elem::Rule(more));
+            }
+            Some(max) => {
+                let mut rest = None;
+                for _ in min..max {
+                    let id = self.fresh("opt");
+                    self.set(id, vec![one.iter().copied().chain(rest).collect(), Vec::new()]);
+                    rest = Some(Elem::Rule(id));
+                }
+                out.extend(rest);
+            }
+        }
+        Ok(out)
     }
 
     /// One character of these ranges, in UTF-8.
@@ -1256,6 +1301,7 @@ struct GbnfParser<'a> {
     /// Its bytes.
     src: &'a [u8],
     pos: usize,
+    groups: usize,
     builder: Builder,
 }
 
@@ -1265,6 +1311,7 @@ impl<'a> GbnfParser<'a> {
             text: src,
             src: src.as_bytes(),
             pos: 0,
+            groups: 0,
             builder: Builder::new(),
         }
     }
@@ -1283,7 +1330,8 @@ impl<'a> GbnfParser<'a> {
             if !self.eat(b"::=") {
                 return Err(err(format!("expected '::=' after rule {name:?}")));
             }
-            let alts = self.parse_alts()?;
+            self.skip_ws_and_comments(true);
+            let alts = self.parse_alts(false)?;
             let id = self.builder.reserve(&name);
             defined.insert(id, name);
             self.builder.set(id, alts);
@@ -1376,70 +1424,93 @@ impl<'a> GbnfParser<'a> {
         self.src[p..].starts_with(b"::=")
     }
 
-    fn parse_alts(&mut self) -> Result<Rule> {
+    /// Inside a group (`nested`) the text goes on in the next line.
+    fn parse_alts(&mut self, nested: bool) -> Result<Rule> {
         let mut alts = Vec::new();
         loop {
-            alts.push(self.parse_seq()?);
-            self.skip_ws_and_comments(false);
-            if self.peek() == Some(b'|') {
-                self.pos += 1;
-                self.skip_ws_and_comments(true);
-            } else {
-                break;
+            alts.push(self.parse_seq(nested)?);
+            if !self.eat(b"|") {
+                return Ok(alts);
             }
+            self.skip_ws_and_comments(true);
         }
-        Ok(alts)
     }
 
-    fn parse_seq(&mut self) -> Result<Alt> {
+    fn parse_seq(&mut self, nested: bool) -> Result<Alt> {
         let mut seq = Vec::new();
         loop {
-            self.skip_ws_and_comments(false);
+            self.skip_ws_and_comments(nested);
             match self.peek() {
-                None | Some(b'\n' | b'|' | b')') => break,
-                _ if self.looks_like_rule_start() => break,
+                None | Some(b'\n' | b'|' | b')') => return Ok(seq),
+                _ if self.looks_like_rule_start() => return Ok(seq),
                 _ => {}
             }
-            let atom = self.parse_atom()?;
-            self.skip_ws_and_comments(false);
-            match self.peek() {
-                Some(b'*') => {
-                    self.pos += 1;
-                    let h = self.builder.fresh("star");
-                    let mut rep = atom.clone();
-                    rep.push(Elem::Rule(h));
-                    self.builder.set(h, vec![rep, vec![]]);
-                    seq.push(Elem::Rule(h));
-                }
-                Some(b'+') => {
-                    self.pos += 1;
-                    let h = self.builder.fresh("plus");
-                    let mut rep = atom.clone();
-                    rep.push(Elem::Rule(h));
-                    self.builder.set(h, vec![rep, atom]);
-                    seq.push(Elem::Rule(h));
-                }
-                Some(b'?') => {
-                    self.pos += 1;
-                    let h = self.builder.fresh("opt");
-                    self.builder.set(h, vec![atom, vec![]]);
-                    seq.push(Elem::Rule(h));
-                }
-                _ => seq.extend(atom),
+            let mut atom = self.parse_atom()?;
+            loop {
+                self.skip_ws_and_comments(nested);
+                let (min, max) = match self.peek() {
+                    Some(b'*') => (0, None),
+                    Some(b'+') => (1, None),
+                    Some(b'?') => (0, Some(1)),
+                    Some(b'{') => self.parse_times(nested)?,
+                    _ => break,
+                };
+                self.pos += 1;
+                atom = self.builder.repeat(atom, min, max)?;
             }
+            seq.extend(atom);
         }
-        Ok(seq)
+    }
+
+    /// `{2}`, `{2,}` or `{2,5}`, up to its `}`.
+    fn parse_times(&mut self, nested: bool) -> Result<(usize, Option<usize>)> {
+        self.pos += 1;
+        self.skip_ws_and_comments(nested);
+        let Some(min) = self.parse_number()? else { return Err(err(format!("expected a number at byte {}", self.pos))) };
+        self.skip_ws_and_comments(nested);
+        let mut max = Some(min);
+        if self.eat(b",") {
+            self.skip_ws_and_comments(nested);
+            max = self.parse_number()?;
+            self.skip_ws_and_comments(nested);
+        }
+        if self.peek() != Some(b'}') {
+            return Err(err(format!("expected '}}' at byte {}", self.pos)));
+        }
+        if max.is_some_and(|max| max < min) {
+            return Err(err(format!("the most of a repetition is under the least at byte {}", self.pos)));
+        }
+        Ok((min, max))
+    }
+
+    fn parse_number(&mut self) -> Result<Option<usize>> {
+        let digits = self.src[self.pos..].iter().take_while(|b| b.is_ascii_digit()).count();
+        let text = &self.text[self.pos..self.pos + digits];
+        self.pos += digits;
+        match text.parse() {
+            _ if digits == 0 => Ok(None),
+            Ok(n) if n <= MAX_SIZE => Ok(Some(n)),
+            _ => Err(err(format!("too many repetitions: {text}"))),
+        }
     }
 
     fn parse_atom(&mut self) -> Result<Alt> {
         match self.peek() {
             Some(b'"') => self.parse_literal(),
             Some(b'[') => self.parse_char_class(),
+            Some(b'.') => {
+                self.pos += 1;
+                Ok(self.builder.chars(&[(0, LAST_CHAR)]))
+            }
+            Some(b'<' | b'!') => Err(err(format!("tokens (<...>) are not supported, at byte {}", self.pos))),
             Some(b'(') => {
                 self.pos += 1;
-                self.skip_ws_and_comments(true);
-                let alts = self.parse_alts()?;
-                self.skip_ws_and_comments(true);
+                self.groups += 1;
+                if self.groups > MAX_GROUPS {
+                    return Err(err(format!("too many groups one inside another at byte {}", self.pos)));
+                }
+                let alts = self.parse_alts(true)?;
+                self.groups -= 1;
                 if self.peek() != Some(b')') {
                     return Err(err(format!("expected ')' at byte {}", self.pos)));
                 }
@@ -1546,6 +1617,35 @@ mod tests {
         assert!(Grammar::gbnf("root ::= root \"a\" | root \"b\"").is_err());
         assert!(Grammar::gbnf("root ::= a\na ::= root").is_err());
         assert!(Grammar::json_schema(&json!({"enum": []})).is_err());
+    }
+
+    #[test]
+    fn gbnf_repetitions_lines_and_any_character() {
+        for (src, yes, no) in [
+            (r#"root ::= "a"{3}"#, vec!["aaa"], vec!["aa", "aaaa"]),
+            (r#"root ::= "ab"{1,3} "c""#, vec!["abc", "abababc"], vec!["c", "ababababc", "abbc"]),
+            (r#"root ::= [ab]{ 2 , }"#, vec!["ab", "babab"], vec!["", "a"]),
+            (r#"root ::= "a"{0} "b"{0,2}"#, vec!["", "b", "bb"], vec!["a", "bbb"]),
+            // One after another repeats all that was before.
+            (r#"root ::= "a"{2}*"#, vec!["", "aa", "aaaa"], vec!["a", "aaa"]),
+            (r#"root ::= "a"+?"#, vec!["", "a", "aa"], vec!["b"]),
+            (r#"root ::= ("a" | "b"{2}){2}"#, vec!["aa", "abb", "bbbb"], vec!["ab", "a"]),
+            ("root ::= .{2}", vec!["ñ\n", "€😀"], vec!["a", "abc"]),
+            ("root ::=\r\n  \"a\" (\n  \"b\" # one\n  | x\n  \"d\"\n  *\n)? \"e\"\nx ::= \"c\"", vec!["ae", "abe", "acdde"], vec!["abde", "a"]),
+        ] {
+            let g = Grammar::gbnf(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+            assert!(yes.iter().all(|text| matches(&g, text)), "{src}");
+            assert!(no.iter().all(|text| !matches(&g, text)), "{src}");
+        }
+        for (src, why) in [
+            (r#"root ::= "a"{"#, "a number"), (r#"root ::= "a"{,2}"#, "a number"), (r#"root ::= "a"{2"#, "'}'"), (r#"root ::= "a"{3,2}"#, "under the least"),
+            (r#"root ::= "a"{99999999999999999999}"#, "too many"), (r#"root ::= ("a"{90000} "b"){90000}"#, "too large"), ("root ::= <think>", "tokens"),
+            (r#"root ::= *"#, "unexpected"), ("root ::= \"a\"\n*", "rule name"), (r#"root ::= root{2} "a" | "b""#, "itself"),
+        ] {
+            let got = Grammar::gbnf(src).unwrap_err().to_string();
+            assert!(got.contains(why), "{src}: {got}");
+        }
+        assert!(Grammar::gbnf(&format!("root ::= {}", "(".repeat(100_000))).unwrap_err().to_string().contains("too many groups"));
     }
 
     /// Texts and classes are of characters, as in llama.cpp, and not of bytes.

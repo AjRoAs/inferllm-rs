@@ -3,13 +3,11 @@
 //! What it takes is what Python, Rust and JavaScript read alike. `\d`, `\w` and `\s` are of ASCII. The rest is an
 //! error, because reading it another way would give another text.
 
-use super::{Alt, Builder, Elem, Grammar, LAST_CHAR, err};
+use super::{Alt, Builder, Elem, Grammar, LAST_CHAR, MAX_SIZE, err};
 use forja::Result;
 
 /// Groups one inside another. Each can keep two rules open, and those of a text are limited: [`super::MAX_DEPTH`].
 const MAX_GROUPS: usize = 50;
-/// Elements of all the rules, because a few characters can ask for many repetitions.
-const MAX_SIZE: usize = 100_000;
 
 enum Node {
     /// One character of these ranges.
@@ -34,11 +32,11 @@ pub(super) fn parse(src: &str) -> Result<Grammar> {
     if parser.pos < parser.src.len() {
         return parser.fail("')' without its '('");
     }
-    let mut lower = Lower { builder: Builder::new(), size: 0 };
-    let root = lower.builder.reserve("root");
-    let body = lower.node(&node, true, true)?;
-    lower.builder.set(root, vec![body]);
-    lower.builder.finish().possible()
+    let mut builder = Builder::new();
+    let root = builder.reserve("root");
+    let body = builder.node(&node, true, true)?;
+    builder.set(root, vec![body]);
+    builder.finish().possible()
 }
 
 /// The characters that are not in `ranges`.
@@ -268,24 +266,7 @@ impl Parser {
     }
 }
 
-struct Lower {
-    builder: Builder,
-    size: usize,
-}
-
-impl Lower {
-    fn rule(&mut self, alts: Vec<Alt>) -> Result<usize> {
-        self.grow(alts.iter().map(|alt| alt.len() + 1).sum())?;
-        let id = self.builder.fresh("regex");
-        self.builder.set(id, alts);
-        Ok(id)
-    }
-
-    fn grow(&mut self, by: usize) -> Result<()> {
-        self.size += by;
-        if self.size > MAX_SIZE { Err(err("regex: too large")) } else { Ok(()) }
-    }
-
+impl Builder {
     /// What a node reads. `first` and `last` say whether nothing can be read before or after it.
     fn node(&mut self, node: &Node, first: bool, last: bool) -> Result<Alt> {
         let anchor = |node: &Node| matches!(node, Node::Start | Node::End);
@@ -294,11 +275,7 @@ impl Lower {
             Node::End if last => Vec::new(),
             Node::Start => return Err(err("regex: ^ can only be at the start (as a character it is \\^)")),
             Node::End => return Err(err("regex: $ can only be at the end (as a character it is \\$)")),
-            Node::Char(ranges) => {
-                let alt = self.builder.chars(ranges);
-                self.grow(alt.len())?;
-                alt
-            }
+            Node::Char(ranges) => self.chars(ranges),
             Node::Sequence(all) => {
                 let mut out = Vec::new();
                 for (i, node) in all.iter().enumerate() {
@@ -309,32 +286,13 @@ impl Lower {
             }
             Node::Any(all) => {
                 let alts = all.iter().map(|node| self.node(node, first, last)).collect::<Result<_>>()?;
-                vec![Elem::Rule(self.rule(alts)?)]
+                let id = self.fresh("any");
+                self.set(id, alts);
+                vec![Elem::Rule(id)]
             }
             Node::Repeat(node, min, max) => {
-                let mut one = self.node(node, false, false)?;
-                if one.len() > 1 {
-                    one = vec![Elem::Rule(self.rule(vec![one])?)];
-                }
-                let Some(one) = one.pop() else { return Ok(one) };
-                self.grow(*min)?;
-                let mut out = vec![one.clone(); *min];
-                match max {
-                    None => {
-                        let more = self.rule(vec![Vec::new()])?;
-                        self.builder.set(more, vec![vec![one, Elem::Rule(more)], Vec::new()]);
-                        out.push(Elem::Rule(more));
-                    }
-                    Some(max) => {
-                        let mut more = None;
-                        for _ in *min..*max {
-                            let alt = [one.clone()].into_iter().chain(more).collect();
-                            more = Some(Elem::Rule(self.rule(vec![alt, Vec::new()])?));
-                        }
-                        out.extend(more);
-                    }
-                }
-                out
+                let one = self.node(node, false, false)?;
+                self.repeat(one, *min, *max)?
             }
         })
     }

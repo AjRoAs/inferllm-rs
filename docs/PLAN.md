@@ -97,7 +97,7 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 | Estados recurrentes: punto de control también al acabar el sistema y las herramientas | | Los que hay están al final del último mensaje y cada 4096 tokens: otra conversación con el mismo sistema lo relee si es más corto. `/completion` solo tiene los de cada 4096 |
 | Reutilizar un trozo del medio del prompt | llama.cpp (`n_cache_reuse`) | No sirve con estados recurrentes |
 | `t_max_predict_ms`, `n_indent`, `post_sampling_probs`, `grammar_lazy`, `echo`, `suffix` | llama.cpp | Hoy son un error |
-| GBNF: `.`, repeticiones `{2,5}` y tokens `<...>` | llama.cpp | Hoy son un error |
+| GBNF: tokens (`<[10]>`, `<think>`, `!<...>`) | llama.cpp | Hoy son un error |
 | `-hf`, variables `LLAMA_ARG_*`, plantillas por nombre, `--reverse-prompt` | llama.cpp | |
 | Beam search, embeddings como prompt | vLLM | Al final: poco uso |
 | Embeddings, rerank y clasificación | llama.cpp, vLLM | Fase 6 |
