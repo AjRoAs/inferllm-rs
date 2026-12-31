@@ -83,6 +83,17 @@ enum Split {
 }
 
 impl Split {
+    fn of(pre: &str) -> forja::Result<Split> {
+        Ok(match pre {
+            "qwen2" | "deepseek-r1-qwen" => Split::Qwen2,
+            "llama3" | "llama-bpe" | "llama-v3" | "smaug-bpe" => Split::Llama3,
+            "tekken" | "pixtral" => Split::Tekken,
+            "qwen35" => Split::Qwen35,
+            "hunyuan-dense" => Split::Hunyuan,
+            other => return Err(err(format!("pre-tokenizer {other:?} is not supported"))),
+        })
+    }
+
     /// Whether llama.cpp starts texts with a BOS token if the file does not say, and takes a word
     /// that is in the vocabulary as it is, without merging.
     fn like_llama3(self) -> bool {
@@ -160,6 +171,21 @@ fn byte_chars() -> [char; 256] {
     out
 }
 
+fn unknown_model(model: &str) -> forja::Error {
+    err(format!("model {model:?} is not supported, only gpt2 (byte-level BPE) and llama (SentencePiece)"))
+}
+
+/// Why the tokenizer of a file cannot be used, if its first metadata already says it: the model and the pre-tokenizer
+/// come before the tokens.
+pub fn refused(first: &Metadata) -> Option<forja::Error> {
+    let text = |key: &str| first.get(key).and_then(Value::as_str);
+    match text("tokenizer.ggml.model")? {
+        "gpt2" => Split::of(text("tokenizer.ggml.pre")?).err(),
+        "llama" => None,
+        other => Some(unknown_model(other)),
+    }
+}
+
 impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> forja::Result<Tokenizer> {
         Tokenizer::from_metadata(&g.metadata)
@@ -204,14 +230,7 @@ impl Tokenizer {
                     .get("tokenizer.ggml.pre")
                     .and_then(Value::as_str)
                     .unwrap_or("default");
-                let split = match pre {
-                    "qwen2" | "deepseek-r1-qwen" => Split::Qwen2,
-                    "llama3" | "llama-bpe" | "llama-v3" | "smaug-bpe" => Split::Llama3,
-                    "tekken" | "pixtral" => Split::Tekken,
-                    "qwen35" => Split::Qwen35,
-                    "hunyuan-dense" => Split::Hunyuan,
-                    other => return Err(err(format!("pre-tokenizer {other:?} is not supported"))),
-                };
+                let split = Split::of(pre)?;
                 let mut ranks = HashMap::new();
                 for (rank, m) in strings("tokenizer.ggml.merges")?.into_iter().enumerate() {
                     let (a, b) = m
@@ -249,12 +268,7 @@ impl Tokenizer {
                 };
                 (Kind::Spm { scores, prefix }, Some(1), Some(2), true)
             }
-            other => {
-                return Err(err(format!(
-                    "model {other:?} is not supported, only gpt2 (byte-level BPE) and llama \
-                     (SentencePiece)"
-                )));
-            }
+            other => return Err(unknown_model(other)),
         };
         let bos = id("tokenizer.ggml.bos_token_id").or(default_bos);
         let eos = id("tokenizer.ggml.eos_token_id").or(default_eos);

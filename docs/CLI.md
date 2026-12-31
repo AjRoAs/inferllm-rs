@@ -85,7 +85,7 @@ inferllm-rs chat -hf Qwen/Qwen3-0.6B-GGUF:Q8_0
 - **Dónde queda:** en `INFERLLM_CACHE`, o en `inferllm-rs` dentro de la carpeta de caché del usuario (`~/.cache` en Linux, `~/Library/Caches` en macOS, `%LOCALAPPDATA%` en Windows). No comparte la de llama.cpp ni la de Hugging Face, y nada la limpia.
 - **Sin conexión** usa lo que haya, y lo avisa. Con conexión pregunta cada vez por la lista de archivos.
 - **Si el repositorio cambia** sigue con el archivo que hay, y lo avisa: bórralo para tener el nuevo. Solo lo nota si cambia el tamaño.
-- **Antes de bajarlo entero** mira si la arquitectura está admitida.
+- **Antes de bajarlo entero** mira si la arquitectura y el tokenizador están admitidos.
 - **No están** los repositorios que piden permiso, los que no tienen GGUF, `-hft`, `-hfd` ni el `mmproj` de las imágenes.
 
 ### Adaptadores LoRA

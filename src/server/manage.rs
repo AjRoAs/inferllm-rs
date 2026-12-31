@@ -528,6 +528,9 @@ fn first_metadata(start: &[u8]) -> Metadata {
 /// or why it cannot be loaded. Neither if it does not say it.
 fn look_inside(start: &[u8], cache: DType) -> (Option<usize>, Option<String>) {
     let known = first_metadata(start);
+    if let Some(why) = crate::tokenizer::refused(&known) {
+        return (None, Some(why.to_string()));
+    }
     // A file that breaks something has no answer.
     match catch_unwind(|| Config::from_metadata(&known)) {
         Ok(Ok(config)) => (config.token_bytes(cache), None),
@@ -1037,6 +1040,15 @@ mod tests {
         let known = file.len();
         file.extend([text("tokenizer.ggml.model"), 8u32.to_le_bytes().to_vec(), text("gpt2")].concat());
         assert_eq!(look_inside(&file, DType::F16), (Some(2 * 36 * 8 * 128 * 2), None));
+        // Its pre-tokenizer, when it is there.
+        for (pre, taken) in [("qwen2", true), ("smollm", false)] {
+            let file = [&file[..], &text("tokenizer.ggml.pre"), &8u32.to_le_bytes(), &text(pre)].concat();
+            let (each, problem) = look_inside(&file, DType::F16);
+            assert_eq!((each.is_some(), problem.is_none()), (taken, taken), "{problem:?}");
+            assert!(taken || problem.unwrap().contains("smollm"));
+        }
+        let bert = [&file[..known], &text("tokenizer.ggml.model"), &8u32.to_le_bytes(), &text("bert")].concat();
+        assert!(look_inside(&bert, DType::F16).1.unwrap().contains("bert"));
         // The same, of an architecture that there is not, and without the end.
         let other = file.windows(5).position(|w| w == b"qwen3").unwrap();
         file[other + 4] = b'9';
