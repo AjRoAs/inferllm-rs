@@ -86,7 +86,6 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 
 - **Pre-tokenizadores de BPE:** llama.cpp conoce 104 nombres, repartidos en 66 casos. Aquí hay 14 divisiones: las de los modelos de arquitecturas admitidas cuyo `tokenizer.json` se pudo comparar. Las demás se añaden con su arquitectura, en la tabla `steps` de `crates/inferllm-core/src/tokenizer.rs`. De las admitidas faltan `minerva-7b` (pide NFKC y un espacio delante) y `default`, el de los GGUF antiguos que no dicen cuál es.
 - **Tipos de vocabulario que faltan:** WordPiece (BERT), Unigram (T5), RWKV y PLaMo 2 y 3.
-- **NFC** donde `tokenizer.json` lo pide.
 - **Plantillas:** `include`, `call`, herencia y bucles recursivos de Jinja, dentro de los límites de `crates/inferllm-core/src/jinja.rs`.
 - **Llamadas a herramientas y razonamiento por familia:** llama.cpp tiene lectores propios para unas 20 familias (gpt-oss, DeepSeek, Kimi, Gemma 4, MiniMax, Ministral 3...). Cada uno va en el archivo de su arquitectura si solo lo usa ella.
 

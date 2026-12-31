@@ -18,6 +18,7 @@ pub mod source;
 pub mod stream;
 pub mod template;
 pub mod text;
+mod nfc;
 pub mod tokenizer;
 
 pub use arch::architectures;

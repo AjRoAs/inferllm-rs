@@ -146,6 +146,11 @@ fn like_llama3(pre: &str) -> bool {
     matches!(pre, "llama3" | "llama-bpe" | "llama-v3" | "midm-2.0" | "tekken" | "pixtral")
 }
 
+/// Whether the original of a pre-tokenizer asks for NFC, for files that do not say. llama.cpp never does it.
+fn asks_for_nfc(pre: &str) -> bool {
+    matches!(pre, "qwen2" | "deepseek-r1-qwen" | "megrez" | "f2llmv2" | "qwen35" | "seed-coder" | "mpt" | "olmo")
+}
+
 fn is_letter(c: char) -> bool {
     c.general_category_group() == GeneralCategoryGroup::Letter
 }
@@ -203,6 +208,7 @@ enum Kind {
     Bpe {
         ranks: HashMap<(String, String), usize>,
         steps: &'static [Step],
+        nfc: bool,
         /// A word that is in the vocabulary is taken as it is.
         whole: bool,
         /// None for the bytes without a token: they are left out before merging, as in `tokenizers`.
@@ -346,6 +352,7 @@ impl Tokenizer {
                 let kind = Kind::Bpe {
                     ranks,
                     steps,
+                    nfc: flag("tokenizer.ggml.normalizer.nfc").unwrap_or(asks_for_nfc(pre)),
                     whole: like_llama3(pre),
                     char_byte: pairs.map(|(b, &c)| (c, b as u8)).collect(),
                     byte_char: Box::new(chars.map(|c| known(c).then_some(c))),
@@ -457,8 +464,9 @@ impl Tokenizer {
         for (i, piece) in self.pieces(text, parse_special).into_iter().enumerate() {
             match (piece, &self.kind) {
                 (Piece::Token(id), _) => out.push(id),
-                (Piece::Text(text), Kind::Bpe { steps, .. }) => {
-                    for word in cut(text, steps) {
+                (Piece::Text(text), Kind::Bpe { steps, nfc, .. }) => {
+                    let text = if *nfc { crate::nfc::nfc(text) } else { text.into() };
+                    for word in cut(&text, steps) {
                         self.bpe(word, &mut out);
                     }
                 }

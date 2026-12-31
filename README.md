@@ -117,7 +117,7 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 - **Jinja:** faltan `include`, `call`, herencia y bucles recursivos. `| safe` no escapa el texto que se le suma, como sí hace Jinja2.
 - Lo que no se reconoce es un error al cargar, no un texto malo. De Hugging Face: otros tipos de modelo o de RoPE, ventanas de atención, otro pre-tokenizador, bitsandbytes de 8 bits o tensores de más. De GGUF: otra arquitectura, otro pre-tokenizador o un tensor que el modelo no usa. Una clave de GGUF que no se conozca se ignora sin avisar.
 - De los modelos que cuantizan también las activaciones o la caché (NVFP4, MXFP8) solo se usan los pesos: lo demás sigue en `f32`.
-- El texto no se normaliza a NFC, como en llama.cpp. El `tokenizer.json` de Qwen lo pide, así que un acento escrito como carácter aparte da otros tokens que en transformers.
+- **Acentos escritos como carácter aparte (NFC):** se unen a su letra si el modelo lo pide (`tokenizer.json`, o `tokenizer.ggml.normalizer.nfc` en GGUF), como en transformers. Un GGUF que no lo dice sigue al original de su pre-tokenizador: Qwen y los GGUF de Mamba, sí. llama.cpp no lo hace con BPE, así que ahí da otros tokens. Otras normalizaciones (NFKC) son un error.
 - Si `model.safetensors.index.json` nombra un tensor que el archivo no tiene (pasa en shuyuej/Llama-3.2-1B-Instruct-GPTQ), abre el archivo directamente: `-m DIR/model.safetensors`.
 - Calibrar guarda en la memoria del dispositivo los estados de todo el texto, y con AWQ también las entradas de cada matriz de la capa.
 - `gptq` y `awq` dejan sin cuantizar la tabla de embeddings y la matriz de salida, y solo parten de un directorio de Hugging Face.

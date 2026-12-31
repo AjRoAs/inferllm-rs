@@ -402,12 +402,11 @@ pub(super) fn tokenizer_metadata(
             put("metaspace_prepend_scheme", Value::String(scheme.into()));
         }
     } else {
-        for step in steps(&file["normalizer"], "normalizers") {
-            // shortcut: NFC is not applied, like in llama.cpp. Text with loose marks may give other tokens.
-            if step["type"] != "NFC" {
-                return Err(wrong(format!("normalizer {step} is not supported")));
-            }
+        let normalizers = steps(&file["normalizer"], "normalizers");
+        if let Some(step) = normalizers.iter().find(|step| step["type"] != "NFC") {
+            return Err(wrong(format!("normalizer {step} is not supported")));
         }
+        put("normalizer.nfc", Value::Bool(!normalizers.is_empty()));
         let cuts = bytes.iter().filter_map(|p| cut(p).transpose()).collect::<Result<Vec<_>>>()?.join("\n");
         let split = SPLITS.iter().find(|(r, _)| *r == cuts);
         let (_, pre) = split.ok_or_else(|| wrong(format!("words cut by {cuts:?} are not supported")))?;
@@ -524,9 +523,16 @@ pub(super) mod tests {
         plain["pre_tokenizer"] = json!({"type": "ByteLevel", "add_prefix_space": false});
         let g = tokenizer_metadata(&plain, &about, &config, &[]).unwrap();
         assert_eq!(g["tokenizer.ggml.pre"].as_str(), Some("gpt-2"));
-        for (normalizer, taken) in [("NFC", true), ("NFKC", false)] {
-            plain["normalizer"] = json!({"type": normalizer});
-            assert_eq!(read(&plain, &about, &config).is_ok(), taken, "{normalizer}");
+        plain["normalizer"] = json!({"type": "NFKC"});
+        assert!(read(&plain, &about, &config).is_err());
+        plain["model"]["vocab"]["Ã©"] = json!(6);
+        plain["model"]["vocab"]["Ã"] = json!(10);
+        plain["model"]["vocab"]["©"] = json!(11);
+        plain["model"]["merges"] = json!(["Ã ©"]);
+        for (normalizer, want) in [(json!({"type": "NFC"}), &[6][..]), (Json::Null, &[])] {
+            plain["normalizer"] = normalizer;
+            let t = read(&plain, &about, &json!({"vocab_size": 12})).unwrap();
+            assert_eq!(t.encode_raw("e\u{301}", false), want);
         }
         for (step, key, value) in [(0, "individual_digits", false), (1, "add_prefix_space", true), (1, "use_regex", false), (0, "type", true)] {
             let mut other = smollm.clone();
