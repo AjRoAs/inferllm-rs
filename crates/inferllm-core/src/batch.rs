@@ -17,7 +17,7 @@ pub use disk::{directory, fingerprint};
 pub use draft::can_draft;
 
 use crate::grammar::{Grammar, GrammarState};
-use crate::model::{BATCH, Next, Part};
+use crate::model::{BATCH, Next, Part, Piece};
 use crate::sample::compute_logprob;
 use crate::{Model, Sampler, Session, TokenLogprob, Tokenizer};
 use forja::nn::KvPool;
@@ -25,6 +25,7 @@ use forja::{DType, Device, Error, Result};
 use disk::Disk;
 use draft::{Drafter, Guess};
 use std::collections::VecDeque;
+use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -113,6 +114,8 @@ struct Job {
     grammar: Option<GrammarState>,
     /// See [`Batch::submit_reusing`]. 0 is not.
     reuse: usize,
+    /// Parts already read, and the positions where they go when what is before them has been.
+    later: VecDeque<(usize, Session)>,
     started: bool,
     /// How many tokens of the prompt have log-probabilities already, or need none.
     scored: usize,
@@ -144,55 +147,61 @@ struct Slot {
     used: u64,
 }
 
-/// Parts of a text, each one from a position and of a length.
-type Pieces = Vec<(usize, usize)>;
+/// How many parts can wait for something new before them: each one costs a step and a copy of the cache.
+const GAPS: usize = 16;
 
-fn total(pieces: &Pieces) -> usize {
-    pieces.iter().map(|p| p.1).sum()
-}
-
-/// The parts of `seen` that one after another are the start of `text`: the start that they share, and after it others of
-/// at least `least` tokens, the first ones that go on with it. As llama.cpp.
-fn pieces(seen: &[u32], text: &[u32], least: usize) -> Pieces {
+/// The parts of `seen` that `text` has too, in the same order in both: the start that they share, and after it others of
+/// at least `least` tokens, the first ones that there are. Where `text` only leaves things out, those of llama.cpp. In a
+/// time that grows with both and not with their product, because clients write them.
+fn pieces(seen: &[u32], text: &[u32], least: usize) -> Vec<Piece> {
     let start = common(seen, text);
-    let mut all = Vec::from_iter((start > 0).then_some((0, start)));
-    let (mut from, mut to) = (start, start);
-    while let Some(next) = text[to..].get(..least)
-        && let Some(at) = find(&seen[from..], next)
-    {
-        from += at;
-        let len = common(&seen[from..], &text[to..]);
-        all.push((from, len));
-        (from, to) = (from + len, to + len);
+    let mut all = Vec::from_iter((start > 0).then_some(Piece { from: 0, to: 0, len: start }));
+    if seen.len().min(text.len()) < start + least {
+        return all;
+    }
+    // Nobody can look for texts that give the same number without being the same.
+    let base = RandomState::new().hash_one(0) % PRIME;
+    let mut places: Vec<(u64, usize)> = numbers(&seen[start..], least, base).into_iter().zip(start..).collect();
+    places.sort_unstable();
+    let (mut from, mut to, mut gaps) = (start, start, 0);
+    let wanted = numbers(&text[start..], least, base);
+    while let Some(&number) = wanted.get(to - start) {
+        let next = places.get(places.partition_point(|&p| p < (number, from)));
+        let Some(&(_, at)) = next.filter(|p| p.0 == number && seen[p.1..][..least] == text[to..][..least]) else {
+            to += 1;
+            continue;
+        };
+        if all.last().map_or(0, |p| p.to + p.len) < to {
+            gaps += 1;
+            if gaps > GAPS {
+                break;
+            }
+        }
+        let len = common(&seen[at..], &text[to..]);
+        all.push(Piece { from: at, to, len });
+        (from, to) = (at + len, to + len);
     }
     all
 }
 
-/// Where `what`, which is not empty, starts in `text` for the first time. In a time that grows with both, and not with
-/// their product, because clients write them (Knuth, Morris and Pratt).
-fn find(text: &[u32], what: &[u32]) -> Option<usize> {
-    if text.len() < what.len() {
-        return None;
-    }
-    // How long is the end of what goes until each token that is also its start.
-    let mut back = vec![0; what.len()];
-    let go = |back: &[usize], mut n: usize, token: u32| {
-        while n > 0 && what[n] != token {
-            n = back[n - 1];
+const PRIME: u64 = (1 << 61) - 1;
+
+/// A number for each `n` tokens in a row (Rabin and Karp).
+fn numbers(tokens: &[u32], n: usize, base: u64) -> Vec<u64> {
+    let times = |a: u64, b: u64| (u128::from(a) * u128::from(b) % u128::from(PRIME)) as u64;
+    let first = (1..n).fold(1, |x, _| times(x, base));
+    let mut number = 0;
+    let mut all = Vec::with_capacity(tokens.len());
+    for (i, &token) in tokens.iter().enumerate() {
+        if i >= n {
+            number = (number + PRIME - times(first, u64::from(tokens[i - n]) + 1)) % PRIME;
         }
-        n + usize::from(what[n] == token)
-    };
-    for i in 1..what.len() {
-        back[i] = go(&back, back[i - 1], what[i]);
-    }
-    let mut n = 0;
-    for (i, &token) in text.iter().enumerate() {
-        n = go(&back, n, token);
-        if n == what.len() {
-            return Some(i + 1 - n);
+        number = (times(number, base) + u64::from(token) + 1) % PRIME;
+        if i + 1 >= n {
+            all.push(number);
         }
     }
-    None
+    all
 }
 
 impl Slot {
@@ -394,10 +403,10 @@ impl<'a> Batch<'a> {
     }
 
     /// [`Batch::submit`] of a text that does not read again its parts of at least `least` tokens, and never of less than
-    /// 16, that another one had further on, after something that this one leaves out: llama.cpp's `n_cache_reuse`. Where
-    /// it has something new instead, all is read from there. The parts keep what they knew of what is gone, so the model
-    /// can write other things than without this. Only this text and those that ask for the same go on from them. 0 is
-    /// [`Batch::submit`], and so is any for a model whose state cannot move.
+    /// 16, that another one had further on, after something that this one leaves out or changes: llama.cpp's
+    /// `n_cache_reuse`, which stops where something changes. The parts know what was there before and not what is there
+    /// now, so the model can write other things than without this. Only this text and those that ask for the same go
+    /// on from them. 0 is [`Batch::submit`], and so is any for a model whose state cannot move.
     pub fn submit_reusing(&mut self, r: Request, least: usize) -> Result<u64> {
         if r.prompt.is_empty() || r.max == 0 {
             return Err(Error::Format("nothing to read or to generate".into()));
@@ -430,6 +439,7 @@ impl<'a> Batch<'a> {
             mark: r.mark,
             grammar: r.grammar.map(|g| g.state()),
             reuse: if least > 0 && self.model.can_pick() { least.max(WORTH) } else { 0 },
+            later: VecDeque::new(),
             started: false,
             alone: 0,
             strengths,
@@ -492,10 +502,11 @@ impl<'a> Batch<'a> {
             let parked = parked.filter(|&(_, n)| n > kept && n >= WORTH);
             let kept = parked.map_or(kept, |(_, n)| n);
             // Parts that are not at the start, if they save enough. The slots go before what is parked.
-            let mut picked: Option<(Option<usize>, Option<usize>, Pieces)> = None;
+            let mut picked: Option<(Option<usize>, Option<usize>, Vec<Piece>)> = None;
             if *reuse > 0 {
                 let slots = self.slots.iter().enumerate().map(|(i, s)| (Some(i), None, &s.seen, &s.strengths));
                 let parked = self.parked.iter().enumerate().map(|(i, p)| (None, Some(i), &p.seen, &p.strengths));
+                let total = |all: &[Piece]| all.iter().map(|p| p.len).sum::<usize>();
                 for (slot, parked, seen, _) in slots.chain(parked).filter(|x| x.3 == strengths) {
                     let all = pieces(seen, usable, *reuse);
                     if total(&all) >= picked.as_ref().map_or(kept + reuse, |p| total(&p.2) + 1) {
@@ -504,7 +515,9 @@ impl<'a> Batch<'a> {
                 }
             }
             let (source, parked, kept, picked) = match picked {
-                Some((slot, parked, all)) => (slot.unwrap_or(source), parked.map(|i| (i, 0)), total(&all), Some(all)),
+                Some((slot, parked, all)) => {
+                    (slot.unwrap_or(source), parked.map(|i| (i, 0)), all.iter().map(|p| p.len).sum(), Some(all))
+                }
                 None => (source, parked, kept, None),
             };
             // Another text is reading the same beginning: wait for it instead of reading it twice.
@@ -541,13 +554,15 @@ impl<'a> Batch<'a> {
             if !goes_on {
                 self.leave(target);
             }
-            let kept = self.begin(source, target, kept, parked, picked);
+            let (kept, later) = self.begin(source, target, kept, parked, picked);
+            job.later = later;
             let slot = &mut self.slots[target];
             slot.seen.extend_from_slice(&job.tokens[..kept]);
             slot.strengths.clone_from(&job.strengths);
             if !job.started {
                 job.started = true;
-                events.push((job.id, Event::Start { cached: kept }));
+                let cached = kept + job.later.iter().map(|(_, part)| part.pos).sum::<usize>();
+                events.push((job.id, Event::Start { cached }));
             }
             if let Cache::Own(session) = &mut slot.cache {
                 // Without it the room for a long prompt doubles as it is read. Then it writes in the pool, if it can.
@@ -626,30 +641,42 @@ impl<'a> Batch<'a> {
 
     /// Leaves in slot `target` a cache with the first `kept` positions of `source`, or of `parked` if there is one, and
     /// no tokens noted, or only the parts of it that `picked` says. `parked` has its [`Parked::exact`]. Returns how many
-    /// there are: none if they are too few to copy or do not fit in memory.
+    /// there are, none if they are too few to copy or do not fit in memory, and the parts for [`Job::later`].
     fn begin(
         &mut self,
         source: usize,
         target: usize,
         kept: usize,
         parked: Option<(Session, usize)>,
-        picked: Option<Pieces>,
-    ) -> usize {
+        picked: Option<Vec<Piece>>,
+    ) -> (usize, VecDeque<(usize, Session)>) {
         let mut exact = parked.as_ref().map_or(self.slots[source].exact, |p| p.1);
         if let Some(all) = &picked {
-            exact = exact.min(all.first().filter(|p| p.0 == 0).map_or(0, |p| p.1));
+            // What is new after a start that is exact is so too.
+            let start = all.first().filter(|p| p.to == 0 && p.from == 0).map_or(0, |p| p.len);
+            if exact >= start {
+                exact = all.get(usize::from(start > 0)).map_or(start, |p| p.to);
+            }
         }
         let kept = if parked.is_some() || source == target || kept >= WORTH { kept } else { 0 };
+        let mut later = VecDeque::new();
         let copy = || match (&self.slots[source].cache, parked) {
             _ if kept == 0 => self.empty.clone(),
             (cache, parked) if let Some(all) = &picked => {
-                let end = all.last().map_or(0, |p| p.0 + p.1);
+                let end = all.last().map_or(0, |p| p.from + p.len);
                 let whole = match (cache, parked) {
                     (_, Some((session, _))) => self.model.take_in(&session),
                     (Cache::Own(session), None) => session.clone(),
                     (Cache::Pooled(id), None) => Session::of(self.pool.get(*id, end)),
                 };
-                self.model.pick(&whole, all)
+                // Those with nothing new between them go together.
+                for run in all.chunk_by(|a, b| a.to + a.len == b.to) {
+                    later.push_back((run[0].to, self.model.pick(&whole, run)));
+                }
+                match later.pop_front_if(|(to, _)| *to == 0) {
+                    Some((_, start)) => start,
+                    None => self.empty.clone(),
+                }
             }
             (_, Some((mut session, _))) => {
                 session.truncate(kept);
@@ -663,16 +690,36 @@ impl<'a> Batch<'a> {
             (Cache::Pooled(id), None) => Session::of(self.pool.get(*id, kept)),
         };
         let copy = forja::attempt(copy);
-        let kept = if copy.is_ok() { kept } else { 0 };
+        if copy.is_err() {
+            later.clear();
+        }
+        let kept = match &copy {
+            Ok(session) if picked.is_some() => session.pos,
+            Ok(_) => kept,
+            Err(_) => 0,
+        };
         let new = Cache::Own(copy.unwrap_or_else(|_| self.empty.clone()));
         let slot = &mut self.slots[target];
         slot.seen.clear();
         // What is after it is read as it is.
-        slot.exact = if kept <= exact { usize::MAX } else { exact };
+        slot.exact = if kept <= exact && later.is_empty() { usize::MAX } else { exact };
         if let Cache::Pooled(id) = std::mem::replace(&mut slot.cache, new) {
             self.pool.remove(id);
         }
-        kept
+        (kept, later)
+    }
+
+    /// Puts the parts of [`Job::later`] that go after what has been read by now.
+    fn join(&mut self) {
+        for slot in &mut self.slots {
+            let (Cache::Own(session), Some(job)) = (&mut slot.cache, &mut slot.job) else { continue };
+            let Some((_, part)) = job.later.front().filter(|(to, _)| *to == slot.seen.len()) else { continue };
+            let len = part.pos;
+            session.join(part);
+            session.reserve(job.tokens.len());
+            job.later.pop_front();
+            slot.advance(len);
+        }
     }
 
     /// Runs the model once and returns what came out, by the number of each text. Call it inside
@@ -681,6 +728,10 @@ impl<'a> Batch<'a> {
         let mut events = Vec::new();
         self.last = Pass::default();
         self.admit(&mut events);
+        if let Err(e) = forja::attempt(|| self.join()) {
+            self.recover(e, &vec![0; self.slots.len()], &mut events);
+            return events;
+        }
 
         // Those with one token go first, then the prompts, the oldest first.
         let mut order: Vec<usize> = (0..self.slots.len()).filter(|&i| self.slots[i].left() > 0).collect();
@@ -714,7 +765,8 @@ impl<'a> Batch<'a> {
             }
             takes[i] = slot.left().min(room);
             if let (Cache::Own(session), Some(job)) = (&slot.cache, &slot.job) {
-                takes[i] = takes[i].min(session.stop(job.mark, job.tokens.len()) - slot.seen.len());
+                let stop = session.stop(job.mark, job.tokens.len());
+                takes[i] = takes[i].min(job.later.front().map_or(stop, |part| stop.min(part.0)) - slot.seen.len());
             }
             if slot.job.as_ref().is_some_and(|j| j.scored < j.prompt_len) {
                 takes[i] = takes[i].min(scores);
@@ -916,6 +968,8 @@ impl<'a> Batch<'a> {
             self.wipe();
             return self.fail(e, events);
         }
+        // They take memory, and can be read.
+        self.slots.iter_mut().filter_map(|s| s.job.as_mut()).for_each(|job| job.later.clear());
         for (slot, _) in self.slots.iter_mut().zip(takes).filter(|(_, take)| **take > 0) {
             // Of a text that was in a pass before the one cut short, the logits have been lost.
             let most = slot.job.as_ref().map_or(0, |j| if j.scored < j.prompt_len { j.scored } else { j.tokens.len() } - 1);
@@ -999,7 +1053,8 @@ mod tests {
     use super::*;
     use crate::Source;
 
-    /// The parts are those of the loop of llama.cpp, which compares every token with every other.
+    /// The parts are those of comparing every token with every other, and up to something new those of the loop of
+    /// llama.cpp.
     #[test]
     fn parts_of_another_text() {
         let mut x = 1u64;
@@ -1013,21 +1068,68 @@ mod tests {
             let [seen, text] = [0, 1].map(|_| (0..any(40)).map(|_| any(kinds) as u32).collect::<Vec<_>>());
             let least = 1 + any(5) as usize;
             let start = common(&seen, &text);
-            let mut want = Vec::from_iter((start > 0).then_some((0, start)));
+            let mut all = Vec::from_iter((start > 0).then_some(Piece { from: 0, to: 0, len: start }));
+            let mut want = all.clone();
             let (mut from, mut to) = (start, start);
             while from < seen.len() && to < text.len() {
                 let n = common(&seen[from..], &text[to..]);
                 if n >= least {
-                    want.push((from, n));
+                    want.push(Piece { from, to, len: n });
                     (from, to) = (from + n, to + n);
                 } else {
                     from += 1;
                 }
             }
-            several += usize::from(want.len() > 2);
-            assert_eq!(pieces(&seen, &text, least), want, "{seen:?} {text:?} {least}");
+            let got = pieces(&seen, &text, least);
+            assert!(got.starts_with(&want), "{got:?} {want:?} {seen:?} {text:?} {least}");
+            let (mut from, mut to) = (start, start);
+            while to < text.len() {
+                match (from..seen.len()).find(|&at| common(&seen[at..], &text[to..]) >= least) {
+                    Some(at) => {
+                        let len = common(&seen[at..], &text[to..]);
+                        all.push(Piece { from: at, to, len });
+                        (from, to) = (at + len, to + len);
+                    }
+                    None => to += 1,
+                }
+            }
+            several += usize::from(want.len() > 2 && all.len() > want.len());
+            assert_eq!(got, all, "{seen:?} {text:?} {least}");
         }
-        assert!(several > 100);
+        assert!(several > 100, "{several}");
+        // A step for each token would take longer than reading them.
+        let changed: Vec<u32> = (0..2000).map(|t| if t % 40 == 0 { 5000 } else { t }).collect();
+        assert_eq!(pieces(&Vec::from_iter(0..2000), &changed, 16).len(), GAPS);
+    }
+
+    /// The memory ends while a part waits for what goes before it: then it is read.
+    #[test]
+    fn parts_after_a_step_cut_short() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/small-qwen3");
+        let source = Source::open(dir, &forja::Setup::from_args(&mut vec!["--device=cpu".to_string()]).unwrap()).unwrap();
+        let (model, tokenizer) = (source.load().unwrap(), source.tokenizer().unwrap());
+        let mut batch = Batch::new(&model, &tokenizer, 1, 4096, None);
+        let (page, new) = (Vec::from_iter(1..=80), vec![100; 5]);
+        let ask = |prompt| Request {
+            prompt, max: 8, sampler: Sampler::greedy(), ignore_end: true, grammar: None, strengths: None, mark: None,
+        };
+        batch.submit(ask([&[90, 91][..], &page].concat())).unwrap();
+        while !batch.is_idle() {
+            forja::no_grad(|| batch.step());
+        }
+        batch.submit_reusing(ask([&new[..], &page, &new].concat()), 16).unwrap();
+        batch.admit(&mut Vec::new());
+        assert_eq!(batch.slots[0].job.as_ref().unwrap().later.len(), 1);
+        let mut events = Vec::new();
+        batch.recover(Error::OutOfMemory("a test".into()), &[5], &mut events);
+        assert!(events.is_empty());
+        let (mut read, mut wrote) = (0, 0);
+        while !batch.is_idle() {
+            let events = forja::no_grad(|| batch.step());
+            wrote += events.iter().filter(|e| matches!(e.1, Event::Token(_))).count();
+            read += batch.last().read;
+        }
+        assert_eq!((read, wrote), (90, 8));
     }
 
     /// A text with parts of another one, with the caches in slots, in the pool and on the host.
@@ -1070,6 +1172,17 @@ mod tests {
             assert_eq!(ask(&second, 20).0, 94);
             let same = if slots == 1 && shelf == 0 { 30 } else { 70 };
             assert_eq!(ask(&second, 0), (same, exact.clone()), "{slots} slots, {shelf}");
+            // Something new instead of what goes, longer and shorter, at the start and twice.
+            let news = [text(33, 5), text(3, 6)];
+            for (i, new) in news.iter().enumerate() {
+                let parts = [&start[..], new, &page, new, &end].concat();
+                ask(&[&start[..], &old, &page, &old, &end].concat(), 0);
+                assert_eq!(ask(&parts, 20).0, 90, "{i}, {slots} slots, {shelf}");
+                assert_eq!(ask(&parts, 0).0, 30 + new.len(), "{i}, {slots} slots, {shelf}");
+            }
+            // Nothing in common at the start.
+            ask(&first, 0);
+            assert_eq!(ask(&[&[9, 8, 7][..], &first, &end].concat(), 20).0, first.len(), "{slots} slots, {shelf}");
         }
     }
 

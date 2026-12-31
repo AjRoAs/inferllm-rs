@@ -422,10 +422,12 @@ Hay `--parallel` huecos, y cada uno recuerda lo último que leyó. Cuando otra p
 
 ## Trozos del medio del prompt
 
-Un prompt sigue desde donde deja de ser igual a uno ya leído. Con `n_cache_reuse`, si lo que falta es un trozo que se ha quitado, se aprovecha además lo que venía detrás, en trozos de al menos esos tokens: por ejemplo, al quitar los mensajes viejos de una conversación larga. Se apaga con 0, que es lo que hay sin decir nada, y [`--cache-reuse`](CLI.md#servidor) lo pone para todas las peticiones.
+Un prompt sigue desde donde deja de ser igual a uno ya leído. Con `n_cache_reuse` se aprovecha además lo que venía detrás, en trozos de al menos esos tokens: por ejemplo, al quitar los mensajes viejos de una conversación larga, o al cambiar la fecha que hay antes de un documento. Lo nuevo se lee en su sitio. Se apaga con 0, que es lo que hay sin decir nada, y [`--cache-reuse`](CLI.md#servidor) lo pone para todas las peticiones.
 
 - **La respuesta puede cambiar.** Los trozos se leyeron con el texto que ya no está, y algo de él les queda. Por eso hay que pedirlo. Es así también en llama.cpp.
-- **Solo vale para lo que se quita.** Si en su lugar hay texto nuevo, aunque sea una fecha distinta, se lee todo desde ahí. Es el mismo algoritmo que el de llama.cpp.
+- **No lo uses si lo de detrás depende de lo que cambia.** Los trozos conocen lo que había antes, no lo que hay ahora: el modelo puede mezclar los dos.
+- **Va más allá que llama.cpp,** que solo aprovecha lo que hay detrás de algo que se quita. Si se cambia por otra cosa, lee todo desde ahí.
+- **Hasta 16 cambios por prompt.** Lo que hay detrás del siguiente se lee.
 - **Solo afecta a quien lo pide.** Lo que se leyó así no lo usan las demás peticiones, y no se guarda en el disco. En llama.cpp sí lo usan.
 - **El mínimo real es 16,** aunque se pida menos.
 - **Los trozos van en el mismo orden** en los dos textos, y se toman de uno solo de los ya leídos, el que más ahorre.

@@ -1275,7 +1275,7 @@ fn defaults_of_the_server() {
     }
 }
 
-/// `n_cache_reuse`: what comes after a part that is gone is not read again.
+/// `n_cache_reuse`: what comes after a part that is gone, or another now, is not read again.
 #[test]
 fn parts_of_a_prompt() {
     let (start, old, page) = ("the start", " what goes away", " and a page that stays, of more than some tokens");
@@ -1296,7 +1296,10 @@ fn parts_of_a_prompt() {
         let less = of(json!({}));
         assert_eq!(of(json!({"n_cache_reuse": 0})), less);
         assert_eq!(of(json!({"n_cache_reuse": 16, "cache_prompt": false})), less);
-        assert!(of(json!({"n_cache_reuse": 16})) >= less + 16, "{path}");
+        let more = of(json!({"n_cache_reuse": 16}));
+        assert!(more >= less + 16, "{path}");
+        cached(path, &first, json!({}));
+        assert!(cached(path, &format!("{start} is new here{page}"), json!({"n_cache_reuse": 16})) >= less + 16, "{path}");
         assert_eq!(post(address, path, json!({"prompt": "a", "n_cache_reuse": -1})).status, 400);
     }
 }

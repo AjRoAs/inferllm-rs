@@ -127,5 +127,5 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 - **El gestor de modelos y `-hf`** no comprueban el hash de lo que descargan. Los repositorios que piden permiso necesitan `HF_TOKEN`. La página no guarda las conversaciones.
 - **El servidor** rechaza con un error lo que cambiaría la respuesta y no hace: imágenes y sonido. Los campos que no conoce los ignora sin avisar. No cifra (sin HTTPS) y solo compara una clave.
 - Un cliente que cierra su mitad de escritura de la conexión cuenta como uno que se va, y su texto se cancela.
-- La caché se reutiliza desde el principio del prompt; un trozo común en medio se vuelve a leer. [`n_cache_reuse`](docs/API.md#trozos-del-medio-del-prompt) lo evita si solo se ha quitado algo de antes, y puede cambiar la respuesta. Con `serve --cache-disk` sigue ahí tras reiniciar.
+- La caché se reutiliza desde el principio del prompt; un trozo común en medio se vuelve a leer. [`n_cache_reuse`](docs/API.md#trozos-del-medio-del-prompt) lo evita, y puede cambiar la respuesta. Con `serve --cache-disk` sigue ahí tras reiniciar.
 - Con Qwen3.5, Dory y Mamba solo se sigue desde un punto guardado o desde el final de lo leído. Además, los textos de Qwen3.5 simultáneos se calculan uno a uno en cada capa de atención, sin la ventaja del lote. Probado con un modelo pequeño de pesos al azar, no con uno real.

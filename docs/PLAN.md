@@ -94,7 +94,6 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 | Falta | Lo tienen | Notas |
 |---|---|---|
 | Estados recurrentes: punto de control también al acabar el sistema y las herramientas | | Los que hay están al final del último mensaje y cada 4096 tokens: otra conversación con el mismo sistema lo relee si es más corto. `/completion` solo tiene los de cada 4096 |
-| Reutilizar lo que va detrás de un trozo cambiado por otro | | `n_cache_reuse` solo cubre lo que se quita, como en llama.cpp. Habría que leer lo nuevo en medio de la caché |
 | `grammar_triggers` con expresiones regulares (tipos 2 y 3) | llama.cpp | Hoy son un error. Hace falta un motor de búsqueda, como `regex-lite` |
 | Beam search, embeddings como prompt | vLLM | Al final: poco uso |
 | Embeddings, rerank y clasificación | llama.cpp, vLLM | Fase 6 |

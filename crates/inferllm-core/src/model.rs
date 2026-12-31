@@ -798,6 +798,14 @@ pub(crate) struct Attached {
     pub free: bool,
 }
 
+/// `len` positions of a session from `from` on, that go to `to`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Piece {
+    pub from: usize,
+    pub to: usize,
+    pub len: usize,
+}
+
 /// The state of one sequence: a cache per layer and the position reached. A clone shares the memory
 /// until one of the two reads more tokens.
 #[derive(Clone)]
@@ -815,7 +823,7 @@ pub struct Session {
     /// What `deltas` and `mambas` were at some positions, the first ones first.
     points: Vec<Point>,
     /// Tokens read so far (for architectures without `KvCache` layers, such as pure Mamba).
-    pos: usize,
+    pub(crate) pos: usize,
 }
 
 /// Where a [`Session`] with linear attention or Mamba can go back to. The tensors are those of the session: they never
@@ -862,6 +870,17 @@ impl Session {
     /// Makes room for `len` positions at once, when their number is known.
     pub fn reserve(&mut self, len: usize) {
         self.caches.iter_mut().for_each(|c| c.reserve(len));
+    }
+    /// Puts `next`, from [`Model::pick`], after what it has.
+    pub(crate) fn join(&mut self, next: &Session) {
+        for (cache, next) in self.caches.iter_mut().zip(&next.caches) {
+            let Some((k, v)) = next.get() else { continue };
+            *cache = match cache.get() {
+                Some((a, b)) => KvCache::of(Tensor::cat(&[&a, &k], -2), Tensor::cat(&[&b, &v], -2)),
+                None => KvCache::of(k, v),
+            };
+        }
+        self.pos += next.pos;
     }
     /// The cache of each layer, for [`KvPool::insert`]. With linear attention they are not all the
     /// state, and a pool cannot hold it.
@@ -1467,26 +1486,24 @@ impl Model {
             && !(self.config.rotate_first && self.layers.iter().any(normed))
     }
 
-    /// A session with only the `pieces` of `session`, each one from a position and of a length, in order and one after
-    /// another. What they read before is still in them, so it is not the state of the text that is left. The model
-    /// has to [`Model::can_pick`].
-    pub(crate) fn pick(&self, session: &Session, pieces: &[(usize, usize)]) -> Session {
+    /// A session with only the `pieces` of `session`, one after another. What they read before is still in them, so it is
+    /// not the state of the text that is left. The model has to [`Model::can_pick`].
+    pub(crate) fn pick(&self, session: &Session, pieces: &[Piece]) -> Session {
         let c = &self.config;
         let one = |(cache, layer): (&KvCache, &Layer)| {
             let Some((k, v)) = cache.get() else { return cache.clone() };
             let rope = c.local_rope.as_ref().filter(|_| layer.window.is_some()).unwrap_or(&c.rope);
             // YaRN makes them longer too, and they already are.
             let long = rope.yarn.map_or(1.0, |y| y.magnitude);
-            let mut to = 0;
             let (keys, values): (Vec<_>, Vec<_>) = (pieces.iter())
-                .map(|&(from, len)| {
-                    let (mut key, back) = (k.narrow(-2, from, len), from - to);
-                    to += len;
-                    if back > 0 {
-                        let (cos, sin) = tables_of(rope, &[[back; 3]], c.axes, k.device());
+                .map(|&Piece { from, to, len }| {
+                    let mut key = k.narrow(-2, from, len);
+                    if from != to {
+                        let (cos, sin) = tables_of(rope, &[[from.abs_diff(to); 3]], c.axes, k.device());
+                        let back = if from > to { -1.0 } else { 1.0 };
                         let turn = |t: &Tensor, by: f32| (t * by).expand(&[len, t.shape()[1]]);
                         let exact = key.to_dtype(DType::F32);
-                        key = rope.rotate(&exact, &turn(&cos, 1.0 / long), &turn(&sin, -1.0 / long)).to_dtype(k.dtype());
+                        key = rope.rotate(&exact, &turn(&cos, 1.0 / long), &turn(&sin, back / long)).to_dtype(k.dtype());
                     }
                     (key, v.narrow(-2, from, len))
                 })
@@ -1736,7 +1753,12 @@ impl Model {
 
 #[cfg(test)]
 mod tests {
+    use super::Piece;
     use crate::Source;
+
+    fn pieces(all: [(usize, usize, usize); 3]) -> Vec<Piece> {
+        all.map(|(from, to, len)| Piece { from, to, len }).to_vec()
+    }
 
     /// The keys and values of the first layer depend only on each token and its position: those that move are the ones
     /// that the model gives there. Each layer goes first once, because some have other angles.
@@ -1764,13 +1786,19 @@ mod tests {
                     forja::no_grad(|| model.forward(text, &mut session));
                     session
                 };
-                let got = model.pick(&read(&text), &[(0, 9), (20, 20), (45, 25)]);
+                let got = model.pick(&read(&text), &pieces([(0, 0, 9), (20, 9, 20), (45, 29, 25)]));
                 assert_eq!(got.pos, left.len());
-                let [(k, v), (want_k, want_v)] = [&got, &read(&left)].map(|s| s.caches[0].get().unwrap());
-                assert_eq!(v.to_vec(), want_v.to_vec(), "{name}, layer {i}");
-                let error = (&k - &want_k).abs().max().item() / want_k.abs().max().item();
-                // Two turns of a pair, each one with angles of up to 70 rounded to 24 bits: 2 * 70 * 2^-24, and the sums.
-                assert!(error < 1.5e-5, "{name}, layer {i}: {error}");
+                // Further on too, after something else.
+                let longer = [&left[..], &text[..30]].concat();
+                let mut more = read(&left);
+                more.join(&model.pick(&read(&text), &pieces([(0, left.len(), 10), (10, left.len() + 10, 5), (15, left.len() + 15, 15)])));
+                for (got, left) in [(got, left.clone()), (more, longer)] {
+                    let [(k, v), (want_k, want_v)] = [&got, &read(&left)].map(|s| s.caches[0].get().unwrap());
+                    assert_eq!(v.to_vec(), want_v.to_vec(), "{name}, layer {i}");
+                    let error = (&k - &want_k).abs().max().item() / want_k.abs().max().item();
+                    // Two turns of a pair, each one with angles of up to 70 rounded to 24 bits: 2 * 70 * 2^-24, and the sums.
+                    assert!(error < 1.5e-5, "{name}, layer {i}: {error}");
+                }
                 model.layers.swap(0, i);
             }
             moved.push(name);
