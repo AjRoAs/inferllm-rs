@@ -96,6 +96,7 @@ const OPTIONS: &[Opt] = &[
     with(&["--mirostat"], TALK),
     with(&["--mirostat-ent"], TALK),
     with(&["--mirostat-lr"], TALK),
+    with(&["--reverse-prompt", "-r"], TALK),
     with(&["--logit-bias", "-l"], WRITE),
     flag(&["--ignore-eos"], WRITE),
     with(&["--grammar"], WRITE),
@@ -106,7 +107,7 @@ const OPTIONS: &[Opt] = &[
     with(&["--system", "-sys", "--system-prompt"], &["chat"]),
     with(&["--system-file", "-sysf", "--system-prompt-file"], &["chat"]),
     with(&["--vars", "--chat-template-kwargs"], &["chat", "serve", "template"]),
-    with(&["--chat-template"], &["chat", "serve"]),
+    with(&["--chat-template"], &["chat", "serve", "template"]),
     with(&["--template", "--chat-template-file"], &["chat", "serve", "template"]),
     with(&["--messages"], &["template"]),
     flag(&["--no-generation-prompt"], &["template"]),
@@ -287,7 +288,12 @@ impl Args {
                 all.next_if(|v| matches!(v.as_str(), "on" | "off" | "auto"));
                 continue;
             }
-            let find = |options: &'static [Opt]| options.iter().find(|o| o.names.contains(&name));
+            // `-r` is one thing in `bench` and another in the others.
+            let of = |o: &&Opt| o.commands.is_empty() || o.commands.contains(&command.as_str());
+            let find = |options: &'static [Opt]| {
+                let named = || options.iter().filter(|o| o.names.contains(&name));
+                named().find(of).or_else(|| named().next())
+            };
             let (option, idle) = match (find(OPTIONS), find(IDLE)) {
                 (Some(option), _) => (option, false),
                 (None, Some(option)) => (option, true),
@@ -298,7 +304,7 @@ impl Args {
             } else if !option.value && value.is_some() {
                 return Err(format!("{name} takes no value").into());
             }
-            if !option.commands.is_empty() && !option.commands.contains(&command.as_str()) {
+            if !of(&option) {
                 return Err(format!("{command} does not use {name}").into());
             }
             if idle {
@@ -578,10 +584,15 @@ mod tests {
     /// A name for two options would hide the second.
     #[test]
     fn names_are_unique() {
-        let mut seen = BTreeSet::new();
-        for name in OPTIONS.iter().chain(IDLE).flat_map(|o| o.names) {
-            assert!(seen.insert(name), "{name}");
+        let all: Vec<&Opt> = OPTIONS.iter().chain(IDLE).collect();
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[..i] {
+                let apart = !a.commands.is_empty() && !b.commands.is_empty() && !a.commands.iter().any(|c| b.commands.contains(c));
+                assert!(a.names[0] != b.names[0] && (apart || !a.names.iter().any(|n| b.names.contains(n))), "{:?}", a.names);
+            }
         }
+        assert_eq!(args("bench -r 2").unwrap().get("-r"), Some("2"));
+        assert_eq!(args("cli -r a -r b").unwrap().each("--reverse-prompt").collect::<Vec<_>>(), ["a", "b"]);
     }
 
     #[test]

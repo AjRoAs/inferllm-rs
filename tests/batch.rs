@@ -434,6 +434,29 @@ fn a_chat_with_a_linear_state_reads_only_what_is_new() {
     }
 }
 
+/// The answer in the conversation ends before the text, and the next turn goes on from there.
+#[test]
+fn a_chat_stops_at_a_text() {
+    let (model, tokenizer) = linear("small-qwen35");
+    let template = Template::of("chatml", Vec::new()).unwrap();
+    let new = || Chat::new(&model, &tokenizer, &template, model.session(None));
+    let whole = new().send("hello there", &mut Sampler::greedy(), 12, |_| {}).unwrap();
+    let middle = whole.text.char_indices().nth(whole.text.chars().count() / 2).unwrap().0;
+    let end = whole.text[middle..].chars().next().unwrap().to_string();
+    let want = whole.text.split(&end).next().unwrap();
+    let mut chat = new();
+    chat.stops = vec![String::new(), end.clone()];
+    let turn = chat.send("hello there", &mut Sampler::greedy(), 12, |_| {}).unwrap();
+    assert_eq!(turn.text, want);
+    assert!(turn.tokens < whole.tokens, "{end:?} in {:?}", whole.text);
+    assert_eq!(chat.messages[1]["content"], want);
+    chat.stops.clear();
+    let second = chat.send("and more", &mut Sampler::greedy(), 5, |_| {}).unwrap().text;
+    let mut other = new();
+    other.messages = chat.messages[..2].to_vec();
+    assert_eq!(other.send("and more", &mut Sampler::greedy(), 5, |_| {}).unwrap().text, second);
+}
+
 /// Texts with other strengths for two adapters go together, and each is the one of a model loaded with them. What one
 /// has read is of no use to the others.
 #[test]

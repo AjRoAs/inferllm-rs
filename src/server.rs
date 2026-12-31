@@ -867,7 +867,9 @@ impl Server<'_> {
                 _ => &[],
             };
             let given = |n: &str| body.get(n).is_some_and(|v| !v.is_null());
-            if !given(name) && !others.iter().any(|n| given(n)) {
+            // An empty list is none given, as in llama.cpp.
+            let empty = name == "stop" && body.get("stop").is_some_and(|v| v.as_array().is_some_and(Vec::is_empty));
+            if empty || (!given(name) && !others.iter().any(|n| given(n))) {
                 body.insert(name.clone(), value.clone());
             }
         }

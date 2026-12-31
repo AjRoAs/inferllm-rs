@@ -78,7 +78,7 @@ use inferllm_rs::batch::{Batch, Event, Request, can_draft};
 use inferllm_rs::quantize::{Method, quantize};
 use inferllm_rs::server::Wish;
 use inferllm_rs::{
-    Chat, Grammar, Model, RopeScaling, Sampler, Source, Template, TextStream, Tokenizer, generate_with,
+    Chat, Grammar, Model, RopeScaling, Sampler, Source, Template, TextStream, Tokenizer, generate_until,
     sample, server, text,
 };
 use serde_json::{Map, Value as Json};
@@ -193,7 +193,7 @@ fn chat(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut turn = |text: &str| {
         let (start, mut first) = (Instant::now(), None);
-        let mut printer = Printer::default();
+        let mut printer = Printer(TextStream::new(chat.stops.clone()));
         let turn = chat.send(text, sampler, max, |id| {
             first.get_or_insert_with(|| start.elapsed());
             printer.push(&tokenizer.bytes(id, false));
@@ -309,6 +309,12 @@ fn grammar(args: &Args) -> Result<Option<Grammar>, Box<dyn std::error::Error>> {
     })
 }
 
+/// The texts that end an answer.
+fn stops(args: &Args, escape: bool) -> Vec<String> {
+    let all = args.each("--reverse-prompt").filter(|s| !s.is_empty());
+    all.map(|s| if escape { unescape(s) } else { s.into() }).collect()
+}
+
 /// What the server does with the requests that do not say it, by the names of their options.
 fn defaults(args: &Args, vars: Map<String, Json>) -> Result<Map<String, Json>, Box<dyn std::error::Error>> {
     let mut out = Map::new();
@@ -340,6 +346,10 @@ fn defaults(args: &Args, vars: Map<String, Json>) -> Result<Map<String, Json>, B
     out.extend(breakers(args).map(|all| ("dry_sequence_breakers".to_string(), all.into())));
     if let Some(names) = args.get("--samplers") {
         out.insert("samplers".into(), names.split(';').collect());
+    }
+    let stops = stops(args, args.llama);
+    if !stops.is_empty() {
+        out.insert("stop".into(), stops.into());
     }
     if !vars.is_empty() {
         out.insert("chat_template_kwargs".into(), vars.into());
@@ -474,8 +484,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         None => serde_json::Map::new(),
     };
     if command == "template" {
-        let template = match flag("--template") {
-            Some(file) => Template::new(&std::fs::read_to_string(file)?, Vec::new())?,
+        let template = match args.text("--chat-template", "--template")? {
+            Some(text) => Template::of(&text, Vec::new())?,
             None => {
                 let path = flag("-m").ok_or("missing -m or --template")?;
                 Source::open(&path, &setup)?.template()?
@@ -489,9 +499,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     // The user's template, or the one of the model.
     let own = args.text("--chat-template", "--template")?;
-    // llama.cpp also takes the names of its built-in ones.
-    if let Some(text) = own.as_ref().filter(|text| !text.contains("{%") && !text.contains("{{")) {
-        return Err(format!("chat template {text:?}: it must be Jinja, names are not supported").into());
+    if let Some(text) = &own {
+        // Before a model is read for nothing.
+        Template::of(text, Vec::new())?;
     }
     let cache = match args.cache()? {
         "f32" => None,
@@ -649,6 +659,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("the prompt has {} tokens and the context is {limit}", ids.len()).into());
     }
     let mut sampler = sampler(&args, &tokenizer)?;
+    let stops = stops(&args, escape);
     let grammar = grammar(&args)?;
     let reference: Option<Vec<u32>> = match flag("--ref-ids") {
         Some(ids) => Some(ids.split_whitespace().map(str::parse).collect::<Result<_, _>>()?),
@@ -708,6 +719,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut talk = Chat::new(&model, &tokenizer, &template, session);
         talk.vars = vars;
         talk.grammar = grammar;
+        talk.stops = stops;
         if let Some(system) = args.text("--system", "--system-file")? {
             talk.push("system", &if escape { unescape(&system) } else { system });
         }
@@ -719,7 +731,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         print!("{prompt}");
         std::io::stdout().flush()?;
     }
-    let mut printer = Printer::default();
+    // One that is a special token has no text.
+    let ends: Vec<u32> = stops.iter().filter_map(|s| <[u32; 1]>::try_from(tokenizer.encode_raw(s, true)).ok()).flatten().collect();
+    let mut printer = Printer(TextStream::new(stops));
     let mut first = None;
     let t1 = Instant::now();
     // Steps of the large model, and what it did with the guesses.
@@ -733,13 +747,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             batch.submit(Request { prompt: ids.clone(), max: n, sampler, ignore_end: false, grammar, strengths: None, mark: None })?;
         }
         let (mut out, mut steps, mut drafted, mut accepted) = (Vec::new(), 0, 0, 0);
-        while !batch.is_idle() {
+        let mut ended = false;
+        while !ended && !batch.is_idle() {
             for (_, event) in setup.run(|| forja::no_grad(|| batch.step())) {
                 match event {
+                    // Guesses that were right after the end.
+                    Event::Token(_) if ended => {}
                     Event::Token(id) => {
                         first.get_or_insert_with(|| t1.elapsed());
                         printer.push(&tokenizer.bytes(id, false));
                         out.push(id);
+                        ended = printer.0.stopped() || ends.contains(&id);
                     }
                     Event::Failed(e) => return Err(e.into()),
                     _ => {}
@@ -754,12 +772,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         session.reserve(reserved);
         setup.run(|| {
-            generate_with(&model, &mut session, &tokenizer, &mut sampler, grammar.as_ref(), &ids, 0, n, |id| {
+            generate_until(&model, &mut session, &tokenizer, &mut sampler, grammar.as_ref(), &ids, 0, n, |id| {
                 first.get_or_insert_with(|| t1.elapsed());
                 printer.push(&tokenizer.bytes(id, false));
+                !printer.0.stopped() && !ends.contains(&id)
             })
         })?
     };
+    // As llama.cpp, which writes it.
+    print!("{}", printer.0.word().unwrap_or_default());
     printer.end();
     let total = t1.elapsed();
     let first = first.unwrap_or(total);

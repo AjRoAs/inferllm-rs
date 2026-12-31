@@ -50,7 +50,8 @@ Diferencias que quedan:
 - `cli -p MENSAJE` responde una vez y termina.
 - `-no-cnv` no vale en `cli`: para seguir un texto está `completion`.
 - La caché es `f32`, no `f16`. `-ctk` y `-ctv` tienen que ser iguales.
-- `--chat-template` toma una plantilla de Jinja, no el nombre de una de llama.cpp.
+- `--chat-template llama3` usa [la plantilla de ese nombre](#plantillas-por-nombre). llama.cpp solo lo hace con `--no-jinja`, salvo `chatml`.
+- `-r` no devuelve el turno a mitad de un texto: no hay modo interactivo en `completion`.
 - De las variables `LLAMA_ARG_*` se leen [las de lo que hay aquí](#variables).
 - `Vulkan0` no vale como dispositivo: la numeración es otra. Usa los ids de forja, `gpu:0`.
 
@@ -152,6 +153,8 @@ En `serve` son los valores de las peticiones que no los dan. Uno inválido impid
 
 Qué hace cada uno: [API.md](API.md#opciones-comunes-de-generar). `--min-keep` no existe en llama.cpp, que solo lo tiene en su API.
 
+`--reverse-prompt` (`-r`) acaba el texto en ese otro, y se puede repetir. En `completion` y `generate` se escribe también, como en llama.cpp; en `chat` y `serve` no. En `serve` vale para las peticiones sin `stop`. Con los nombres de llama.cpp, `\n` es un salto de línea.
+
 Solo en `generate` y `chat`:
 
 | Opción | Qué hace |
@@ -167,9 +170,18 @@ Solo en `generate` y `chat`:
 |---|---|---|
 | `--system` (`-sys`, `--system-prompt`), `--system-file` (`-sysf`, `--system-prompt-file`) | `chat` | Mensaje de sistema |
 | `--vars` (`--chat-template-kwargs`) | `chat` `serve` `template` | Variables de la plantilla: `'{"enable_thinking": false}'` |
-| `--chat-template` | `chat` `serve` | Plantilla de Jinja en lugar de la del modelo |
+| `--chat-template` | `chat` `serve` `template` | En lugar de la del modelo, una plantilla de Jinja o [el nombre de una](#plantillas-por-nombre) |
 | `--template` (`--chat-template-file`) | `chat` `serve` `template` | Lo mismo, de un archivo |
 | `--messages`, `--no-generation-prompt` | `template` | Lista de mensajes en JSON; sin abrir la respuesta |
+
+### Plantillas por nombre
+
+Para los archivos que no traen la suya, o la traen mal. Son las 54 de llama.cpp y dan el mismo texto:
+
+`bailing`, `bailing-think`, `bailing2`, `chatglm3`, `chatglm4`, `chatml`, `command-r`, `deepseek`, `deepseek2`, `deepseek3`, `deepseek-ocr`, `exaone3`, `exaone4`, `exaone-moe`, `falcon3`, `gemma`, `gigachat`, `glmedge`, `gpt-oss`, `granite`, `granite-4.0`, `granite-4.1`, `grok-2`, `hunyuan-dense`, `hunyuan-moe`, `hunyuan-vl`, `kimi-k2`, `llama2`, `llama2-sys`, `llama2-sys-bos`, `llama2-sys-strip`, `llama3`, `llama4`, `megrez`, `minicpm`, `mistral-v1`, `mistral-v3`, `mistral-v3-tekken`, `mistral-v7`, `mistral-v7-tekken`, `monarch`, `openchat`, `orion`, `pangu-embedded`, `phi3`, `phi4`, `rwkv-world`, `seed_oss`, `smolvlm`, `solar-open`, `vicuna`, `vicuna-orca`, `yandex`, `zephyr`.
+
+- **La del modelo es mejor si la trae:** estas no saben de herramientas ni de razonamiento. Una petición con `tools` es un error.
+- **No se comprueba que sea la del modelo.** Con otra responde, pero peor.
 
 ### Servidor
 

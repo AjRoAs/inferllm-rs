@@ -60,6 +60,26 @@ pub fn generate_with(
     max: usize,
     mut each: impl FnMut(u32),
 ) -> forja::Result<Vec<u32>> {
+    let each = |id| {
+        each(id);
+        true
+    };
+    generate_until(model, session, tokenizer, sampler, grammar, text, read, max, each)
+}
+
+/// [`generate_with`] that ends when `each` says `false`, after the token that it got.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_until(
+    model: &Model,
+    session: &mut Session,
+    tokenizer: &Tokenizer,
+    sampler: &mut Sampler,
+    grammar: Option<&Grammar>,
+    text: &[u32],
+    read: usize,
+    max: usize,
+    mut each: impl FnMut(u32) -> bool,
+) -> forja::Result<Vec<u32>> {
     if max == 0 || text.len() <= read {
         return Ok(Vec::new());
     }
@@ -80,7 +100,9 @@ pub fn generate_with(
                 break;
             }
             tokens.push(id);
-            each(id);
+            if !each(id) {
+                break;
+            }
             if let Some(state) = &mut state {
                 state.advance(&vocab[id as usize]);
                 if state.can_finish() && state.first_bytes().is_empty() {

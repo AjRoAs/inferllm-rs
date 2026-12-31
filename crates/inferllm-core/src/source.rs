@@ -368,9 +368,9 @@ impl Source {
         Template::from_metadata(&self.metadata, &self.tokenizer()?)
     }
 
-    /// Another chat template for this model, in Jinja.
+    /// Another chat template for this model: in Jinja, or one of [`crate::template::names`].
     pub fn template_of(&self, text: &str) -> Result<Template> {
-        Template::new(text, self.tokenizer()?.named_tokens(&self.metadata))
+        Template::of(text, self.tokenizer()?.named_tokens(&self.metadata))
     }
 
     /// Decides which device holds each layer, when `--device` gives several, for sequences of up to

@@ -9,6 +9,7 @@ use forja::io::gguf::Value as Meta;
 use forja::{Error, Result};
 use serde_json::{Map, Value as Json};
 
+/// A chat template that is ready to write conversations.
 pub struct Template {
     source: String,
     jinja: Jinja,
@@ -32,6 +33,17 @@ impl Template {
     pub fn new(source: &str, tokens: Vec<(&'static str, String)>) -> Result<Template> {
         let jinja = Jinja::new(source).map_err(err)?;
         Ok(Template { source: source.into(), jinja, tokens })
+    }
+
+    /// As [`Template::new`], and `text` can also be one of [`names`].
+    pub fn of(text: &str, tokens: Vec<(&'static str, String)>) -> Result<Template> {
+        // Any text is Jinja, and one like this would be the whole prompt.
+        if text.contains("{%") || text.contains("{{") {
+            return Template::new(text, tokens);
+        }
+        let known = || names().collect::<Vec<_>>().join(", ");
+        let source = named(text.trim()).ok_or_else(|| err(format!("{text:?} is not Jinja, nor one of {}", known())))?;
+        Template::new(&source, tokens)
     }
 
     /// The Jinja text.
@@ -81,5 +93,8 @@ fn plain_message(message: &Json) -> Json {
     Json::Object(fields)
 }
 
+mod named;
 #[cfg(test)]
 mod tests;
+
+pub use named::{named, names};

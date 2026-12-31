@@ -97,7 +97,7 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 | Reutilizar un trozo del medio del prompt | llama.cpp (`n_cache_reuse`) | No sirve con estados recurrentes |
 | `t_max_predict_ms`, `n_indent`, `post_sampling_probs`, `grammar_lazy`, `echo`, `suffix` | llama.cpp | Hoy son un error |
 | GBNF: tokens (`<[10]>`, `<think>`, `!<...>`) | llama.cpp | Hoy son un error |
-| `-hfd`, token de Hugging Face en el gestor de modelos, plantillas por nombre, `--reverse-prompt` | llama.cpp | |
+| `-hfd`, token de Hugging Face en el gestor de modelos | llama.cpp | |
 | Beam search, embeddings como prompt | vLLM | Al final: poco uso |
 | Embeddings, rerank y clasificación | llama.cpp, vLLM | Fase 6 |
 | `/v1/audio/*`, `/v1/realtime`, `/tts`, `/v1/images/generations` | según el motor | Fase 9 |

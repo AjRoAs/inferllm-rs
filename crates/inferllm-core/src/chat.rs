@@ -3,7 +3,7 @@
 
 use crate::batch::{common, mark};
 use crate::model::{BATCH, Part};
-use crate::{Grammar, Model, Sampler, Session, Template, Tokenizer, generate_with};
+use crate::{Grammar, Model, Sampler, Session, Template, TextStream, Tokenizer, generate_until};
 use forja::{Error, Result};
 use serde_json::{Map, Value as Json, json};
 
@@ -19,6 +19,8 @@ pub struct Chat<'a> {
     pub vars: Map<String, Json>,
     /// What every answer has to follow.
     pub grammar: Option<Grammar>,
+    /// An answer ends before any of these texts.
+    pub stops: Vec<String>,
 }
 
 /// What one answer took.
@@ -49,6 +51,7 @@ impl<'a> Chat<'a> {
             messages: Vec::new(),
             vars: Map::new(),
             grammar: None,
+            stops: Vec::new(),
         }
     }
 
@@ -95,7 +98,7 @@ impl<'a> Chat<'a> {
         }
     }
 
-    fn answer(&mut self, sampler: &mut Sampler, max: usize, each: impl FnMut(u32)) -> Result<Turn> {
+    fn answer(&mut self, sampler: &mut Sampler, max: usize, mut each: impl FnMut(u32)) -> Result<Turn> {
         let messages = Json::Array(self.messages.clone());
         let text = self.template.render(&messages, &self.vars, true)?;
         let ids = self.tokenizer.encode_chat(&text);
@@ -115,7 +118,8 @@ impl<'a> Chat<'a> {
             self.read(&ids, without.and_then(|text| mark(&ids, &self.tokenizer.encode_chat(&text))));
         }
         let read = self.session.len();
-        let out = generate_with(
+        let (mut stream, mut text) = (TextStream::new(self.stops.clone()), String::new());
+        let out = generate_until(
             self.model,
             &mut self.session,
             self.tokenizer,
@@ -124,10 +128,15 @@ impl<'a> Chat<'a> {
             &ids,
             read,
             max.min(context - ids.len()),
-            each,
+            |id| {
+                each(id);
+                text += &stream.push(&self.tokenizer.bytes(id, false));
+                !stream.stopped()
+            },
         )?;
+        text += &stream.finish();
         let turn = Turn {
-            text: self.tokenizer.decode(&out, false),
+            text,
             prompt: ids.len(),
             read: ids.len() - kept,
             tokens: out.len(),

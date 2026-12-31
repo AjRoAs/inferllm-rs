@@ -1243,6 +1243,21 @@ fn defaults_of_the_server() {
     assert_eq!(ask("/v1/completions", json!({"prompt": "hello", "max_tokens": 3}))["choices"][0]["text"], want("hello", 3));
     let props = send(address, &request("GET", "/props", "", "")).json();
     assert_eq!(props["default_generation_settings"]["params"]["n_predict"], 7);
+
+    // `--reverse-prompt`: an empty list is none.
+    let all = want("hello", 7);
+    let end = all.chars().nth(2).unwrap().to_string();
+    let (address, _) = start_with("defaults-stop", 1, None, json!({"temperature": 0, "n_predict": 7, "stop": [end]}));
+    let cut = all.split(&end).next().unwrap();
+    for path in ["/completion", "/v1/completions"] {
+        let text = |body: Json| {
+            let said = post(address, path, body).json();
+            said.get("content").unwrap_or(&said["choices"][0]["text"]).clone()
+        };
+        assert_eq!(text(json!({"prompt": "hello"})), cut);
+        assert_eq!(text(json!({"prompt": "hello", "stop": []})), cut);
+        assert_eq!(text(json!({"prompt": "hello", "stop": ["\u{1}no"]})), all);
+    }
 }
 
 #[test]

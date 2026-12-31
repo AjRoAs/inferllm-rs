@@ -150,3 +150,24 @@ fn hostile_templates_fail() {
         assert!(took < 10, "{shown}: {took} s");
     }
 }
+
+/// Written by scripts/gen_named_templates.py: the conversations, and by the name of each template what llama.cpp makes
+/// of them, without and with the start of an answer.
+#[test]
+fn named_as_llama() {
+    let all: Json = serde_json::from_str(include_str!("../../../../tests/data/named_templates.json")).unwrap();
+    let want = all["templates"].as_object().unwrap();
+    let known: std::collections::BTreeSet<&str> = names().collect();
+    assert_eq!(known, want.keys().map(String::as_str).collect());
+    for (name, texts) in want {
+        let template = Template::of(name, Vec::new()).unwrap();
+        for (messages, texts) in all["conversations"].as_array().unwrap().iter().zip(texts.as_array().unwrap()) {
+            for (answer, text) in [false, true].into_iter().zip(texts.as_array().unwrap()) {
+                assert_eq!(template.render(messages, &Map::new(), answer).unwrap(), text.as_str().unwrap(), "{name}: {messages}");
+            }
+        }
+        let tools = Map::from_iter([("tools".to_string(), json!([{}]))]);
+        assert!(template.render(&json!([]), &tools, true).is_err_and(|e| e.to_string().contains("does not take tools")));
+    }
+    assert!(Template::of("llama9", Vec::new()).is_err_and(|e| e.to_string().contains("llama4")));
+}
