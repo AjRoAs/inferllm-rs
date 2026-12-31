@@ -340,8 +340,21 @@ pub(super) fn tokenizer_metadata(
     } else {
         let regex = bytes.iter().filter_map(|p| p["pattern"]["Regex"].as_str());
         let regex = regex.collect::<Vec<_>>().join("\n");
-        let split = SPLITS.iter().find(|(r, _)| *r == regex);
-        let (_, pre) = split.ok_or_else(|| wrong(format!("words cut by {regex:?} are not supported")))?;
+        let pre = match &bytes[..] {
+            // SmolLM: the regular expression is the one that `ByteLevel` has inside.
+            [digits, cut]
+                if digits["type"] == "Digits"
+                    && digits["individual_digits"] == true
+                    && cut["use_regex"] != false
+                    && cut["add_prefix_space"] == false =>
+            {
+                "smollm"
+            }
+            _ => {
+                let split = SPLITS.iter().find(|(r, _)| *r == regex);
+                split.ok_or_else(|| wrong(format!("words cut by {regex:?} are not supported")))?.1
+            }
+        };
         put("model", Value::String("gpt2".into()));
         put("pre", Value::String(pre.to_string()));
         let merges = merges()?.into_iter().map(|(a, b)| Value::String(format!("{a} {b}")));
@@ -441,6 +454,18 @@ pub(super) mod tests {
         tekken["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!(SPLITS[4].0);
         let g = tokenizer_metadata(&tekken, &about, &config, &[]).unwrap();
         assert_eq!(g["tokenizer.ggml.pre"].as_str(), Some("tekken"));
+
+        let mut smollm = tekken;
+        smollm["pre_tokenizer"]["pretokenizers"] = json!([
+            {"type": "Digits", "individual_digits": true},
+            {"type": "ByteLevel", "add_prefix_space": false, "use_regex": true}]);
+        let g = tokenizer_metadata(&smollm, &about, &config, &[]).unwrap();
+        assert_eq!(g["tokenizer.ggml.pre"].as_str(), Some("smollm"));
+        for (step, key, value) in [(0, "individual_digits", false), (1, "add_prefix_space", true), (1, "use_regex", false)] {
+            let mut other = smollm.clone();
+            other["pre_tokenizer"]["pretokenizers"][step][key] = json!(value);
+            assert!(read(&other, &about, &config).is_err(), "{key}");
+        }
     }
 
     /// Ids 0-2 special, the bytes of a line break and of `é`, and pieces.

@@ -79,3 +79,8 @@ for t in TEXTS + MORE:
     fixed = lambda w: any(regex.fullmatch(p, w) for p in HUNYUAN[:2])
     words = [w for part in cut for w in ([part] if fixed(part) else isolate(HUNYUAN[2], [part]))]
     print(f"(Split::Hunyuan, {json.dumps(t, ensure_ascii=False)}, &{json.dumps(words, ensure_ascii=False)}),")
+
+GPT2 = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
+for t in TEXTS + MORE:
+    words = [w for part in isolate(r"\p{N}", [t]) for w in isolate(GPT2, [part])]
+    print(f"(Split::Smollm, {json.dumps(t, ensure_ascii=False)}, &{json.dumps(words, ensure_ascii=False)}),")

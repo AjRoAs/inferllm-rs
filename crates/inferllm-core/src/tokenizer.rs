@@ -80,6 +80,8 @@ enum Split {
     /// `hunyuan-dense`: numbers in groups of up to three digits and runs of Chinese and Japanese
     /// apart from the rest.
     Hunyuan,
+    /// `smollm`: numbers one digit at a time, and the rest as GPT-2.
+    Smollm,
 }
 
 impl Split {
@@ -90,6 +92,7 @@ impl Split {
             "tekken" | "pixtral" => Split::Tekken,
             "qwen35" => Split::Qwen35,
             "hunyuan-dense" => Split::Hunyuan,
+            "smollm" => Split::Smollm,
             other => return Err(err(format!("pre-tokenizer {other:?} is not supported"))),
         })
     }
@@ -443,6 +446,9 @@ fn words(text: &str, split: Split) -> Vec<&str> {
     if split == Split::Hunyuan {
         return hunyuan_words(text);
     }
+    if split == Split::Smollm {
+        return smollm_words(text);
+    }
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let n = chars.len();
     let at = |i: usize| chars.get(i).map(|c| c.1);
@@ -605,6 +611,41 @@ fn hunyuan_words(text: &str) -> Vec<&str> {
         }
         if start < i {
             out.push(&run[at(start)..]);
+        }
+    }
+    out
+}
+
+/// The two regexes of `smollm`: `\p{N}`, and over what is between those the one of GPT-2,
+/// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`.
+fn smollm_words(text: &str) -> Vec<&str> {
+    let number = |c: char| c.general_category_group() == GeneralCategoryGroup::Number;
+    let letter = |c: char| c.general_category_group() == GeneralCategoryGroup::Letter;
+    let mut out = Vec::new();
+    for part in text.split_inclusive(number) {
+        let digit = part.chars().next_back().filter(|&c| number(c)).map_or(0, char::len_utf8);
+        let (mut left, digit) = part.split_at(part.len() - digit);
+        while !left.is_empty() {
+            let short = ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"].into_iter().find(|s| left.starts_with(s));
+            let word = left.strip_prefix(' ').unwrap_or(left);
+            let end = match (short, word.chars().next()) {
+                (Some(short), _) => short.len(),
+                (_, Some(first)) if !first.is_whitespace() => {
+                    let other = |c: char| c.is_whitespace() || letter(c) != letter(first);
+                    left.len() - word.len() + word.find(other).unwrap_or(word.len())
+                }
+                // As in `words`: the last space goes with the text that follows.
+                _ => match left.find(|c: char| !c.is_whitespace()) {
+                    Some(end) => left[..end].char_indices().next_back().map_or(end, |(i, _)| if i > 0 { i } else { end }),
+                    None => left.len(),
+                },
+            };
+            let (word, rest) = left.split_at(end);
+            out.push(word);
+            left = rest;
+        }
+        if !digit.is_empty() {
+            out.push(digit);
         }
     }
     out
@@ -1039,6 +1080,22 @@ mod tests {
         (Split::Hunyuan, "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、", "abc", "漢字", "123", "kana", " ", "カナ", "  ", "5", " ", " x"]),
         (Split::Hunyuan, "(hola) .config --flag ¡Eh! #1a \u{200b}\u{200b} x\u{200b}\u{200b}5\u{0001}", &["(hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " ", "\u{200b}\u{200b}", " x", "\u{200b}\u{200b}", "5", "\u{0001}"]),
         (Split::Hunyuan, "a  12345 b   \n 6\n\n7 …«sí»", &["a", "  ", "123", "45", " b", "   \n", " ", "6", "\n\n", "7", " …«", "sí", "»"]),
+        (Split::Smollm, "Hello world's end, I'M here; they'LL see", &["Hello", " world", "'s", " end", ",", " I", "'", "M", " here", ";", " they", "'", "LL", " see"]),
+        (Split::Smollm, "1234567 numbers 3.14159 and 2026-12-22", &["1", "2", "3", "4", "5", "6", "7", " numbers", " ", "3", ".", "1", "4", "1", "5", "9", " and", " ", "2", "0", "2", "6", "-", "1", "2", "-", "2", "2"]),
+        (Split::Smollm, "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        (Split::Smollm, "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\t", "and", "\r", "\n", "windows", "\r\n\r", "\n", "lines", " \n"]),
+        (Split::Smollm, "¿Qué tal? ¡Ñandú! café naïve", &["¿", "Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"]),
+        (Split::Smollm, "日本語のテキスト、句読点。", &["日本語のテキスト", "、", "句読点", "。"]),
+        (Split::Smollm, "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"]),
+        (Split::Smollm, "a\n\n\nb \t\n c", &["a", "\n\n", "\n", "b", " \t\n", " c"]),
+        (Split::Smollm, "x'y 'tis 'Re 'vE", &["x", "'", "y", " '", "tis", " '", "Re", " '", "vE"]),
+        (Split::Smollm, "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
+        (Split::Smollm, "   ", &["   "]),
+        (Split::Smollm, "trailing space ", &["trailing", " space", " "]),
+        (Split::Smollm, "été ́A ́́b 5́ !́", &["e", "́", "te", "́", " ́", "A", " ́́", "b", " ", "5", "́", " !́"]),
+        (Split::Smollm, "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、", "abc漢字", "1", "2", "3", "kana", " カナ", "  ", "5", " ", " x"]),
+        (Split::Smollm, "(hola) .config --flag ¡Eh! #1a \u{200b}\u{200b} x\u{200b}\u{200b}5\u{0001}", &["(", "hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " \u{200b}\u{200b}", " x", "\u{200b}\u{200b}", "5", "\u{0001}"]),
+        (Split::Smollm, "a  12345 b   \n 6\n\n7 …«sí»", &["a", "  ", "1", "2", "3", "4", "5", " b", "   \n ", "6", "\n\n", "7", " …«", "sí", "»"]),
     ];
 
     #[test]

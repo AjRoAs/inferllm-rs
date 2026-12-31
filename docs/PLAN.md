@@ -84,7 +84,7 @@ El `pre` del tokenizador tiene que ser uno conocido: es cosa de la fase 2. Las p
 
 Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se puede abrir el archivo.
 
-- **Pre-tokenizadores de BPE:** llama.cpp conoce 104 nombres, repartidos en 66 casos; aquí hay 5 divisiones. Se hace una tabla de nombre a expresión, no una función por modelo.
+- **Pre-tokenizadores de BPE:** llama.cpp conoce 104 nombres, repartidos en 66 casos; aquí hay 6 divisiones. Se hace una tabla de nombre a expresión, no una función por modelo.
 - **Tipos de vocabulario que faltan:** WordPiece (BERT), Unigram (T5), RWKV y PLaMo 2 y 3.
 - **NFC** donde `tokenizer.json` lo pide.
 - **Plantillas:** `include`, `call`, herencia y bucles recursivos de Jinja, dentro de los límites de `crates/inferllm-core/src/jinja.rs`.
