@@ -137,6 +137,8 @@ Valen en las tres rutas de texto y en `/infill`, salvo lo que diga la columna. U
 | `samplers` | todos | Los pasos y su orden, que puede ser cualquiera: `["penalties", "dry", "top_n_sigma", "top_k", "typ_p", "top_p", "min_p", "xtc", "temperature"]`. Uno que no está no se aplica |
 | `logit_bias` | | `{"ID": sesgo}`. Las de llama.cpp admiten también `[[ID o texto, sesgo], ...]` y `false` para prohibir |
 | `stop` | | Un texto o una lista de hasta 16. No sale en la respuesta |
+| `t_max_predict_ms` | -1 | Pasado ese tiempo desde el primer token, el texto acaba en el siguiente salto de línea. Sin saltos de línea no acaba. 0 o menos lo apaga |
+| `n_indent` | 0 | El texto acaba antes de una línea con menos espacios o tabuladores que estos al principio. La primera no cuenta, y una línea vacía sí. Para completar código |
 | `ignore_eos` | `false` | En las de llama.cpp el token de fin no se escribe nunca; en las de OpenAI, se sigue después de él |
 | `grammar` | | Gramática GBNF |
 | `json_schema` | | Esquema JSON. `{}` es cualquier objeto |
@@ -147,7 +149,7 @@ Valen en las tres rutas de texto y en `/infill`, salvo lo que diga la columna. U
 
 Solo una de `grammar`, `json_schema`, `response_format` y `structured_outputs`. En las rutas de OpenAI, `presence_penalty` y `frequency_penalty` ven solo la respuesta, salvo que se dé `repeat_penalty` o `repeat_last_n`: entonces ven los últimos tokens, prompt incluido, como en llama.cpp.
 
-**Son un error si se activan**, y se aceptan con el valor que las apaga: `adaptive_target`, `n_indent`, `t_max_predict_ms`, `reasoning_budget_tokens`, `grammar_lazy` y `post_sampling_probs`.
+**Son un error si se activan**, y se aceptan con el valor que las apaga: `adaptive_target`, `reasoning_budget_tokens` y `grammar_lazy`. `post_sampling_probs` solo vale en `/completion` e `/infill`.
 
 ### Listas de opciones y expresiones regulares
 
@@ -250,7 +252,10 @@ Se ignoran `model` (salvo con [varios](#varios-a-la-vez)), `metadata`, `cache_co
 
 ## Texto, forma de OpenAI
 
-`POST /v1/completions`. `prompt` es un texto, una lista de tokens o una lista de cualquiera de los dos (hasta 128 textos por petición, contando `n`). `max_tokens` es 16 por defecto, como en OpenAI. `logprobs` va de 0 a 5. `echo`, `suffix` y un `best_of` mayor que `n` son un error.
+`POST /v1/completions`. `prompt` es un texto, una lista de tokens o una lista de cualquiera de los dos (hasta 128 textos por petición, contando `n`). `max_tokens` es 16 por defecto, como en OpenAI. `logprobs` va de 0 a 5. Un `best_of` mayor que `n` es un error. llama.cpp no admite estas dos:
+
+- **`echo`** pone el prompt delante del texto. Con `logprobs` es un error: no se calculan los del prompt.
+- **`suffix`** es lo que va después del hueco, y `prompt` lo que va antes. Usa los tokens del modelo para esto (FIM); si no los tiene, da 501. No se recorta: tiene que caber. Para añadir otros archivos está [`/infill`](#infill).
 
 ## Texto, forma de llama.cpp
 
@@ -263,6 +268,7 @@ curl http://127.0.0.1:8080/completion -d '{"prompt": "La capital de Francia es",
 | Campo | Notas |
 |---|---|
 | `n_probs`, `logprobs` | Alternativas de cada token, hasta 1000. Salen en `completion_probabilities` |
+| `post_sampling_probs` | Con `n_probs`, las probabilidades con las que se eligió el token, después de todos los pasos: `prob` y `top_probs` en vez de `logprob` y `top_logprobs`. Con `temperature` 0 es un solo token, con 1. Con gramática, solo salen los que ella permite |
 | `return_tokens` | Los ids en `tokens`. En un stream van siempre |
 | `timings_per_token` | `timings` en cada parte del stream |
 | `response_fields` | Solo estos campos en la respuesta final: `["content", "generation_settings/n_predict"]` |

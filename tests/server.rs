@@ -260,7 +260,11 @@ fn wrong_requests_are_refused() {
         ("/v1/completions", json!({"prompt": "a", "stream": 1})),
         ("/v1/completions", json!({"prompt": "a", "n": 1000})),
         ("/v1/completions", json!({"prompt": "a", "logprobs": 6})),
-        ("/v1/completions", json!({"prompt": "a", "echo": true})),
+        ("/v1/completions", json!({"prompt": "a", "echo": true, "logprobs": 1})),
+        ("/v1/completions", json!({"prompt": "a", "suffix": 1})),
+        ("/v1/completions", json!({"prompt": "a", "logprobs": 1, "post_sampling_probs": true})),
+        ("/v1/completions", json!({"prompt": "a", "n_indent": -1})),
+        (chat, json!({"messages": user, "echo": true})),
         ("/v1/completions", json!({"prompt": "a", "logit_bias": {"9999": 1}})),
         ("/v1/completions", json!({"prompt": "a", "logit_bias": {"5": 200}})),
         ("/v1/completions", json!({"prompt": "a", "presence_penalty": 3.0})),
@@ -1258,6 +1262,92 @@ fn defaults_of_the_server() {
         assert_eq!(text(json!({"prompt": "hello", "stop": []})), cut);
         assert_eq!(text(json!({"prompt": "hello", "stop": ["\u{1}no"]})), all);
     }
+}
+
+/// `n_indent` and `t_max_predict_ms`, with a grammar that says what the model writes.
+#[test]
+fn ends_of_code() {
+    let (address, _) = start_with("ends", 2, None, json!({"temperature": 0}));
+    let code = "f:\n  a\n \t b\n c\n  d\n";
+    let grammar = format!("root ::= {}", json!(code));
+    let ask = |extra: Json| {
+        let mut body = json!({"prompt": "x", "grammar": grammar, "stop": ["c"]});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        body
+    };
+    for (indent, want, stop) in [(0, "f:\n  a\n \t b\n ", "word"), (1, "f:\n  a\n \t b\n ", "word"),
+        (2, "f:\n  a\n \t b\n ", "limit"), (3, "f:\n  ", "limit")]
+    {
+        let body = ask(json!({"n_indent": indent, "stop": if indent < 2 { vec!["c"] } else { vec![] }}));
+        let whole = post(address, "/completion", body.clone()).json();
+        assert_eq!((&whole["content"], &whole["stop_type"]), (&json!(want), &json!(stop)), "{indent}");
+        let mut body = body;
+        body["stream"] = true.into();
+        let parts = post(address, "/completion", body).body;
+        let parts: Vec<Json> = parts.split_terminator("\n\n").map(|l| serde_json::from_str(&l["data: ".len()..]).unwrap()).collect();
+        assert_eq!(parts.iter().map(|p| p["content"].as_str().unwrap()).collect::<String>(), want);
+        assert_eq!(parts.last().unwrap()["stop_type"], stop);
+    }
+    // The word goes first where the line would be cut before it.
+    let both = post(address, "/completion", ask(json!({"n_indent": 2}))).json();
+    assert_eq!((&both["stop_type"], &both["stopping_word"]), (&json!("word"), &json!("c")), "{both}");
+    let chat = post(address, "/v1/completions", ask(json!({"n_indent": 3, "max_tokens": 99}))).json();
+    assert_eq!((&chat["choices"][0]["text"], &chat["choices"][0]["finish_reason"]), (&json!("f:\n  "), &json!("length")));
+
+    let grammar = format!("root ::= {}", json!("line\n".repeat(80)));
+    let timed = post(address, "/completion", json!({"prompt": "x", "grammar": grammar, "t_max_predict_ms": 1})).json();
+    let text = timed["content"].as_str().unwrap();
+    assert!(text.ends_with('\n') && text.len() < 5 * 80, "{text:?}");
+    assert_eq!(timed["stop_type"], "limit");
+    let free = post(address, "/completion", json!({"prompt": "x", "grammar": grammar, "t_max_predict_ms": 0})).json();
+    assert_eq!(free["content"], "line\n".repeat(80));
+}
+
+#[test]
+fn probabilities_after_the_steps() {
+    let (address, _) = start("drawn", 1, None);
+    let ask = |extra: Json| {
+        let mut body = json!({"prompt": "hello", "n_predict": 4, "n_probs": 5, "post_sampling_probs": true, "seed": 3});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let said = post(address, "/completion", body).json();
+        assert_eq!(said["generation_settings"]["post_sampling_probs"], true);
+        said["completion_probabilities"].as_array().unwrap().clone()
+    };
+    for one in ask(json!({"top_k": 3, "top_p": 1, "min_p": 0})) {
+        let top = one["top_probs"].as_array().unwrap();
+        let sum: f64 = top.iter().map(|t| t["prob"].as_f64().unwrap()).sum();
+        assert!(top.len() == 3 && (sum - 1.0).abs() < 1e-5, "{one}");
+        assert!(top.iter().any(|t| t["id"] == one["id"] && t["prob"] == one["prob"]), "{one}");
+        assert!(one.get("logprob").is_none());
+    }
+    for one in ask(json!({"temperature": 0})) {
+        assert_eq!((&one["prob"], one["top_probs"].as_array().unwrap().len()), (&json!(1.0), 1));
+    }
+}
+
+#[test]
+fn echo_and_suffix() {
+    let (address, want) = start_with("echo", 2, None, json!({"temperature": 0, "max_tokens": 5}));
+    let ask = |body: Json| post(address, "/v1/completions", body);
+    let texts = |said: Json| -> Vec<String> {
+        said["choices"].as_array().unwrap().iter().map(|c| c["text"].as_str().unwrap().into()).collect()
+    };
+    let (a, b) = (format!("hello{}", want("hello", 5)), format!("a{}", want("a", 5)));
+    let both = json!({"prompt": ["hello", "a"], "echo": true});
+    assert_eq!(texts(ask(both.clone()).json()), [a.clone(), b.clone()]);
+    let mut stream = both;
+    stream["stream"] = true.into();
+    let mut got = [String::new(), String::new()];
+    for part in ask(stream).events() {
+        let one = &part["choices"][0];
+        got[one["index"].as_u64().unwrap() as usize] += one["text"].as_str().unwrap();
+    }
+    assert_eq!(got, [a.clone(), b]);
+    let ids = post(address, "/tokenize", json!({"content": "hello"})).json()["tokens"].clone();
+    assert_eq!(texts(ask(json!({"prompt": ids, "echo": true})).json()), [a]);
+    // This model has no tokens for it.
+    assert_eq!(texts(ask(json!({"prompt": "hello", "suffix": ""})).json()), [want("hello", 5)]);
+    assert_eq!(ask(json!({"prompt": "hello", "suffix": "x"})).status, 501);
 }
 
 #[test]

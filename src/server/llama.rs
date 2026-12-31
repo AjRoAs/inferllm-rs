@@ -17,10 +17,8 @@ const FIM_BATCH: usize = 2048;
 const ANY_SEED: u32 = u32::MAX;
 /// An option that is not done here, and the values with which it does nothing.
 type Off = (&'static str, fn(f64) -> bool);
-const OFF: [Off; 4] = [
+const OFF: [Off; 2] = [
     ("adaptive_target", |v| v < 0.0),
-    ("n_indent", |v| v == 0.0),
-    ("t_max_predict_ms", |v| v <= 0.0),
     ("reasoning_budget_tokens", |v| v < 0.0),
 ];
 
@@ -240,14 +238,23 @@ impl Server<'_> {
         }
     }
 
-    /// The prompt of `/infill`: what goes before the cursor, what goes after it and other files, cut to
-    /// what fits as llama.cpp cuts it.
-    fn infill(&self, body: &Map<String, Json>, max: usize) -> Result<Vec<u32>, Refusal> {
+    /// `before` and `after` as a model that fills in the middle reads them.
+    pub(super) fn around(&self, before: &[u32], after: &[u32]) -> Result<Vec<u32>, Refusal> {
         let fim = self.tokenizer.fim;
         let (Some(prefix), Some(suffix), Some(middle)) = (fim.prefix, fim.suffix, fim.middle) else {
             let why = "the model has no tokens to fill in the middle of a text";
             return Err(Refusal(501, why.into(), None));
         };
+        let bos = self.tokenizer.bos.filter(|_| self.tokenizer.add_bos);
+        Ok([bos.as_slice(), &[prefix], before, &[suffix], after, &[middle]].concat())
+    }
+
+    /// The prompt of `/infill`: what goes before the cursor, what goes after it and other files, cut to
+    /// what fits as llama.cpp cuts it.
+    fn infill(&self, body: &Map<String, Json>, max: usize) -> Result<Vec<u32>, Refusal> {
+        let fim = self.tokenizer.fim;
+        // Before the rest, for one that cannot.
+        self.around(&[], &[])?;
         let raw = |s: &str| self.tokenizer.encode_raw(s, false);
         let code = |name: &str| match body.get(name) {
             Some(v) if !v.is_null() => self.mixed(v, false, false),
@@ -300,16 +307,7 @@ impl Server<'_> {
         let after = &after[..after.len().min((batch / 4).saturating_sub(2 + prompt.len()))];
         let room = (self.context - batch).saturating_sub(2 * max.min(self.context / 8));
         let extra = &extra[extra.len().saturating_sub(room)..];
-        let bos = self.tokenizer.bos.filter(|_| self.tokenizer.add_bos);
-        let mut ids = extra.to_vec();
-        ids.extend(bos);
-        ids.push(prefix);
-        ids.extend(before);
-        ids.extend(prompt);
-        ids.push(suffix);
-        ids.extend(after);
-        ids.push(middle);
-        Ok(ids)
+        Ok([extra, &self.around(&[before, &prompt].concat(), after)?].concat())
     }
 
     /// Reads the options of `/completion`.
@@ -322,9 +320,7 @@ impl Server<'_> {
         if probs > MAX_PROBS {
             return bad(format!("n_probs must be up to {MAX_PROBS}"));
         }
-        if probs > 0 && flag(given("post_sampling_probs"), "post_sampling_probs")? {
-            return bad("post_sampling_probs is not supported");
-        }
+        let drawn = flag(given("post_sampling_probs"), "post_sampling_probs")?;
         let grammar = parse_grammar(body)?;
         let fields = match given("response_fields") {
             None => Some(Vec::new()),
@@ -352,9 +348,10 @@ impl Server<'_> {
         let mut sampler = Sampler::new(temperature, top_k, top_p, min_p, seed.into());
         sampler.presence_penalty = presence;
         sampler.frequency_penalty = frequency;
-        let Tuned { chain, breakers, repeat, last, strengths } = tune(body, &mut sampler, self.context, self.face)?;
+        let Tuned { chain, breakers, repeat, last, strengths, limits } = tune(body, &mut sampler, self.context, self.face)?;
         sampler.last = Some(last);
         sampler.raw_logprobs = true;
+        sampler.chain_logprobs = drawn;
         sampler.top_logprobs = (probs > 0).then_some(probs);
         sampler.logit_bias = self.biases(given("logit_bias"))?;
         let ignore_end = flag(given("ignore_eos"), "ignore_eos")?;
@@ -387,7 +384,7 @@ impl Server<'_> {
             "stop": stops, "max_tokens": max, "n_predict": max, "n_keep": 0, "n_discard": 0,
             "ignore_eos": ignore_end, "stream": stream, "n_probs": probs, "min_keep": sampler.min_keep,
             "grammar": given("grammar").cloned().unwrap_or_else(|| "".into()),
-            "samplers": chain, "timings_per_token": timings, "post_sampling_probs": false,
+            "samplers": chain, "timings_per_token": timings, "post_sampling_probs": drawn,
             "lora": strengths.iter().enumerate().map(|(id, scale)| json!({"id": id, "scale": scale})).collect::<Json>(),
         });
         Ok(Native {
@@ -409,6 +406,8 @@ impl Server<'_> {
                 stream,
                 usage: false,
                 strengths,
+                limits,
+                echoes: Vec::new(),
             },
             silent: max == 0,
             tokens: stream || flag(given("return_tokens"), "return_tokens")?,
@@ -501,7 +500,7 @@ impl Server<'_> {
                     part["timings"] = timings(choice, ask.prompts[index / ask.n].len(), choice.ids.len());
                 }
                 if let Some((lp, _)) = &choice.last_lp {
-                    part["completion_probabilities"] = self.probabilities(std::slice::from_ref(lp));
+                    part["completion_probabilities"] = self.probabilities(std::slice::from_ref(lp), ask.sampler.chain_logprobs);
                 }
                 lines += &format!("data: {part}\n\n");
                 sent[index] = choice.ids.len();
@@ -523,7 +522,8 @@ impl Server<'_> {
             true => ("", &[][..]),
             false => (choice.text.as_str(), if native.tokens { &choice.ids[..] } else { &[] }),
         };
-        let word = choice.stream.word().filter(|_| !native.silent);
+        // A text can be cut before the word that came with the last token.
+        let word = choice.stream.word().filter(|_| !native.silent && choice.finish != Some("length"));
         let stop = match choice.finish {
             _ if native.silent => "limit",
             _ if word.is_some() => "word",
@@ -549,7 +549,7 @@ impl Server<'_> {
             "timings": timings(choice, prompt.len(), written),
         });
         if !ask.stream && !native.silent && ask.logprobs.is_some() {
-            out["completion_probabilities"] = self.probabilities(&choice.logprobs);
+            out["completion_probabilities"] = self.probabilities(&choice.logprobs, ask.sampler.chain_logprobs);
         }
         if native.fields.is_empty() {
             return out;
@@ -561,14 +561,17 @@ impl Server<'_> {
         Json::Object(native.fields.iter().filter_map(field).collect())
     }
 
-    fn probabilities(&self, all: &[TokenLogprob]) -> Json {
+    /// With `drawn`, as probabilities and not their logarithms.
+    fn probabilities(&self, all: &[TokenLogprob], drawn: bool) -> Json {
+        let (name, top) = if drawn { ("prob", "top_probs") } else { ("logprob", "top_logprobs") };
         let one = |id: u32, logprob: f32| {
             let bytes = self.tokenizer.bytes(id, false);
-            json!({"id": id, "token": String::from_utf8_lossy(&bytes), "bytes": bytes, "logprob": logprob})
+            let value = if drawn { logprob.exp() } else { logprob };
+            json!({"id": id, "token": String::from_utf8_lossy(&bytes), "bytes": bytes, name: value})
         };
         let token = |lp: &TokenLogprob| {
             let mut out = one(lp.id, lp.logprob);
-            out["top_logprobs"] = lp.top.iter().map(|&(id, logprob)| one(id, logprob)).collect();
+            out[top] = lp.top.iter().map(|&(id, logprob)| one(id, logprob)).collect();
             out
         };
         all.iter().map(token).collect()
@@ -604,6 +607,7 @@ pub(super) struct Tuned {
     last: usize,
     /// Of each adapter of the model.
     pub strengths: Vec<f32>,
+    pub limits: Limits,
 }
 
 impl manage::Face {
@@ -653,6 +657,11 @@ pub(super) fn tune(body: &Map<String, Json>, sampler: &mut Sampler, context: usi
     if flag(given("grammar_lazy"), "grammar_lazy")? {
         return bad("grammar_lazy is not supported");
     }
+    let time = whole(body, &["t_max_predict_ms"], -1, i64::MIN)?;
+    let limits = Limits {
+        time: u64::try_from(time).ok().filter(|&ms| ms > 0).map(Duration::from_millis),
+        indent: whole(body, &["n_indent"], 0, 0)? as usize,
+    };
     // -1 is the whole text.
     let last = usize::try_from(whole(body, &["repeat_last_n"], 64, -1)?).unwrap_or(context);
     let repeat = number(body, &["repeat_penalty", "repetition_penalty"], 1.0)?;
@@ -688,7 +697,7 @@ pub(super) fn tune(body: &Map<String, Json>, sampler: &mut Sampler, context: usi
             sampler.order(&names).map_err(|e| Refusal(400, e.to_string(), None))?
         }
     };
-    Ok(Tuned { chain, breakers, repeat, last, strengths })
+    Ok(Tuned { chain, breakers, repeat, last, strengths, limits })
 }
 
 /// How long a text took. Reading ends with the first token, and writing is what comes after it.

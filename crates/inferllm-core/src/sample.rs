@@ -183,6 +183,9 @@ pub struct Sampler {
     pub top_logprobs: Option<usize>,
     /// Whether those are the ones of the model, without bias, penalties or grammar.
     pub raw_logprobs: bool,
+    /// Whether they are the ones with which the token was drawn, after all the steps, whatever `raw_logprobs` says. The
+    /// tokens that cannot come are not among the best.
+    pub chain_logprobs: bool,
     /// The names of [`CHAIN`] that run, in their order.
     chain: Vec<&'static str>,
     /// The most surprise that Mirostat takes now. It starts at twice `mirostat_tau`.
@@ -219,6 +222,7 @@ impl Sampler {
             logit_bias: HashMap::new(),
             top_logprobs: None,
             raw_logprobs: false,
+            chain_logprobs: false,
             chain: CHAIN.to_vec(),
             mu: None,
             state: 0,
@@ -585,6 +589,7 @@ impl Sampler {
                 });
             }
         }
+        let mut drawn = None;
         let chosen = if best {
             argmax(&seen)
         } else {
@@ -602,9 +607,18 @@ impl Sampler {
             if self.mirostat != 0 {
                 self.learn(pick.1);
             }
+            drawn = Some((pick.1, dist));
             pick.0
         };
 
+        if let (true, Some(k)) = (self.chain_logprobs, self.top_logprobs) {
+            let (p, mut top) = drawn.unwrap_or_else(|| (1.0, vec![(chosen, 1.0)]));
+            top.retain(|x| x.1 > 0.0);
+            top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            top.truncate(k);
+            top.iter_mut().for_each(|x| x.1 = x.1.ln());
+            return (chosen, Some(TokenLogprob { id: chosen, logprob: p.ln(), top }));
+        }
         let seen = if self.raw_logprobs { logits } else { &seen };
         let logprob = self.top_logprobs.map(|k| compute_logprob(seen, chosen, k));
         (chosen, logprob)
@@ -855,6 +869,20 @@ mod tests {
         let raw = s.sample_with(&logits, &[], 0, None).1.unwrap();
         assert_eq!((raw.id, raw.top[0].0), (3, 0));
         assert!(raw.logprob < raw.top[0].1);
+
+        // Of the greedy one, all the probability. Of another, what is left: 3.0 and 2.5, at temperature 0.5.
+        s.chain_logprobs = true;
+        let drawn = s.sample_with(&logits, &[], 0, None).1.unwrap();
+        assert_eq!((drawn.logprob, drawn.top), (0.0, vec![(3, 0.0)]));
+        let mut s = Sampler::new(0.5, 2, 1.0, 0.0, 1);
+        (s.top_logprobs, s.chain_logprobs) = (Some(5), true);
+        let drawn = s.sample_with(&logits, &[], 0, None).1.unwrap();
+        let want = [(0, 1.0 / (1.0 + (-1.0f32).exp())), (1, 1.0 / (1.0 + 1.0f32.exp()))];
+        assert_eq!(drawn.top.len(), 2);
+        for ((id, p), want) in drawn.top.iter().zip(want) {
+            assert!(*id == want.0 && (p.exp() - want.1).abs() < 1e-6, "{:?}", drawn.top);
+        }
+        assert!(drawn.top.contains(&(drawn.id, drawn.logprob)));
 
         let mut s = Sampler::greedy();
         s.repeat_penalty = 2.0;

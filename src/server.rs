@@ -353,11 +353,26 @@ struct Ask {
     /// Of each adapter of the model.
     strengths: Vec<f32>,
     mark: Option<usize>,
+    limits: Limits,
+    /// What goes before the text of each prompt: the prompt itself, if it is asked for.
+    echoes: Vec<String>,
+}
+
+/// When a text ends besides its tokens and its stops, as in llama.cpp. For who completes code.
+#[derive(Clone, Copy, Default)]
+struct Limits {
+    /// Since the first token, but only after an end of line.
+    time: Option<Duration>,
+    /// Blanks at the start of each line but the first. The text ends before what comes after fewer.
+    indent: usize,
 }
 
 /// One of the texts of an answer.
 struct Choice {
     stream: TextStream,
+    limits: Limits,
+    /// The blanks so far in a line that has nothing else.
+    blanks: Option<usize>,
     text: String,
     cached: usize,
     ids: Vec<u32>,
@@ -382,6 +397,19 @@ impl Drop for Choices {
 }
 
 impl Choice {
+    /// Where `new` has to be cut for the lines to have their blanks.
+    fn outdented(&mut self, new: &str) -> Option<usize> {
+        for (i, c) in new.char_indices() {
+            self.blanks = match (self.blanks, c) {
+                (Some(n), ' ' | '\t') => Some(n + 1),
+                (Some(n), _) if n < self.limits.indent => return Some(i),
+                (_, '\n') => Some(0),
+                _ => None,
+            };
+        }
+        None
+    }
+
     /// What the event adds to the text.
     fn take(&mut self, event: Event, tokenizer: &Tokenizer) -> Result<String, Refusal> {
         self.last_lp = None;
@@ -426,6 +454,15 @@ impl Choice {
         };
         if self.stream.stopped() {
             self.finish = Some("stop");
+            self.quit.store(true, Relaxed);
+        }
+        let late = |c: &Choice| c.limits.time.zip(c.written).is_some_and(|(most, (first, last))| last - first > most);
+        if let Some(end) = self.outdented(&new) {
+            new.truncate(end);
+            self.finish = Some("length");
+            self.quit.store(true, Relaxed);
+        } else if self.finish.is_none() && new.contains('\n') && late(self) {
+            self.finish = Some("length");
             self.quit.store(true, Relaxed);
         }
         self.text += &new;
@@ -931,6 +968,7 @@ impl Server<'_> {
         } else {
             self.prompts(given("prompt"))?
         };
+        let (prompts, echoes) = if chat { (prompts, Vec::new()) } else { self.sides(body, prompts)? };
         for prompt in &prompts {
             if prompt.is_empty() {
                 return bad("the prompt is empty");
@@ -967,7 +1005,10 @@ impl Server<'_> {
         sampler.frequency_penalty = frequency_penalty;
         sampler.logit_bias = logit_bias;
         sampler.top_logprobs = logprobs;
-        let strengths = llama::tune(body, &mut sampler, self.context, self.face)?.strengths;
+        let tuned = llama::tune(body, &mut sampler, self.context, self.face)?;
+        if flag(given("post_sampling_probs"), "post_sampling_probs")? && logprobs.is_some() {
+            return bad("post_sampling_probs is only supported on /completion");
+        }
         Ok(Ask {
             chat,
             prompts,
@@ -983,9 +1024,40 @@ impl Server<'_> {
             ignore_end: flag(given("ignore_eos"), "ignore_eos")?,
             stream: flag(given("stream"), "stream")?,
             usage: flag(given("stream_options").and_then(|o| o.get("include_usage")), "include_usage")?,
-            strengths,
+            strengths: tuned.strengths,
             mark,
+            limits: tuned.limits,
+            echoes,
         })
+    }
+
+    /// The prompts with `suffix` after the place to write, and with `echo` the text of each one.
+    fn sides(&self, body: &Map<String, Json>, prompts: Vec<Vec<u32>>) -> Result<(Vec<Vec<u32>>, Vec<String>), Refusal> {
+        let mut echoes = Vec::new();
+        if flag(body.get("echo"), "echo")? {
+            if body.get("logprobs").is_some_and(|v| !v.is_null()) {
+                return bad("echo does not go with logprobs: those of the prompt are not supported");
+            }
+            // The texts as they came: their tokens may have others at the start.
+            let texts: Vec<Option<&str>> = match &body["prompt"] {
+                Json::Array(all) if !all[0].is_number() => all.iter().map(Json::as_str).collect(),
+                one => vec![one.as_str()],
+            };
+            let text = |(text, ids): (&Option<&str>, &Vec<u32>)| text.map_or_else(|| self.tokenizer.decode(ids, true), str::to_string);
+            echoes = texts.iter().zip(&prompts).map(text).collect();
+        }
+        let suffix = match body.get("suffix") {
+            None | Some(Json::Null) => return Ok((prompts, echoes)),
+            Some(Json::String(s)) if s.is_empty() => return Ok((prompts, echoes)),
+            Some(Json::String(s)) => s,
+            Some(_) => return bad("suffix must be a text"),
+        };
+        self.measure(suffix)?;
+        let after = self.tokenizer.encode_raw(suffix, false);
+        // The first token of the text goes before everything.
+        let bos = self.tokenizer.bos.filter(|_| self.tokenizer.add_bos);
+        let around = |ids: Vec<u32>| self.around(ids.strip_prefix(bos.as_slice()).unwrap_or(&ids), &after);
+        Ok((prompts.into_iter().map(around).collect::<Result<_, _>>()?, echoes))
     }
 
     fn parse_logit_bias(&self, raw: Option<&Json>) -> Result<HashMap<u32, f32>, Refusal> {
@@ -1119,7 +1191,9 @@ impl Server<'_> {
                 };
                 choices.0.push(Choice {
                     stream: TextStream::new(ask.stops.clone()),
-                    text: String::new(),
+                    limits: ask.limits,
+                    blanks: None,
+                    text: ask.echoes.get(p).cloned().unwrap_or_default(),
                     cached: 0,
                     ids: Vec::new(),
                     started: None,
@@ -1259,6 +1333,10 @@ impl Server<'_> {
             let all: String = (0..choices.0.len())
                 .map(|i| piece(i, Some(""), true, None, Json::Null))
                 .collect();
+            out.send(&all)?;
+        }
+        if !ask.echoes.is_empty() {
+            let all: String = choices.0.iter().enumerate().map(|(i, c)| piece(i, Some(&c.text), true, None, Json::Null)).collect();
             out.send(&all)?;
         }
         // With how many logprobs and calls have been sent.
@@ -1668,11 +1746,12 @@ fn unsupported(body: &Map<String, Json>, chat: bool) -> Result<(), Refusal> {
         Json::Object(all) => all.is_empty(),
         other => other.as_f64() == Some(0.0) || *other == false,
     };
-    let names = ["functions", "echo", "suffix"];
+    // OpenAI has the last two only for a plain text.
+    let names: &[&str] = if chat { &["functions", "echo", "suffix"] } else { &["functions"] };
     let best = given("best_of")
         .filter(|_| !chat)
         .filter(|v| v.as_u64() > given("n").map_or(Some(1), Json::as_u64));
-    let found = names.into_iter().find(|n| given(n).is_some_and(|v| !empty(v)));
+    let found = names.iter().copied().find(|n| given(n).is_some_and(|v| !empty(v)));
     match found.or(best.map(|_| "best_of")) {
         Some(name) => bad(format!("{name} is not supported")),
         None => Ok(()),
