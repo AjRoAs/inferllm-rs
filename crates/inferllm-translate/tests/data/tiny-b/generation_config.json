@@ -1,0 +1,16 @@
+{
+  "bad_words_ids": [
+    [
+      599
+    ]
+  ],
+  "decoder_start_token_id": 599,
+  "eos_token_id": 0,
+  "forced_eos_token_id": 0,
+  "length_penalty": 0.6,
+  "max_length": 24,
+  "num_beams": 3,
+  "pad_token_id": 599,
+  "renormalize_logits": true,
+  "transformers_version": "5.27.1"
+}
