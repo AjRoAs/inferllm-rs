@@ -73,7 +73,7 @@ pub fn run(model: &Model, o: &Options) {
                 let text = |i: usize| ids(o.tokens, (round * o.parallel + i) as u64 + 200, vocabulary);
                 let texts: Vec<Vec<u32>> = (0..o.parallel).map(text).collect();
                 let mut sessions = vec![model.session(o.cache); o.parallel];
-                let part = |(t, session)| Part { tokens: &Vec::as_slice(t)[..1], session, logits: true };
+                let part = |(t, session)| Part { tokens: &Vec::as_slice(t)[..1], session, logits: 1 };
                 let mut parts: Vec<Part> = texts.iter().zip(&mut sessions).map(part).collect();
                 model.forward_batch(None, &mut parts).expect("logits of each").to_vec();
                 let mut pool = KvPool::new();

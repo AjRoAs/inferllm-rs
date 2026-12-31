@@ -31,7 +31,7 @@ fn logits_do_not_depend_on_the_others() {
             let parts = new.iter().zip(&mut sessions).enumerate();
             let parts = parts.filter(|(i, _)| next.is_empty() || [1, 2].contains(i));
             let mut parts: Vec<Part> =
-                parts.map(|(i, (tokens, session))| Part { tokens, session, logits: i != 1 }).collect();
+                parts.map(|(i, (tokens, session))| Part { tokens, session, logits: (i != 1).into() }).collect();
             let pooled = (round > 0).then_some(Next { pool: &mut pool, ids: &ids, tokens: &next });
             let got = model.forward_batch(pooled, &mut parts).unwrap();
             assert_eq!(got.shape(), [3, model.vocabulary()]);

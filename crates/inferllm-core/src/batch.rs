@@ -18,6 +18,7 @@ pub use draft::can_draft;
 
 use crate::grammar::{Grammar, GrammarState};
 use crate::model::{BATCH, Next, Part};
+use crate::sample::compute_logprob;
 use crate::{Model, Sampler, Session, TokenLogprob, Tokenizer};
 use forja::nn::KvPool;
 use forja::{DType, Device, Error, Result};
@@ -34,6 +35,8 @@ const WORTH: usize = 16;
 const FEW: usize = 16;
 /// Positions that a text gets in the pool from the start, if its limit is not lower.
 const RESERVED: usize = 512;
+/// Tokens of prompts whose log-probabilities a step gives, at most: each one takes a row as long as the vocabulary.
+const SCORED: usize = 128;
 
 /// A text to continue.
 pub struct Request {
@@ -56,6 +59,9 @@ pub struct Request {
 pub enum Event {
     /// The prompt starts to be read; its first `cached` tokens already were.
     Start { cached: usize },
+    /// Log-probabilities of the next tokens of the prompt, if [`Sampler::prompt_logprobs`] asks for them. The first
+    /// token has none.
+    Prompt(Vec<TokenLogprob>),
     /// Log-probabilities for the immediately following [`Event::Token`].
     Logprob(TokenLogprob),
     Token(u32),
@@ -106,6 +112,8 @@ struct Job {
     mark: Option<usize>,
     grammar: Option<GrammarState>,
     started: bool,
+    /// How many tokens of the prompt have log-probabilities already, or need none.
+    scored: usize,
     /// How many tokens it had when it was read again with nothing else on the device.
     alone: usize,
     strengths: Vec<f32>,
@@ -350,6 +358,7 @@ impl<'a> Batch<'a> {
             limit: self.context.min(prompt_len.saturating_add(r.max)),
             prompt_len,
             tokens: r.prompt,
+            scored: if r.sampler.prompt_logprobs && r.sampler.top_logprobs.is_some() { 1 } else { prompt_len },
             sampler: r.sampler,
             ignore_end: r.ignore_end,
             mark: r.mark,
@@ -389,9 +398,10 @@ impl<'a> Batch<'a> {
             if working >= self.allowed {
                 return;
             }
-            let Job { tokens, strengths, .. } = &self.waiting[next];
-            // The last token always goes through the model: its logits are needed.
-            let usable = &tokens[..tokens.len() - 1];
+            let Job { tokens, strengths, scored, prompt_len, .. } = &self.waiting[next];
+            // The last token always goes through the model: its logits are needed. And so are those before each token
+            // without its log-probability.
+            let usable = &tokens[..if scored < prompt_len { *scored } else { tokens.len() } - 1];
             let linear = self.linear();
             let have = |s: &Slot| match (&s.cache, common(&s.seen, usable)) {
                 _ if s.strengths != *strengths => 0,
@@ -566,6 +576,7 @@ impl<'a> Batch<'a> {
             (slot.left() > 1, slot.job.as_ref().map(|j| j.id))
         });
         let mut room = self.rows.max(self.slots.len());
+        let mut scores = SCORED;
         let mut takes = vec![0; self.slots.len()];
         let most = self.drafter.as_ref().filter(|d| !d.paused).map_or(0, |d| d.most);
         let mut guesses = Vec::new();
@@ -584,6 +595,10 @@ impl<'a> Batch<'a> {
             takes[i] = slot.left().min(room);
             if let (Cache::Own(session), Some(job)) = (&slot.cache, &slot.job) {
                 takes[i] = takes[i].min(session.stop(job.mark, job.tokens.len()) - slot.seen.len());
+            }
+            if slot.job.as_ref().is_some_and(|j| j.scored < j.prompt_len) {
+                takes[i] = takes[i].min(scores);
+                scores -= takes[i];
             }
             room -= takes[i];
         }
@@ -610,7 +625,7 @@ impl<'a> Batch<'a> {
 
         let needs_vocab = ready
             .iter()
-            .any(|&(i, _)| self.slots[i].job.as_ref().is_some_and(|j| j.grammar.is_some()));
+            .any(|&(i, ..)| self.slots[i].job.as_ref().is_some_and(|j| j.grammar.is_some()));
         if needs_vocab && self.vocab.is_none() {
             let n = self.model.vocabulary();
             let vocab = (0..n as u32)
@@ -626,9 +641,20 @@ impl<'a> Batch<'a> {
         }
 
         let (mut rows, slots) = (logits.chunks_exact(self.model.vocabulary()), self.slots.len());
-        for (i, count) in ready {
+        for (i, read, count) in ready {
             let slot = &mut self.slots[i];
-            pass.drafted += count - 1;
+            if let Some(job) = slot.job.as_mut().filter(|_| read > 0) {
+                // A step cut short may have some read again.
+                let first = slot.seen.len() - takes[i] + 1;
+                let after = rows.by_ref().take(read).zip(first..).filter(|x| x.1 >= job.scored);
+                let k = job.sampler.top_logprobs.unwrap_or(0);
+                let all: Vec<_> = after.map(|(row, at)| compute_logprob(row, job.tokens[at], k)).collect();
+                job.scored += all.len();
+                if !all.is_empty() {
+                    events.push((job.id, Event::Prompt(all)));
+                }
+            }
+            pass.drafted += count.saturating_sub(1);
             // After the token that was there, and after each guess while they are right.
             for (row, guess) in rows.by_ref().take(count).collect::<Vec<_>>().into_iter().zip(0..) {
                 let job = slot.job.as_mut().expect("it has run");
@@ -695,9 +721,9 @@ impl<'a> Batch<'a> {
     }
 
     /// Runs the next `takes[i]` tokens of each slot `i`, with a pass for each model there is, and what is `guessed` that
-    /// comes after its last one. Returns the slots that have none left with how many rows of logits, and those of each
-    /// of them one after another.
-    fn run(&mut self, takes: &[usize], guessed: &[Vec<u32>]) -> (Vec<(usize, usize)>, Vec<f32>) {
+    /// comes after its last one. Returns the slots that have logits, with how many rows are of what they read and how many
+    /// of what comes after it, and those of each of them one after another.
+    fn run(&mut self, takes: &[usize], guessed: &[Vec<u32>]) -> (Vec<(usize, usize, usize)>, Vec<f32>) {
         let mut passes: Vec<(Option<Arc<Model>>, Vec<usize>)> = Vec::new();
         for (i, slot) in self.slots.iter().enumerate() {
             let Some(job) = slot.job.as_ref().filter(|_| takes[i] > 0) else { continue };
@@ -717,7 +743,7 @@ impl<'a> Batch<'a> {
     }
 
     /// [`Batch::run`] of the slots that go through the same model.
-    fn pass(&mut self, model: &Model, takes: &[usize], guessed: &[Vec<u32>]) -> (Vec<(usize, usize)>, Vec<f32>) {
+    fn pass(&mut self, model: &Model, takes: &[usize], guessed: &[Vec<u32>]) -> (Vec<(usize, usize, usize)>, Vec<f32>) {
         let (mut ids, mut tokens, mut ready) = (Vec::new(), Vec::new(), Vec::new());
         let linear = self.linear();
         for (i, slot) in self.slots.iter_mut().enumerate() {
@@ -733,17 +759,18 @@ impl<'a> Batch<'a> {
                 tokens.push(job.tokens[slot.seen.len()]);
                 tokens.extend_from_slice(&guessed[i]);
                 ids.resize(tokens.len(), *id);
-                ready.push((i, 1 + guessed[i].len()));
+                ready.push((i, 0, 1 + guessed[i].len()));
             }
         }
         let mut parts = Vec::new();
         for (i, slot) in self.slots.iter_mut().enumerate() {
-            let logits = takes[i] == slot.left();
+            let last = usize::from(takes[i] == slot.left());
             if let (Cache::Own(session), Some(job), 1..) = (&mut slot.cache, &slot.job, takes[i]) {
                 let tokens = &job.tokens[slot.seen.len()..][..takes[i]];
-                parts.push(Part { tokens, session, logits });
-                if logits {
-                    ready.push((i, 1));
+                let read = if job.scored < job.prompt_len { takes[i] - last } else { 0 };
+                parts.push(Part { tokens, session, logits: read + last });
+                if read + last > 0 {
+                    ready.push((i, read, last));
                 }
             }
         }
@@ -771,7 +798,7 @@ impl<'a> Batch<'a> {
         }
         for (slot, _) in self.slots.iter_mut().zip(takes).filter(|(_, take)| **take > 0) {
             // Of a text that was in a pass before the one cut short, the logits have been lost.
-            let most = slot.job.as_ref().map_or(0, |j| j.tokens.len() - 1);
+            let most = slot.job.as_ref().map_or(0, |j| if j.scored < j.prompt_len { j.scored } else { j.tokens.len() } - 1);
             let len = slot.seen.len().min(most);
             let len = match &mut slot.cache {
                 Cache::Own(session) => session.undo(len),
@@ -904,6 +931,62 @@ mod tests {
                 if model.session(None).can_rewind() {
                     assert!(run(usize::MAX, every, 3).0 == want, "{name}, every {every} steps with a draft");
                     assert_eq!((less, again), (total, 0), "{name}, every {every} steps");
+                }
+            }
+        }
+    }
+
+    /// The log-probabilities of the prompts are those of the whole text read at once, once each and in order, with
+    /// prompts of several steps, others beside them, what the caches have and steps cut short.
+    #[test]
+    fn prompts_have_logprobs() {
+        for name in ["small-qwen3moe", "small-qwen35", "small-mamba"] {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data").join(name);
+            let source = Source::open(dir, &forja::Setup::from_args(&mut vec!["--device=cpu".to_string()]).unwrap()).unwrap();
+            let (model, tokenizer) = (source.load().unwrap(), source.tokenizer().unwrap());
+            let long: Vec<u32> = (0..300).map(|t| ((t * t * 7 + t) % model.vocabulary()) as u32).collect();
+            let texts = [&long[..], &long[..SCORED + 1], &long[..SCORED], &long[..2], &long[..1], &long[..40]];
+            for every in [0, 2, 3] {
+                let mut batch = Batch::new(&model, &tokenizer, 3, 4096, None).park(usize::MAX);
+                for (i, text) in texts.iter().enumerate() {
+                    let mut sampler = Sampler::greedy();
+                    // The last one does not ask for them.
+                    (sampler.top_logprobs, sampler.prompt_logprobs) = (Some(3), i != 5);
+                    let ask = Request { prompt: text.to_vec(), max: 4, sampler, ignore_end: true, grammar: None, strengths: None, mark: None };
+                    batch.submit(ask).unwrap();
+                }
+                let (mut got, mut written, mut steps) = (vec![Vec::new(); 6], [0; 6], 0);
+                while !batch.is_idle() {
+                    for (id, event) in forja::no_grad(|| batch.step()) {
+                        let i = id as usize - 1;
+                        match event {
+                            Event::Prompt(all) => {
+                                assert!(all.len() <= SCORED && written[i] == 0);
+                                got[i].extend(all);
+                            }
+                            Event::Token(_) => written[i] += 1,
+                            Event::Failed(why) => panic!("{name}: {why}"),
+                            _ => {}
+                        }
+                    }
+                    steps += 1;
+                    assert!(steps < 500, "{name}: it does not end");
+                    if every > 0 && steps % every == 0 && batch.slots.iter().filter(|s| s.job.is_some()).count() > 1 {
+                        let takes: Vec<usize> = batch.slots.iter().map(|s| s.left().min(1)).collect();
+                        forja::no_grad(|| batch.run(&takes, &vec![Vec::new(); 3]));
+                        batch.recover(Error::OutOfMemory("a test".into()), &takes, &mut Vec::new());
+                    }
+                }
+                assert_eq!(written, [4; 6]);
+                assert!(got[5].is_empty());
+                for (text, got) in texts.iter().zip(&got).take(5) {
+                    assert_eq!(got.len(), text.len() - 1, "{name}, every {every} steps");
+                    let logits = forja::no_grad(|| model.logits(text, 0, text.len())).to_vec();
+                    for (at, (got, row)) in got.iter().zip(logits.chunks(model.vocabulary())).enumerate() {
+                        let want = compute_logprob(row, text[at + 1], 3);
+                        assert!(got.id == want.id && (got.logprob - want.logprob).abs() < 1e-4, "{name}, {at}: {got:?}, {want:?}");
+                        assert!(got.top.iter().zip(&want.top).all(|(a, b)| (a.1 - b.1).abs() < 1e-4), "{name}, {at}");
+                    }
                 }
             }
         }

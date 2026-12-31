@@ -122,7 +122,7 @@ impl<'a> Drafter<'a> {
             let text = texts.iter().find(|t| t.slot == slot).expect("it takes tokens");
             let logits = ready.iter().any(|t| t.slot == slot);
             session.reserve(text.tokens.len());
-            parts.push(Part { tokens: &text.tokens[seen.len()..][..takes[slot]], session, logits });
+            parts.push(Part { tokens: &text.tokens[seen.len()..][..takes[slot]], session, logits: logits.into() });
             if logits {
                 last.push((slot, rows));
                 rows += 1;

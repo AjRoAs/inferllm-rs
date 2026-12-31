@@ -1010,8 +1010,8 @@ impl Session {
 pub struct Part<'a> {
     pub tokens: &'a [u32],
     pub session: &'a mut Session,
-    /// Whether the logits after the last token are wanted.
-    pub logits: bool,
+    /// After how many of its tokens, the last ones, the logits are wanted.
+    pub logits: usize,
 }
 
 /// Sequences whose caches are in a pool, and the next token of each.
@@ -1498,7 +1498,7 @@ impl Model {
 
     /// Runs the tokens of several sequences at once, each after the ones already in its cache, and
     /// returns the logits `[wanted, vocabulary]` after the token of each one of `next` and then after
-    /// the last token of every part that wants them, or `None` if none does.
+    /// the last tokens of every part, as many as it wants, or `None` if none does.
     ///
     /// All the tokens go through the layers together: it is for the caller to keep them to about
     /// [`BATCH`].
@@ -1510,9 +1510,7 @@ impl Model {
         parts.iter().for_each(|p| tokens.extend_from_slice(p.tokens));
         for part in parts.iter() {
             end += part.tokens.len();
-            if part.logits {
-                last.push(end as u32 - 1);
-            }
+            last.extend((end - part.logits) as u32..end as u32);
         }
         let mut own: Vec<_> = parts.iter_mut().map(|p| (p.tokens.len(), &mut *p.session)).collect();
         let x = self.layers(self.embed(&tokens), next.map(|n| (n.pool, n.ids)), &mut own, 0, None, &last);

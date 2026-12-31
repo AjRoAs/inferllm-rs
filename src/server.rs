@@ -299,7 +299,7 @@ fn run(
         for (id, event) in events {
             let last = !matches!(
                 event,
-                Event::Start { .. } | Event::Logprob(_) | Event::Token(_)
+                Event::Start { .. } | Event::Prompt(_) | Event::Logprob(_) | Event::Token(_)
             );
             if let Some(client) = clients.get(&id) {
                 let _ = client.events.send((client.index, event));
@@ -423,6 +423,10 @@ impl Choice {
                 self.cached = cached;
                 self.started = Some(Instant::now());
                 String::new()
+            }
+            Event::Prompt(lps) => {
+                self.logprobs.extend(lps);
+                return Ok(String::new());
             }
             Event::Logprob(lp) => {
                 self.pending_lp = Some(lp);
@@ -1005,6 +1009,7 @@ impl Server<'_> {
         sampler.frequency_penalty = frequency_penalty;
         sampler.logit_bias = logit_bias;
         sampler.top_logprobs = logprobs;
+        sampler.prompt_logprobs = !echoes.is_empty();
         let tuned = llama::tune(body, &mut sampler, self.context, self.face)?;
         if flag(given("post_sampling_probs"), "post_sampling_probs")? && logprobs.is_some() {
             return bad("post_sampling_probs is only supported on /completion");
@@ -1031,12 +1036,24 @@ impl Server<'_> {
         })
     }
 
+    /// Where each token of `prompt` starts in `echo`. What the text does not have, a token or a space, is at the start.
+    fn offsets(&self, prompt: &[u32], echo: &str) -> Vec<usize> {
+        let mut end = 0;
+        let starts: Vec<usize> = prompt.iter().map(|&id| {
+            let start = end;
+            end += self.tokenizer.bytes(id, true).len();
+            start
+        }).collect();
+        starts.iter().map(|at| at.saturating_sub(end.saturating_sub(echo.len()))).collect()
+    }
+
     /// The prompts with `suffix` after the place to write, and with `echo` the text of each one.
     fn sides(&self, body: &Map<String, Json>, prompts: Vec<Vec<u32>>) -> Result<(Vec<Vec<u32>>, Vec<String>), Refusal> {
         let mut echoes = Vec::new();
         if flag(body.get("echo"), "echo")? {
-            if body.get("logprobs").is_some_and(|v| !v.is_null()) {
-                return bad("echo does not go with logprobs: those of the prompt are not supported");
+            let given = |name: &str| body.get(name).is_some_and(|v| !v.is_null() && *v != "");
+            if given("logprobs") && given("suffix") {
+                return bad("echo with logprobs does not go with suffix");
             }
             // The texts as they came: their tokens may have others at the start.
             let texts: Vec<Option<&str>> = match &body["prompt"] {
@@ -1178,6 +1195,13 @@ impl Server<'_> {
         let (sender, from) = channel();
         let mut choices = Choices(Vec::new());
         for (p, prompt) in ask.prompts.iter().enumerate() {
+            let echo = ask.echoes.get(p).cloned().unwrap_or_default();
+            let (mut logprobs, mut offsets) = (Vec::new(), Vec::new());
+            if ask.sampler.prompt_logprobs && ask.logprobs.is_some() {
+                // Nothing says how likely the first one was, which is null in JSON.
+                logprobs.push(TokenLogprob { id: prompt[0], logprob: f32::NAN, top: Vec::new() });
+                offsets = self.offsets(prompt, &echo);
+            }
             for k in 0..ask.n {
                 let (index, quit) = (p * ask.n + k, Arc::new(AtomicBool::new(false)));
                 let text = Text {
@@ -1193,15 +1217,15 @@ impl Server<'_> {
                     stream: TextStream::new(ask.stops.clone()),
                     limits: ask.limits,
                     blanks: None,
-                    text: ask.echoes.get(p).cloned().unwrap_or_default(),
+                    text: echo.clone(),
                     cached: 0,
                     ids: Vec::new(),
                     started: None,
                     written: None,
                     finish: None,
                     quit: quit.clone(),
-                    logprobs: Vec::new(),
-                    offsets: Vec::new(),
+                    logprobs: logprobs.clone(),
+                    offsets: offsets.clone(),
                     pending_lp: None,
                     last_lp: None,
                 });
@@ -1336,14 +1360,17 @@ impl Server<'_> {
             out.send(&all)?;
         }
         if !ask.echoes.is_empty() {
-            let all: String = choices.0.iter().enumerate().map(|(i, c)| piece(i, Some(&c.text), true, None, Json::Null)).collect();
+            let all: String = choices.0.iter().enumerate().map(|(i, c)| {
+                let lp = ask.logprobs.map_or(Json::Null, |k| completion_logprobs(&c.logprobs, &c.offsets[..c.logprobs.len()], k, self.tokenizer));
+                piece(i, Some(&c.text), true, None, lp)
+            }).collect();
             out.send(&all)?;
         }
         // With how many logprobs and calls have been sent.
         let mut mixed: Vec<_> = choices.0.iter().filter(|_| tools_active).map(|_| (self.mixed_parts(&ask), 0, 0)).collect();
         while let Some((index, event)) = events.next(&choices.0, &|| out.gone())? {
             let choice = &mut choices.0[index];
-            let before = choice.finish;
+            let (before, known) = (choice.finish, choice.logprobs.len());
             let text = match choice.take(event, self.tokenizer) {
                 Ok(text) => text,
                 Err(refusal) => {
@@ -1396,14 +1423,10 @@ impl Server<'_> {
                 continue;
             }
             let mut lines = String::new();
-            let lp_json = match (&choice.last_lp, ask.logprobs) {
-                (Some((lp, _)), Some(_)) if ask.chat => {
-                    chat_logprobs(std::slice::from_ref(lp), self.tokenizer)
-                }
-                (Some((lp, offset)), Some(k)) => {
-                    completion_logprobs(std::slice::from_ref(lp), &[*offset], k, self.tokenizer)
-                }
-                _ => Json::Null,
+            let lp_json = match (&choice.logprobs[known..], ask.logprobs) {
+                ([], _) | (_, None) => Json::Null,
+                (new, Some(_)) if ask.chat => chat_logprobs(new, self.tokenizer),
+                (new, Some(k)) => completion_logprobs(new, &choice.offsets[known..][..new.len()], k, self.tokenizer),
             };
             if !text.is_empty() || !lp_json.is_null() {
                 lines += &piece(index, Some(&text), false, None, lp_json);
@@ -1478,13 +1501,13 @@ fn completion_logprobs(
     top_k: usize,
     tokenizer: &Tokenizer,
 ) -> Json {
-    let tok = |id: u32| String::from_utf8_lossy(&tokenizer.bytes(id, false)).into_owned();
+    let tok = |id: u32| String::from_utf8_lossy(&tokenizer.bytes(id, true)).into_owned();
     let tokens: Vec<Json> = lps.iter().map(|lp| Json::String(tok(lp.id))).collect();
     let token_logprobs: Vec<Json> = lps.iter().map(|lp| json!(lp.logprob)).collect();
     let top_logprobs: Vec<Json> = lps
         .iter()
         .map(|lp| {
-            if top_k == 0 {
+            if top_k == 0 || lp.logprob.is_nan() {
                 Json::Null
             } else {
                 let mut m = Map::new();

@@ -260,7 +260,7 @@ fn wrong_requests_are_refused() {
         ("/v1/completions", json!({"prompt": "a", "stream": 1})),
         ("/v1/completions", json!({"prompt": "a", "n": 1000})),
         ("/v1/completions", json!({"prompt": "a", "logprobs": 6})),
-        ("/v1/completions", json!({"prompt": "a", "echo": true, "logprobs": 1})),
+        ("/v1/completions", json!({"prompt": "a", "echo": true, "logprobs": 1, "suffix": "b"})),
         ("/v1/completions", json!({"prompt": "a", "suffix": 1})),
         ("/v1/completions", json!({"prompt": "a", "logprobs": 1, "post_sampling_probs": true})),
         ("/v1/completions", json!({"prompt": "a", "n_indent": -1})),
@@ -1345,6 +1345,39 @@ fn echo_and_suffix() {
     assert_eq!(got, [a.clone(), b]);
     let ids = post(address, "/tokenize", json!({"content": "hello"})).json()["tokens"].clone();
     assert_eq!(texts(ask(json!({"prompt": ids, "echo": true})).json()), [a]);
+
+    // With the log-probabilities of the prompt, and the same in a stream.
+    let scored = json!({"prompt": ["hello", [104, 105, 106]], "echo": true, "logprobs": 2, "max_tokens": 3, "ignore_eos": true});
+    let whole = ask(scored.clone()).json();
+    let mut stream = scored;
+    stream["stream"] = true.into();
+    let parts = ask(stream).events();
+    for (i, one) in whole["choices"].as_array().unwrap().iter().enumerate() {
+        let lps = &one["logprobs"];
+        let list = |name: &str| lps[name].as_array().unwrap().clone();
+        let (tokens, offsets) = (list("tokens"), list("text_offset"));
+        let read = if i == 0 { ids.as_array().unwrap().len() } else { 3 };
+        assert_eq!(tokens.len(), read + 3, "{one}");
+        assert!(list("token_logprobs")[0].is_null() && list("top_logprobs")[0].is_null(), "{one}");
+        for (p, top) in list("token_logprobs").iter().zip(list("top_logprobs")).skip(1) {
+            let best = top.as_object().unwrap().values().map(|v| v.as_f64().unwrap()).fold(f64::MIN, f64::max);
+            assert!(p.as_f64().unwrap() <= best && best <= 0.0, "{one}");
+        }
+        assert_eq!(offsets[read], one["text"].as_str().unwrap().len() - tokens[read..].iter().map(|t| t.as_str().unwrap().len()).sum::<usize>());
+        for name in ["tokens", "token_logprobs", "top_logprobs", "text_offset"] {
+            let of = parts.iter().map(|p| &p["choices"][0]).filter(|c| c["index"] == i && !c["logprobs"].is_null());
+            let all: Vec<Json> = of.flat_map(|c| c["logprobs"][name].as_array().unwrap().clone()).collect();
+            // With others beside, what a text gives changes in the last digits.
+            match name {
+                "tokens" | "text_offset" => assert_eq!(all, list(name), "{name}"),
+                _ => assert_eq!(all.len(), list(name).len(), "{name}"),
+            }
+            if name == "token_logprobs" {
+                let near = |a: &Json, b: &Json| (a.as_f64().unwrap() - b.as_f64().unwrap()).abs() < 1e-3;
+                assert!(all[0].is_null() && all.iter().zip(&list(name)).skip(1).all(|(a, b)| near(a, b)), "{all:?}");
+            }
+        }
+    }
     // This model has no tokens for it.
     assert_eq!(texts(ask(json!({"prompt": "hello", "suffix": ""})).json()), [want("hello", 5)]);
     assert_eq!(ask(json!({"prompt": "hello", "suffix": "x"})).status, 501);

@@ -124,7 +124,7 @@ fn a_batch_with_a_draft_writes_the_same() {
                 match event {
                     Event::Token(id) => tokens.push(id),
                     Event::Logprob(_) => *probs += 1,
-                    Event::Start { .. } => {}
+                    Event::Start { .. } | Event::Prompt(_) => {}
                     end => *last = Some(end),
                 }
             }

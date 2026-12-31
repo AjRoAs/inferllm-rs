@@ -254,7 +254,16 @@ Se ignoran `model` (salvo con [varios](#varios-a-la-vez)), `metadata`, `cache_co
 
 `POST /v1/completions`. `prompt` es un texto, una lista de tokens o una lista de cualquiera de los dos (hasta 128 textos por petición, contando `n`). `max_tokens` es 16 por defecto, como en OpenAI. `logprobs` va de 0 a 5. Un `best_of` mayor que `n` es un error. llama.cpp no admite estas dos:
 
-- **`echo`** pone el prompt delante del texto. Con `logprobs` es un error: no se calculan los del prompt.
+- **`echo`** pone el prompt delante del texto. Con `logprobs` da también los del prompt, siempre los del modelo, sin `logit_bias` ni penalizaciones; el primer token tiene `null`. Entonces lee el prompt entero, aunque esté en la caché, de 128 en 128 tokens. Con `suffix` y `logprobs` a la vez es un error.
+
+  Es lo que usa [lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness) para puntuar respuestas:
+
+  ```sh
+  lm_eval --model local-completions --tasks arc_easy --batch_size 4 \
+    --model_args model=x,base_url=http://127.0.0.1:8080/v1/completions,tokenizer=HuggingFaceTB/SmolLM2-135M
+  ```
+
+  Con ese modelo sin cuantizar y 40 preguntas da lo mismo que con transformers. Un `Q8_0` se aparta más: en la CPU se redondean también las activaciones.
 - **`suffix`** es lo que va después del hueco, y `prompt` lo que va antes. Usa los tokens del modelo para esto (FIM); si no los tiene, da 501. No se recorta: tiene que caber. Para añadir otros archivos está [`/infill`](#infill).
 
 ## Texto, forma de llama.cpp

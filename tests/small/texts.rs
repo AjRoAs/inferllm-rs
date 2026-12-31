@@ -50,7 +50,7 @@ pub fn step(batch: &mut Batch, all: &mut All) {
         assert!(got.last.is_none(), "{event:?} after the end");
         match event {
             Event::Start { cached } => got.cached = cached,
-            Event::Logprob(_) => {}
+            Event::Logprob(_) | Event::Prompt(_) => {}
             Event::Token(token) => got.tokens.push(token),
             last => got.last = Some(last),
         }

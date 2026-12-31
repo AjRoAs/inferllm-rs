@@ -186,6 +186,9 @@ pub struct Sampler {
     /// Whether they are the ones with which the token was drawn, after all the steps, whatever `raw_logprobs` says. The
     /// tokens that cannot come are not among the best.
     pub chain_logprobs: bool,
+    /// Whether [`Batch`](crate::batch::Batch) gives the ones of the prompt too, always those of the model. All of it is
+    /// read then, whatever the caches have.
+    pub prompt_logprobs: bool,
     /// The names of [`CHAIN`] that run, in their order.
     chain: Vec<&'static str>,
     /// The most surprise that Mirostat takes now. It starts at twice `mirostat_tau`.
@@ -223,6 +226,7 @@ impl Sampler {
             top_logprobs: None,
             raw_logprobs: false,
             chain_logprobs: false,
+            prompt_logprobs: false,
             chain: CHAIN.to_vec(),
             mu: None,
             state: 0,
@@ -635,7 +639,7 @@ impl Sampler {
     }
 }
 
-fn compute_logprob(logits: &[f32], chosen: u32, top_k: usize) -> TokenLogprob {
+pub(crate) fn compute_logprob(logits: &[f32], chosen: u32, top_k: usize) -> TokenLogprob {
     let max = logits
         .iter()
         .copied()

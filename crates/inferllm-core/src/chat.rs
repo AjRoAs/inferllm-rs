@@ -90,7 +90,7 @@ impl<'a> Chat<'a> {
                 return;
             }
             for tokens in ids[from..to].chunks(BATCH) {
-                let part = Part { tokens, session: &mut self.session, logits: false };
+                let part = Part { tokens, session: &mut self.session, logits: 0 };
                 forja::no_grad(|| self.model.forward_batch(None, &mut [part]));
                 self.seen.extend(tokens);
             }
