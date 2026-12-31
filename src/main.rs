@@ -79,7 +79,7 @@ use inferllm_rs::batch::{Batch, Event, Request, can_draft};
 use inferllm_rs::quantize::{Method, quantize};
 use inferllm_rs::server::Wish;
 use inferllm_rs::{
-    Chat, Grammar, Model, RopeScaling, Sampler, Source, Template, TextStream, Tokenizer, generate_until,
+    Chat, Grammar, Model, RopeScaling, Sampler, Source, Template, TextStream, Thinking, Tokenizer, generate_until,
     sample, server, text,
 };
 use serde_json::{Map, Value as Json};
@@ -290,6 +290,13 @@ fn sampler(args: &Args, tokenizer: &Tokenizer) -> Result<Sampler, Box<dyn std::e
     if let Some(names) = args.get("--samplers") {
         sampler.order(&names.split(';').collect::<Vec<_>>())?;
     }
+    match args.number::<i64>("--reasoning-budget")? {
+        None | Some(-1) => {}
+        Some(n) => {
+            let budget = usize::try_from(n).map_err(|_| "--reasoning-budget must be from -1 on")?;
+            sampler.thinking = Some(Thinking::new(tokenizer, budget, args.get("--reasoning-budget-message").unwrap_or("")));
+        }
+    }
     Ok(sampler)
 }
 
@@ -330,7 +337,13 @@ fn defaults(args: &Args, vars: Map<String, Json>) -> Result<Map<String, Json>, B
         out.extend(args.number::<f64>(option)?.map(|v| (name.to_string(), v.into())));
     }
     for (option, name) in
-        [("--seed", "seed"), ("-n", "n_predict"), ("--repeat-last-n", "repeat_last_n"), ("--top-k", "top_k")]
+        [
+        ("--seed", "seed"),
+        ("-n", "n_predict"),
+        ("--repeat-last-n", "repeat_last_n"),
+        ("--top-k", "top_k"),
+        ("--reasoning-budget", "reasoning_budget_tokens"),
+    ]
     {
         let value = args.number::<i64>(option)?.map(|v| match name {
             "top_k" => v.max(0),
@@ -347,6 +360,9 @@ fn defaults(args: &Args, vars: Map<String, Json>) -> Result<Map<String, Json>, B
     out.extend(breakers(args).map(|all| ("dry_sequence_breakers".to_string(), all.into())));
     if let Some(names) = args.get("--samplers") {
         out.insert("samplers".into(), names.split(';').collect());
+    }
+    if let Some(text) = args.get("--reasoning-budget-message") {
+        out.insert("reasoning_budget_message".into(), text.into());
     }
     let stops = stops(args, args.llama);
     if !stops.is_empty() {

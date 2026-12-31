@@ -7,6 +7,7 @@
 //! (`cache_prompt`, `id_slot`, `n_cache_reuse`...) are ignored.
 
 use super::*;
+use crate::Thinking;
 use crate::sample::{BREAKERS, CHAIN, NUMBERS};
 
 /// Alternatives to each token that a request can ask for.
@@ -17,10 +18,7 @@ const FIM_BATCH: usize = 2048;
 const ANY_SEED: u32 = u32::MAX;
 /// An option that is not done here, and the values with which it does nothing.
 type Off = (&'static str, fn(f64) -> bool);
-const OFF: [Off; 2] = [
-    ("adaptive_target", |v| v < 0.0),
-    ("reasoning_budget_tokens", |v| v < 0.0),
-];
+const OFF: [Off; 1] = [("adaptive_target", |v| v < 0.0)];
 
 /// The method of a path of this module, `None` if it is not one. The `given` one, if it takes several.
 pub(super) fn method(path: &str, given: &str) -> Option<&'static str> {
@@ -349,7 +347,7 @@ impl Server<'_> {
         let mut sampler = Sampler::new(temperature, top_k, top_p, min_p, seed.into());
         sampler.presence_penalty = presence;
         sampler.frequency_penalty = frequency;
-        let Tuned { chain, breakers, repeat, last, strengths, limits } = tune(body, &mut sampler, self.context, self.face)?;
+        let Tuned { chain, breakers, repeat, last, strengths, limits, budget } = tune(body, &mut sampler, self.context, self.face)?;
         sampler.last = Some(last);
         sampler.raw_logprobs = true;
         sampler.chain_logprobs = drawn;
@@ -388,6 +386,8 @@ impl Server<'_> {
             "samplers": chain, "timings_per_token": timings, "post_sampling_probs": drawn,
             "lora": strengths.iter().enumerate().map(|(id, scale)| json!({"id": id, "scale": scale})).collect::<Json>(),
         });
+        settings["reasoning_budget_tokens"] = budget.into();
+        settings["reasoning_budget_message"] = given("reasoning_budget_message").cloned().unwrap_or_else(|| "".into());
         settings["grammar_lazy"] = flag(given("grammar_lazy"), "grammar_lazy")?.into();
         settings["grammar_triggers"] = given("grammar_triggers").cloned().unwrap_or_else(|| json!([]));
         settings["preserved_tokens"] = json!(shown);
@@ -613,6 +613,8 @@ pub(super) struct Tuned {
     /// Of each adapter of the model.
     pub strengths: Vec<f32>,
     pub limits: Limits,
+    /// Tokens to think, -1 without limit.
+    budget: i64,
 }
 
 impl manage::Face {
@@ -664,6 +666,18 @@ pub(super) fn tune(body: &Map<String, Json>, sampler: &mut Sampler, context: usi
         time: u64::try_from(time).ok().filter(|&ms| ms > 0).map(Duration::from_millis),
         indent: whole(body, &["n_indent"], 0, 0)? as usize,
     };
+    for (name, tag) in [("start_tag", "<think>"), ("end_tag", "</think>"), ("end_tags", "</think>")] {
+        let name = format!("reasoning_budget_{name}");
+        if given(&name).is_some_and(|v| *v != tag && *v != json!([tag])) {
+            return bad(format!("{name} can only be {tag}"));
+        }
+    }
+    let message = match given("reasoning_budget_message") {
+        None => "",
+        Some(v) => v.as_str().ok_or_else(|| Refusal(400, "reasoning_budget_message must be a text".into(), None))?,
+    };
+    let budget = whole(body, &["reasoning_budget_tokens", "thinking_budget_tokens"], -1, -1)?;
+    sampler.thinking = usize::try_from(budget).ok().map(|budget| Thinking::new(&face.tokenizer, budget, message));
     // -1 is the whole text.
     let last = usize::try_from(whole(body, &["repeat_last_n"], 64, -1)?).unwrap_or(context);
     let repeat = number(body, &["repeat_penalty", "repetition_penalty"], 1.0)?;
@@ -699,7 +713,7 @@ pub(super) fn tune(body: &Map<String, Json>, sampler: &mut Sampler, context: usi
             sampler.order(&names).map_err(|e| Refusal(400, e.to_string(), None))?
         }
     };
-    Ok(Tuned { chain, breakers, repeat, last, strengths, limits })
+    Ok(Tuned { chain, breakers, repeat, last, strengths, limits, budget })
 }
 
 /// How long a text took. Reading ends with the first token, and writing is what comes after it.

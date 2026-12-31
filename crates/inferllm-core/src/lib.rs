@@ -18,6 +18,7 @@ pub mod source;
 pub mod stream;
 pub mod template;
 pub mod text;
+mod thinking;
 mod nfc;
 pub mod tokenizer;
 
@@ -30,6 +31,7 @@ pub use sample::{Sampler, TokenLogprob};
 pub use source::{Lora, Source, gguf_names};
 pub use stream::TextStream;
 pub use template::Template;
+pub use thinking::Thinking;
 pub use tokenizer::Tokenizer;
 
 /// Generates up to `max` tokens after `prompt`, stopping at an end token, and calls `each` with

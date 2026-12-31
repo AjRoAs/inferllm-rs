@@ -1,6 +1,6 @@
 //! Choosing the next token from logits, on the host.
 
-use crate::Tokenizer;
+use crate::{Thinking, Tokenizer};
 use forja::{Error, Result};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -189,6 +189,8 @@ pub struct Sampler {
     /// Whether [`Batch`](crate::batch::Batch) gives the ones of the prompt too, always those of the model. All of it is
     /// read then, whatever the caches have.
     pub prompt_logprobs: bool,
+    /// How long the model can think, without limit by default.
+    pub thinking: Option<Thinking>,
     /// The names of [`CHAIN`] that run, in their order.
     chain: Vec<&'static str>,
     /// The most surprise that Mirostat takes now. It starts at twice `mirostat_tau`.
@@ -227,6 +229,7 @@ impl Sampler {
             raw_logprobs: false,
             chain_logprobs: false,
             prompt_logprobs: false,
+            thinking: None,
             chain: CHAIN.to_vec(),
             mu: None,
             state: 0,
@@ -571,6 +574,13 @@ impl Sampler {
         prompt: usize,
         mask: Option<&[bool]>,
     ) -> (u32, Option<TokenLogprob>) {
+        let next = self.thinking.as_mut().and_then(|t| t.next(text, prompt, mask.is_some()));
+        // A grammar goes before.
+        if let Some(id) = next.filter(|&id| mask.is_none_or(|mask| mask.get(id as usize) == Some(&true))) {
+            let raw = self.raw_logprobs && !self.chain_logprobs;
+            let sure = || TokenLogprob { id, logprob: 0.0, top: vec![(id, 0.0)] };
+            return (id, self.top_logprobs.map(|k| if raw { compute_logprob(logits, id, k) } else { sure() }));
+        }
         let mut active = Cow::Borrowed(logits);
         if !self.logit_bias.is_empty() || mask.is_some() {
             active = Cow::Owned(self.adjust(logits, mask));

@@ -139,6 +139,8 @@ Valen en las tres rutas de texto y en `/infill`, salvo lo que diga la columna. U
 | `logit_bias` | | `{"ID": sesgo}`. Las de llama.cpp admiten también `[[ID o texto, sesgo], ...]` y `false` para prohibir |
 | `stop` | | Un texto o una lista de hasta 16. No sale en la respuesta |
 | `t_max_predict_ms` | -1 | Pasado ese tiempo desde el primer token, el texto acaba en el siguiente salto de línea. Sin saltos de línea no acaba. 0 o menos lo apaga |
+| `reasoning_budget_tokens` | -1 | Tokens como máximo para [pensar](#límite-para-pensar). También `thinking_budget_tokens`. -1 es sin límite |
+| `reasoning_budget_message` | | Texto que se escribe antes de `</think>` al llegar al límite |
 | `n_indent` | 0 | El texto acaba antes de una línea con menos espacios o tabuladores que estos al principio. La primera no cuenta, y una línea vacía sí. Para completar código |
 | `ignore_eos` | `false` | En las de llama.cpp el token de fin no se escribe nunca; en las de OpenAI, se sigue después de él |
 | `grammar` | | Gramática GBNF, también con [tokens](#tokens-en-las-gramáticas) |
@@ -150,7 +152,18 @@ Valen en las tres rutas de texto y en `/infill`, salvo lo que diga la columna. U
 
 Solo una de `grammar`, `json_schema`, `response_format` y `structured_outputs`. En las rutas de OpenAI, `presence_penalty` y `frequency_penalty` ven solo la respuesta, salvo que se dé `repeat_penalty` o `repeat_last_n`: entonces ven los últimos tokens, prompt incluido, como en llama.cpp.
 
-**Son un error si se activan**, y se aceptan con el valor que las apaga: `adaptive_target` y `reasoning_budget_tokens`. `post_sampling_probs` solo vale en `/completion` e `/infill`.
+**Es un error si se activa**, y se acepta con el valor que la apaga: `adaptive_target`. `post_sampling_probs` solo vale en `/completion` e `/infill`.
+
+### Límite para pensar
+
+Con `reasoning_budget_tokens`, lo que el modelo escribe entre `<think>` y `</think>` tiene como máximo esos tokens. Al llegar, el servidor escribe `reasoning_budget_message`, si lo hay, y `</think>`, y el modelo sigue con la respuesta. Como en llama.cpp:
+
+- **Con 0** cierra el pensamiento en cuanto empieza. Para no pensar es mejor `enable_thinking: false`, si la plantilla lo tiene.
+- **Un mensaje ayuda,** porque cortar en seco puede dejar peor la respuesta: `"\n\nSe acabó el tiempo, contesto ya.\n"`.
+- **El mensaje y `</think>` no cuentan** para este límite, pero sí para `max_tokens`. Cada `<think>` empieza la cuenta de cero.
+- **No corta un carácter por la mitad:** puede pasarse algún token.
+- **Solo vale para `<think>`.** En un modelo que piensa con otras marcas no hace nada, y pedir otras en `reasoning_budget_start_tag` o `reasoning_budget_end_tag` es un error.
+- **La gramática va antes:** si no deja cerrar, no se cierra, y si el prompt acaba en `<think>` se escribe ella sin pensar. Las [que esperan](#gramáticas-que-esperan) no estorban.
 
 ### Listas de opciones y expresiones regulares
 
@@ -287,7 +300,7 @@ El cliente oficial funciona con `base_url="http://127.0.0.1:8080"` y la clave de
 | `stop_sequences` | Hasta 16 |
 | `tools`, `tool_choice` | Las que ejecuta el cliente. `auto`, `any`, `tool` o `none`; `any` y `tool` obligan con una gramática. `disable_parallel_tool_use` deja solo la primera llamada |
 | `output_config.format` | `{"type": "json_schema", "schema": ...}` |
-| `thinking` | Da `enable_thinking` a la plantilla: `false` con `disabled` y `true` con los demás. El presupuesto no se aplica |
+| `thinking` | Da `enable_thinking` a la plantilla: `false` con `disabled` y `true` con los demás. `budget_tokens` es el [límite para pensar](#límite-para-pensar) |
 
 La respuesta es la de Anthropic, con `stop_reason` `end_turn`, `max_tokens`, `stop_sequence`, `tool_use` o `model_context_window_exceeded`. Lo que el modelo escribe entre `<think>` y `</think>` sale en un bloque `thinking`, con la firma vacía. En streaming, el texto y los [argumentos de las llamadas](#llamadas-en-streaming) salen según se escriben.
 

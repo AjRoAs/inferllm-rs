@@ -65,7 +65,7 @@ LLAMA_ARG_HF_REPO=Qwen/Qwen3-0.6B-GGUF:Q8_0 LLAMA_ARG_CTX_SIZE=8192 LLAMA_ARG_PO
 
 - **La línea de comandos va antes** que la variable. Con `-m` no cuentan `LLAMA_ARG_HF_REPO` ni `LLAMA_ARG_HF_FILE`, y al revés; lo mismo pasa entre `--draft` y `-hfd`. Una vacía no dice nada.
 - **Una que no se admite es un error,** como lo sería su opción. En `cli` y `completion` no cuentan las que solo usa el servidor.
-- **Con un valor:** `MODEL`, `HF_REPO`, `HF_FILE`, `DEVICE`, `N_GPU_LAYERS`, `THREADS`, `CTX_SIZE`, `N_PREDICT`, `N_PARALLEL`, `CACHE_TYPE_K`, `CACHE_TYPE_V`, `CACHE_RAM`, `TEMPERATURE`, `TOP_K`, `TOP_P`, `MIN_P`, `REPEAT_PENALTY`, `PRESENCE_PENALTY`, `FREQUENCY_PENALTY`, `CHAT_TEMPLATE`, `CHAT_TEMPLATE_FILE`, `CHAT_TEMPLATE_KWARGS`, `HOST`, `PORT`, `ALIAS`, `API_KEY_FILE`, `MODELS_DIR`, `MODELS_MAX`, `SPEC_DRAFT_MODEL`, `SPEC_DRAFT_HF_REPO`, `SPEC_DRAFT_N_MAX` (`DRAFT_MAX`) y `SPEC_DRAFT_P_MIN`. En `cli` y `completion`, también `ROPE_SCALING_TYPE`, `ROPE_SCALE` y `YARN_ORIG_CTX`.
+- **Con un valor:** `MODEL`, `HF_REPO`, `HF_FILE`, `DEVICE`, `N_GPU_LAYERS`, `THREADS`, `CTX_SIZE`, `N_PREDICT`, `N_PARALLEL`, `CACHE_TYPE_K`, `CACHE_TYPE_V`, `CACHE_RAM`, `TEMPERATURE`, `TOP_K`, `TOP_P`, `MIN_P`, `REPEAT_PENALTY`, `PRESENCE_PENALTY`, `FREQUENCY_PENALTY`, `CHAT_TEMPLATE`, `CHAT_TEMPLATE_FILE`, `CHAT_TEMPLATE_KWARGS`, `THINK_BUDGET`, `THINK_BUDGET_MESSAGE`, `HOST`, `PORT`, `ALIAS`, `API_KEY_FILE`, `MODELS_DIR`, `MODELS_MAX`, `SPEC_DRAFT_MODEL`, `SPEC_DRAFT_HF_REPO`, `SPEC_DRAFT_N_MAX` (`DRAFT_MAX`) y `SPEC_DRAFT_P_MIN`. En `cli` y `completion`, también `ROPE_SCALING_TYPE`, `ROPE_SCALE` y `YARN_ORIG_CTX`.
 - **Sí o no** (`1`, `true`, `on`, `enabled` o `0`, `false`, `off`, `disabled`): `OFFLINE`, `MODELS_AUTOLOAD` y `UI`. `LLAMA_ARG_NO_UI`, con cualquier valor, es un no.
 - **`MODELS_AUTOLOAD` sin poner es un no;** en llama.cpp es un sí.
 - **Se aceptan y no hacen nada:** `BATCH`, `UBATCH`, `CACHE_REUSE`, `NUMA`, `LOG_VERBOSITY`, `FLASH_ATTN`, `ENDPOINT_METRICS`, `MMAP`, `MLOCK` y `PERF`; y si piden lo que aquí es siempre así, `JINJA`, `CONT_BATCHING`, `CACHE_PROMPT`, `ENDPOINT_SLOTS` (sí) y `CONTEXT_SHIFT` (no).
@@ -150,6 +150,7 @@ En `serve` son los valores de las peticiones que no los dan. Uno inválido impid
 | `--dry-multiplier`, `--dry-base`, `--dry-allowed-length`, `--dry-penalty-last-n` | 0.0, 1.75, 2, 64 |
 | `--dry-sequence-breaker` | `\n`, `:`, `"` y `*`. Se puede repetir, y quita los de por defecto. `none`: ninguno |
 | `--mirostat`, `--mirostat-ent`, `--mirostat-lr` | 0, 5.0, 0.1 |
+| `--reasoning-budget`, `--reasoning-budget-message` | -1, sin mensaje. [Tokens como máximo para pensar](API.md#límite-para-pensar), y qué se escribe al llegar |
 | `--samplers` | `penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature`, en cualquier orden |
 
 Qué hace cada uno: [API.md](API.md#opciones-comunes-de-generar). `--min-keep` no existe en llama.cpp, que solo lo tiene en su API.

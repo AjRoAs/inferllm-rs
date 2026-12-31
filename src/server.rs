@@ -910,6 +910,7 @@ impl Server<'_> {
             let others: &[&str] = match name.as_str() {
                 "n_predict" => &["max_tokens", "max_completion_tokens"],
                 "repeat_penalty" => &["repetition_penalty"],
+                "reasoning_budget_tokens" => &["thinking_budget_tokens"],
                 _ => &[],
             };
             let given = |n: &str| body.get(n).is_some_and(|v| !v.is_null());

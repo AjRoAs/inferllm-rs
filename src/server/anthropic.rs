@@ -175,6 +175,9 @@ fn converted(mut body: Map<String, Json>) -> Result<Map<String, Json>, Refusal> 
             Some(_) => true,
             None => return bad("thinking must have a type"),
         };
+        if on && let Some(budget) = thinking.get("budget_tokens") {
+            new.insert("thinking_budget_tokens".into(), budget.clone());
+        }
         let vars = body.entry("chat_template_kwargs").or_insert_with(|| json!({}));
         if let Some(vars) = vars.as_object_mut() {
             vars.entry("enable_thinking").or_insert(on.into());
@@ -390,6 +393,8 @@ mod tests {
             "chat_template_kwargs": {"enable_thinking": false}, "top_k": 3,
         });
         assert_eq!(Json::Object(got.ok().unwrap()), want);
+        let got = of(json!({"messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "enabled", "budget_tokens": 1024}})).ok().unwrap();
+        assert_eq!((&got["thinking_budget_tokens"], &got["chat_template_kwargs"]["enable_thinking"]), (&json!(1024), &json!(true)));
         let user = |content: Json| json!({"messages": [{"role": "user", "content": content}]});
         for wrong in [
             json!({}),

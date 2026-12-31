@@ -10,6 +10,7 @@ use crate::source::Metadata;
 use forja::io::gguf::{Gguf, Value};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
 /// Token types of GGUF's `tokenizer.ggml.token_type`.
@@ -248,6 +249,15 @@ pub struct Tokenizer {
     /// Whether [`Tokenizer::encode`] puts `bos` first.
     pub add_bos: bool,
     pub fim: Fim,
+    /// Made the first time that [`Thinking`](crate::Thinking) needs them.
+    pub(crate) edges: OnceLock<Arc<Edges>>,
+}
+
+/// The tokens that are only blanks, and those that end inside a character.
+#[derive(Debug, Default)]
+pub(crate) struct Edges {
+    pub blanks: HashSet<u32>,
+    pub halves: HashSet<u32>,
 }
 
 /// A stretch of the text while the special tokens are taken out of it.
@@ -425,6 +435,7 @@ impl Tokenizer {
             tokens,
             types,
             ids,
+            edges: OnceLock::new(),
         })
     }
 

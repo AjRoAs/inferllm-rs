@@ -1125,6 +1125,9 @@ fn completions_of_llama() {
         json!({"grammar": "root ::= \"a\"", "grammar_lazy": true, "grammar_triggers": [{"type": 1, "value": "a"}]}),
         json!({"grammar": "root ::= \"a\"", "grammar_lazy": true, "grammar_triggers": [{"type": 2, "value": "a+"}]}),
         json!({"preserved_tokens": "a"}),
+        json!({"reasoning_budget_tokens": -2}),
+        json!({"reasoning_budget_message": 1}),
+        json!({"reasoning_budget_start_tag": "<x>"}),
         json!({"lora": [{"id": 0, "scale": 1.0}]}),
         json!({"n_predict": -2}),
         json!({"repeat_penalty": 0}),
@@ -1331,6 +1334,33 @@ fn probabilities_after_the_steps() {
     for one in ask(json!({"temperature": 0})) {
         assert_eq!((&one["prob"], one["top_probs"].as_array().unwrap().len()), (&json!(1.0), 1));
     }
+}
+
+/// The thinking ends after so many tokens, in each path. The small model has no token for `<think>`, but several.
+#[test]
+fn reasoning_budget() {
+    let (address, _) = start_with("budget", 2, None, json!({"temperature": 0, "reasoning_budget_message": ".", "logit_bias": {"120": 100}}));
+    let text = |body: Json| {
+        let said = post(address, "/v1/completions", body).json();
+        said["choices"][0]["text"].as_str().unwrap_or_else(|| panic!("{said}")).to_string()
+    };
+    let whole = "xxx.</think>xxxx";
+    let ids = post(address, "/tokenize", json!({"content": ".</think>"})).json()["tokens"].as_array().unwrap().len();
+    for name in ["reasoning_budget_tokens", "thinking_budget_tokens"] {
+        assert_eq!(text(json!({"prompt": "a<think>", "max_tokens": 3 + ids + 4, name: 3})), whole);
+    }
+    let zero = json!({"prompt": "a<think>", "n_predict": ids, "reasoning_budget_tokens": 0, "n_probs": 1});
+    let zero = post(address, "/completion", zero).json();
+    assert_eq!(zero["content"], ".</think>");
+    assert_eq!(zero["generation_settings"]["reasoning_budget_tokens"], 0);
+    // In a conversation, whose template ends in <a>, it does not think.
+    let said = post(address, "/v1/chat/completions", json!({"messages": [{"role": "user", "content": "<think>"}], "max_tokens": 5, "reasoning_budget_tokens": 0}));
+    assert_eq!(said.json()["choices"][0]["message"]["content"], "xxxxx");
+    // Without limit, without thinking, and with a grammar that does not think.
+    assert_eq!(text(json!({"prompt": "a<think>", "max_tokens": 9, "reasoning_budget_tokens": -1})), "xxxxxxxxx");
+    assert_eq!(text(json!({"prompt": "a", "max_tokens": 9, "reasoning_budget_tokens": 0})), "xxxxxxxxx");
+    let ruled = json!({"prompt": "a<think>", "max_tokens": 9, "reasoning_budget_tokens": 0, "grammar": "root ::= \"yes\""});
+    assert_eq!(text(ruled), "yes");
 }
 
 #[test]
