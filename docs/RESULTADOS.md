@@ -427,6 +427,17 @@ Qwen2.5-0.5B-Instruct, 4 bits, grupos de 128; GPTQ simétrico con amortiguación
 - **Servidor (`tests/server.rs`, `crates/inferllm-core/src/grammar.rs`):** `logprobs` y `top_logprobs` (en `/v1/completions` y `/v1/chat/completions`, con y sin streaming), `presence_penalty`, `frequency_penalty`, `logit_bias`, salida restringida byte a byte (GBNF, `response_format: json_object` y `json_schema`) y `tools` / `tool_choice` (`none`, `auto`, `required`, función concreta, `role: "tool"` y `finish_reason: "tool_calls"`). 10 de 10 pruebas HTTP reales pasan.
 - **Decodificación especulativa (`tests/speculate.rs`, `generate` y `serve` con `--draft MODELO`):** el mismo texto, token a token, que sin borrador, en CPU y en Vulkan por software, con cualquier muestreo, penalización y gramática. Tanto si el borrador es el propio modelo como si es uno de 1 capa que falla casi siempre. Rechaza los modelos cuyo estado no puede volver atrás (Mamba, DeltaNet).
 
+### Mamba en CPU
+
+31 de diciembre de 2026. `mamba-130m-hf` en `f16`, Xeon a 2,8 GHz con 4 hilos, perfil `release`. Entre paréntesis, la memoria máxima. El recorrido selectivo de forja se componía con unas nueve pasadas sobre tensores de `[tokens, 1536, 16]`; ahora es una.
+
+| Tokens por segundo | Antes | Ahora | llama.cpp (llama-cpp-python 0.3.38) |
+|---|---|---|---|
+| Leer 512 | 21,6 (1068 MiB) | 445 (312 MiB) | 227 |
+| Escribir 32 | 33,5 | 43 | 59 |
+
+Los logits tras 109 tokens se separan de los de llama.cpp en 0,0002 como mucho, de 44,8. Al escribir, más de la mitad del tiempo son los productos con una sola fila. En GPU sigue compuesto, sin medir.
+
 ### Salida con formato: máscara por estado
 
 30 de diciembre de 2026, RTX 5070 Laptop, Dory 2.0 `q8_0`, `--loops 1`, vocabulario de 131.072 tokens, temperatura 0. Una petición cada vez, sin repetir rondas.
