@@ -1,4 +1,6 @@
-# Tareas pendientes
+# Tareas pendientes de la traducción
+
+Escritas cuando esto era el proyecto translate-rs. Las rutas `src/` son las de este crate.
 
 Foto del 27-12-2026, al dejar el tablero kanban. Nada de esto está en marcha. Las cifras son del día en que se escribió
 cada tarea y pueden estar superadas: comprobarlas en el `main` actual antes de empezar.

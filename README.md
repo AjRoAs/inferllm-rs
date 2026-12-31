@@ -23,6 +23,7 @@ cargo run --release -- serve --models-dir ~/models --device cuda:0         # pá
 cargo run --release -- template -m model.gguf --messages mensajes.json      # solo el texto de la plantilla
 cargo run --release -- generate -m model.gguf -f largo.txt --rope-scaling yarn --rope-scale 4 --rope-orig-ctx 4096
 cargo run --release -- server -m model.gguf -ngl 99 -c 8192                 # como llama-server
+cargo run --release -- translate --from es --to en "Hola, mundo."           # traduce sin conexión
 ```
 
 Todas las opciones: [docs/CLI.md](docs/CLI.md). La API del servidor: [docs/API.md](docs/API.md). Lo que falta y en qué orden: [docs/PLAN.md](docs/PLAN.md).
@@ -63,11 +64,13 @@ Viene dentro del archivo del modelo, así que el intérprete de Jinja es propio 
 
 Lo comprueba el test `hostile_templates_fail`, con unas 60 plantillas hechas para romperlo.
 
-## Los dos crates
+## Los crates
 
 | Crate | Qué lleva |
 |---|---|
 | `crates/inferllm-core` | El motor: modelos, pesos, tokenizador, plantillas, muestreo, gramáticas, lotes y cuantización. Lo usan `speak-rs` y `view-rs` |
+| `crates/inferllm-translate` | [Traducción sin conexión](crates/inferllm-translate/README.md): OPUS-MT, MADLAD-400, Hy-MT2 e Index-Translate, con glosario, números y documento |
+| `crates/spm` | SentencePiece (unigram y BPE), sin dependencias. De momento solo lo usa la traducción |
 | `inferllm-rs`, en la raíz | El servidor, la página web y la línea de comandos. Reexporta el motor entero |
 
 Otro proyecto que solo necesite el motor:

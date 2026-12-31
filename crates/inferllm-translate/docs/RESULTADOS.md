@@ -150,15 +150,17 @@ La de transformers es la que cuenta PyTorch, sin lo que ocupa CUDA por su cuenta
 
 ## Repetir
 
+Desde `crates/inferllm-translate`:
+
 ```sh
 uv pip install torch==2.16.0 transformers==5.27.1 sentencepiece sacrebleu safetensors
 M=~/.local/share/translate-rs/index-translate-2b
 python scripts/reference_llm.py $M es en spa_Latn.devtest ref.jsonl --device cpu --dtype float32 --limit 30
-target/release/examples/parity $M es en ref.jsonl --device cpu --dtype f32 --out salida.txt
+../../target/release/examples/parity $M es en ref.jsonl --device cpu --dtype f32 --out salida.txt
 python scripts/ties.py $M ref.jsonl salida.txt
 python scripts/score.py eng_Latn.devtest ref.jsonl salida.txt
 python scripts/comet_score.py wmt22-comet-da spa_Latn.devtest eng_Latn.devtest salida.txt   # en su propio entorno
-python scripts/context_cases.py target/release/translate-rs index-translate-2b --quant q8_0
+python scripts/context_cases.py ../../target/release/inferllm-rs index-translate-2b --quant q8_0
 scripts/bench_llm.sh /tmp/parity python $M es en ref.jsonl
 ```
 
@@ -229,6 +231,8 @@ Segundos en es→en, 3 vueltas, 4 hilos de CPU (Ryzen de 10 núcleos) o una RTX 
 
 ## Repetir
 
+Desde `crates/inferllm-translate`:
+
 ```sh
 uv venv venv && . venv/bin/activate
 uv pip install torch==2.16.0 transformers==5.27.1 sentencepiece sacrebleu safetensors
@@ -236,10 +240,10 @@ uv pip install torch==2.16.0 transformers==5.27.1 sentencepiece sacrebleu safete
 M=~/.local/share/translate-rs/opus-mt-es-en
 python scripts/convert_reference.py $M hf/opus-mt-es-en
 python scripts/reference.py hf/opus-mt-es-en spa_Latn.devtest ref.jsonl --limit 200
-cargo build --release --examples
-target/release/examples/parity $M es en ref.jsonl --device cpu --out salida.txt
+cargo build --release -p inferllm-translate --examples
+../../target/release/examples/parity $M es en ref.jsonl --device cpu --out salida.txt
 python scripts/score.py eng_Latn.devtest ref.jsonl salida.txt
-cp target/release/examples/parity /tmp/parity
+cp ../../target/release/examples/parity /tmp/parity
 scripts/bench.sh /tmp/parity python $M hf/opus-mt-es-en ref.jsonl
 ```
 

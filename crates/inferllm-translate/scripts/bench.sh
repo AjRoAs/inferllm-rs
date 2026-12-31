@@ -3,7 +3,7 @@
 #
 #   scripts/bench.sh PARITY PYTHON MODELO MODELO_HF REFERENCIA.jsonl [HILOS] [VUELTAS] [FRASES]
 #
-# PARITY es una copia privada de target/release/examples/parity; MODELO_HF, lo que deja
+# PARITY es una copia privada de ../../target/release/examples/parity; MODELO_HF, lo que deja
 # convert_reference.py. Los tiempos no cuentan la carga del modelo ni la primera ejecución.
 set -eu
 parity=$1 python=$2 model=$3 hf=$4 reference=$5 threads=${6:-4} rounds=${7:-3} count=${8:-64}

@@ -1,11 +1,11 @@
 //! Language models that translate when they are asked to: Hy-MT2 and Index-Translate, run by
-//! inferllm-rs. Here are only their prompts, which are those of their authors.
+//! inferllm-core. Here are only their prompts, which are those of their authors.
 
 use crate::Error;
 use crate::languages::names;
 use forja::Setup;
 use forja::io::gguf::Value;
-use inferllm_rs::{Model, Sampler, Source, Template, Tokenizer, generate};
+use inferllm_core::{Model, Sampler, Source, Template, Tokenizer, generate};
 use serde_json::{Map, Value as Json, json};
 use std::path::Path;
 

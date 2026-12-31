@@ -15,8 +15,8 @@ import torch
 from transformers import GenerationConfig, MarianConfig, MarianMTModel, MarianTokenizer
 
 root = pathlib.Path(__file__).parent.parent
-source = root / "crates/spm/tests/data/unigram.model"
-texts = [json.loads(line)[0] for line in open(root / "crates/spm/tests/data/unigram.jsonl")]
+source = root.parent / "spm/tests/data/unigram.model"
+texts = [json.loads(line)[0] for line in open(root.parent / "spm/tests/data/unigram.jsonl")]
 texts = [t for t in texts if t.strip() and len(t) < 200 and "<" not in t and "\0" not in t][:60]
 
 import sentencepiece as spm  # noqa: E402

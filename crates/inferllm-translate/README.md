@@ -1,6 +1,6 @@
-# translate-rs
+# inferllm-translate
 
-Traduce texto **sin conexión**, en Rust puro sobre [forja-rs](../forja-rs). Hay tres modelos para elegir:
+Traduce texto **sin conexión**, en Rust puro sobre [forja-rs](https://github.com/AjRoAs/forja-rs). Es la orden `translate` de [inferllm-rs](../../README.md); antes era el proyecto translate-rs. Hay tres modelos para elegir:
 
 | Para | `--model` | Tamaño | Idiomas |
 |---|---|---:|---|
@@ -19,25 +19,24 @@ También funciona `hy-mt2-1.8b`, que en español queda por detrás de Index-Tran
 ## Empezar
 
 ```sh
+# Desde la raíz de inferllm-rs
 cargo build --release
-scripts/download-models.sh            # es→en y en→es, a ~/.local/share/translate-rs
-target/release/translate-rs --from es --to en "Hola, mundo."
+crates/inferllm-translate/scripts/download-models.sh   # es→en y en→es, a ~/.local/share/translate-rs
+target/release/inferllm-rs translate --from es --to en "Hola, mundo."
 
 # Con más calidad, en la GPU:
-scripts/download-models.sh ~/.local/share/translate-rs index-translate-2b
-target/release/translate-rs -m index-translate-2b --device cuda:0 --quant q8_0 -f es -t en "Hola, mundo."
+crates/inferllm-translate/scripts/download-models.sh ~/.local/share/translate-rs index-translate-2b
+target/release/inferllm-rs translate -m index-translate-2b --device cuda:0 --quant q8_0 -f es -t en "Hola, mundo."
 ```
-
-`forja-rs` e `inferllm-rs` tienen que estar al lado, en `../forja-rs` y `../inferllm-rs`.
 
 ## Usar
 
 ```sh
-translate-rs --from es --to en -i carta.txt -o letter.txt
-cat notas.md | translate-rs --from en --to es
-translate-rs -f es -t en --keep "Manzana Azul" "Manzana Azul abre hoy."
-translate-rs -f es -t en --glossary red=grid --glossary terminos.txt -i informe.md
-translate-rs -m index-translate-2b -f es -t en --context 3 -i cuento.txt
+inferllm-rs translate --from es --to en -i carta.txt -o letter.txt
+cat notas.md | inferllm-rs translate --from en --to es
+inferllm-rs translate -f es -t en --keep "Manzana Azul" "Manzana Azul abre hoy."
+inferllm-rs translate -f es -t en --glossary red=grid --glossary terminos.txt -i informe.md
+inferllm-rs translate -m index-translate-2b -f es -t en --context 3 -i cuento.txt
 ```
 
 | Opción | Para qué |
@@ -59,7 +58,7 @@ translate-rs -m index-translate-2b -f es -t en --context 3 -i cuento.txt
 ## Como biblioteca
 
 ```rust
-use translate_rs::{Glossary, Options, Translator};
+use inferllm_translate::{Glossary, Options, Translator};
 
 let setup = forja::Setup::default(); // dispositivo, tipos y cuantización
 let dir = std::path::Path::new("modelos/opus-mt-es-en");
@@ -96,14 +95,15 @@ Con los números elige, entre las 4 mejores traducciones, la primera que los tie
 | Archivo | Qué hace |
 |---|---|
 | `src/marian.rs`, `src/t5.rs` | OPUS-MT y MADLAD-400: el transformer y la lectura del modelo |
-| `src/llm.rs`, `languages.rs` | Lo que se pide a Index-Translate y Hy-MT2; los ejecuta [inferllm-rs](../inferllm-rs) |
+| `src/llm.rs`, `languages.rs` | Lo que se pide a Index-Translate y Hy-MT2; los ejecuta [inferllm-core](../inferllm-core) |
 | `src/seq2seq.rs` | Lo que la búsqueda necesita de un modelo |
 | `src/search.rs` | Búsqueda por haces, con las reglas de transformers |
 | `src/translator.rs` | Tokens y lotes |
+| `src/cli.rs` | Las opciones de `inferllm-rs translate` |
 | `src/document.rs`, `text.rs`, `protect.rs`, `glossary.rs`, `numbers.rs` | Documento, frases, partes protegidas, glosario y números |
-| `crates/spm` | SentencePiece (unigram y BPE), sin dependencias y sin forja: sirve para otros proyectos |
+| [`../spm`](../spm) | SentencePiece (unigram y BPE), sin dependencias y sin forja: sirve para otros proyectos |
 
-`cargo test --workspace` no descarga nada: usa modelos diminutos y prueba todos los dispositivos visibles. Para repetir las medidas, ver [docs/RESULTADOS.md](docs/RESULTADOS.md).
+`cargo test -p inferllm-translate -p spm` no descarga nada: usa modelos diminutos y prueba todos los dispositivos visibles, o los de `TRANSLATE_RS_TEST_DEVICES=cpu,cuda:0`. Para repetir las medidas, ver [docs/RESULTADOS.md](docs/RESULTADOS.md).
 
 ## Licencias
 

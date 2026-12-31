@@ -22,7 +22,7 @@ target.mkdir(parents=True, exist_ok=True)
 # El vocabulario de las pruebas de SentencePiece, con los idiomas como símbolos propios y hasta un
 # múltiplo de 64, que es lo que tiene MADLAD-400.
 model = proto.ModelProto()
-model.ParseFromString((root / "crates/spm/tests/data/unigram.model").read_bytes())
+model.ParseFromString((root.parent / "spm/tests/data/unigram.model").read_bytes())
 size = (len(model.pieces) + 2 + 63) // 64 * 64
 for text in ["<2es>", "<2en>", *(f"<extra{i}>" for i in range(size - len(model.pieces) - 2))]:
     model.pieces.add(piece=text, score=0.0, type=proto.ModelProto.SentencePiece.USER_DEFINED)
@@ -63,7 +63,7 @@ written = json.loads((target / "config.json").read_text())
 written.update(tie_word_embeddings=False, feed_forward_proj="gated-gelu", model_type="t5")
 (target / "config.json").write_text(json.dumps(written, indent=1) + "\n")
 
-texts = [json.loads(line)[0] for line in open(root / "crates/spm/tests/data/unigram.jsonl")]
+texts = [json.loads(line)[0] for line in open(root.parent / "spm/tests/data/unigram.jsonl")]
 texts = [t for t in texts if t.strip() and len(t) < 200 and "<" not in t and "\0" not in t][:60]
 lengths = []
 with open(target / "cases.jsonl", "w") as f, torch.no_grad():

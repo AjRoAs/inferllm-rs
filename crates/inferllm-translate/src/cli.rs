@@ -1,14 +1,16 @@
+//! `inferllm-rs translate`: its options and what they do.
+
+use crate::{Glossary, Options, Protector, Translator};
 use forja::{DType, Setup};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use translate_rs::{Glossary, Options, Protector, Translator};
 
 const HELP: &str = "\
 Traduce texto sin conexión con OPUS-MT, Hy-MT2, Index-Translate o MADLAD-400.
 
-    translate-rs --from es --to en \"Hola, mundo.\"
-    translate-rs --from en --to es -i entrada.txt -o salida.txt
-    cat entrada.txt | translate-rs --from es --to en
+    inferllm-rs translate --from es --to en \"Hola, mundo.\"
+    inferllm-rs translate --from en --to es -i entrada.txt -o salida.txt
+    cat entrada.txt | inferllm-rs translate --from es --to en
 
   -f, --from IDIOMA     idioma del texto (es, en...)
   -t, --to IDIOMA       idioma de la traducción
@@ -37,13 +39,6 @@ Traduce texto sin conexión con OPUS-MT, Hy-MT2, Index-Translate o MADLAD-400.
   -h, --help            esta ayuda
 ";
 
-fn main() {
-    if let Err(e) = run() {
-        eprintln!("error: {e}");
-        std::process::exit(1);
-    }
-}
-
 fn models_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("TRANSLATE_RS_MODELS") {
         return dir.into();
@@ -65,7 +60,8 @@ fn read_glossary(value: &str) -> Result<Vec<(String, String)>, String> {
     Glossary::parse(&text).map_err(|line| format!("{value}, línea {line}: se espera término = traducción"))
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// Runs the command with `args`, those after its name.
+pub fn run(mut args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let (mut from, mut to, mut input, mut output, mut model) = (None, None, None::<PathBuf>, None::<PathBuf>, None);
     let mut models = models_dir();
     let (mut beams, mut batch, mut threads) = (None::<usize>, None::<usize>, None::<usize>);
@@ -73,7 +69,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (mut glossary, mut context) = (Vec::new(), 0);
     let mut fast = false;
     // `-d` is `--device` here; forja takes the rest of its options.
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
     let own = args.iter().position(|a| a == "--").unwrap_or(args.len());
     args[..own].iter_mut().filter(|a| *a == "-d").for_each(|a| *a = "--device".into());
     let mut setup = Setup::from_args(&mut args)?;
@@ -151,7 +146,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !dir.exists() {
         let models = models.display();
         return Err(
-            format!("no está el modelo {model} en {models}; scripts/download-models.sh baja los de es y en").into()
+            format!("no está el modelo {model} en {models}; crates/inferllm-translate/scripts/download-models.sh baja los de es y en").into()
         );
     }
     if fast {

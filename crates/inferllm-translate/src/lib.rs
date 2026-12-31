@@ -4,6 +4,7 @@
 //! [`Translator::translate`] takes a whole text and keeps its lines, URLs, markup and numbers;
 //! [`Translator::sentences`] gives the bare output of the model, the same as transformers.
 
+pub mod cli;
 mod document;
 mod glossary;
 mod languages;

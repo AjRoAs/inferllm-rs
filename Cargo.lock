@@ -562,7 +562,20 @@ dependencies = [
  "forja-rs",
  "httparse",
  "inferllm-core",
+ "inferllm-translate",
  "serde_json",
+]
+
+[[package]]
+name = "inferllm-translate"
+version = "0.1.0"
+dependencies = [
+ "forja-rs",
+ "inferllm-core",
+ "rayon",
+ "regex-lite",
+ "serde_json",
+ "spm",
 ]
 
 [[package]]
@@ -1300,6 +1313,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9571ea910ebd84c86af4b3ed27f9dbdc6ad06f17c5f96146b2b671e2976744f"
 dependencies = [
  "bitflags",
+]
+
+[[package]]
+name = "spm"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

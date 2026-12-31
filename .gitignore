@@ -5,3 +5,4 @@ __pycache__/
 *.safetensors
 !/tests/data/**/*.safetensors
 !/tests/data/**/*.gguf
+!/crates/*/tests/data/**/*.safetensors

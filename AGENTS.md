@@ -3,8 +3,9 @@
 inferllm-rs runs language models (GGUF files and Hugging Face directories) on forja-rs, which must be checked
 out at `../forja-rs`.
 
-`crates/inferllm-core` has the models, tokenizers, templates and sampling; the package at the root, the server and the
-command line. `speak-rs` and `view-rs` depend on the first one by path: check that they still build after changing its API.
+`crates/inferllm-core` has the models, tokenizers, templates and sampling; `crates/inferllm-translate`, the translation
+and its command, with its own README, docs and scripts; `crates/spm`, SentencePiece; the package at the root, the server
+and the rest of the command line. `speak-rs` and `view-rs` depend on the first one by path: check that they still build after changing its API.
 
 ## Rules
 
@@ -29,6 +30,7 @@ cargo test --profile quick                         # everything that needs no do
 ```
 
 - `FORJA_TEST_DEVICE` picks the device of the tests (`cpu` by default, `cuda:0`...).
+- Those of `crates/inferllm-translate` run on every device that is visible: `TRANSLATE_RS_TEST_DEVICES=cpu` chooses.
 - Tests with real models are ignored by default: `INFERLLM_MODELS=DIR cargo test --release -- --ignored`.
   `tests/hugging_face_tokenizer.rs` needs its own variables, given in its first lines.
 - Never measure speed with `quick`: use `--release`.

@@ -13,6 +13,7 @@ description = "Text generation with GGUF and Hugging Face language models on for
 forja = { package = "forja-rs", path = "../forja-rs" }
 httparse = "1"
 inferllm-core = { path = "crates/inferllm-core" }
+inferllm-translate = { path = "crates/inferllm-translate" }
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [profile.release]

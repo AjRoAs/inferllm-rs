@@ -4,8 +4,8 @@
 
 use forja::{DType, Device, Setup};
 use std::path::PathBuf;
-use translate_rs::llm::Hints;
-use translate_rs::{Engine, Error, Glossary, Options, Protector, Translator};
+use inferllm_translate::llm::Hints;
+use inferllm_translate::{Engine, Error, Glossary, Options, Protector, Translator};
 
 fn devices() -> Vec<Device> {
     let ids: Vec<String> = match std::env::var("TRANSLATE_RS_TEST_DEVICES") {
@@ -151,9 +151,9 @@ fn glossary() -> Glossary {
     Glossary::new([("red", "grid"), ("Marca Azul", "Blue Brand")].map(|(a, b)| (a.to_string(), b.to_string())))
 }
 
-/// A tiny language model of inferllm-rs, with a chat template and room for long prompts.
+/// A tiny language model of the tests of inferllm-rs, with a chat template and room for long prompts.
 fn language_model(name: &str) -> Translator {
-    let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../inferllm-rs/tests/data").join(name);
+    let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/data").join(name);
     let dir = std::env::temp_dir().join(format!("translate-rs-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for f in ["model.safetensors", "tokenizer.json", "tokenizer_config.json"] {

@@ -1,6 +1,6 @@
 """Frases es→en que solo se entienden con la anterior: cuántas acierta cada modelo con y sin contexto.
 
-    python scripts/context_cases.py TRANSLATE_RS MODELO [opciones de translate-rs]
+    python scripts/context_cases.py INFERLLM_RS MODELO [opciones de translate]
 
 Cada caso es la línea de antes, la frase, lo que debe aparecer en su traducción y lo que no.
 """
@@ -33,7 +33,8 @@ for context in [0, 1]:
     # Cada caso va en su propia ejecución, para que su contexto sea solo el suyo.
     good = []
     for before, text, want, avoid in CASES:
-        cmd = [program, "-m", model, "-f", "es", "-t", "en", *["-c", "1"][: 2 * context], *options, f"{before}\n{text}"]
+        pair = ["-m", model, "-f", "es", "-t", "en"]
+        cmd = [program, "translate", *pair, *["-c", "1"][: 2 * context], *options, f"{before}\n{text}"]
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
             sys.exit(r.stderr[-1000:])

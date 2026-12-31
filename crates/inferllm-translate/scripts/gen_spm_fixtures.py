@@ -3,7 +3,7 @@
     python scripts/gen_spm_fixtures.py CORPUS.txt [MODELO.spm...]
 
 Entrena con CORPUS (una frase por línea) modelos diminutos de los dos algoritmos y escribe en
-crates/spm/tests/data cada modelo y un .tsv: texto, identificadores, piezas y texto decodificado, en JSON.
+crates/spm/tests/data, en la raíz del repositorio, cada modelo y un .tsv: texto, identificadores, piezas y texto decodificado, en JSON.
 Con MODELO escribe solo los casos, en el directorio actual, para `examples/check`.
 """
 
@@ -56,7 +56,7 @@ if len(sys.argv) > 2:
         cases(m, texts, f"{m.parent.name}-{m.stem}.jsonl")
     sys.exit()
 
-data = pathlib.Path(__file__).parent.parent / "crates/spm/tests/data"
+data = pathlib.Path(__file__).parents[2] / "spm/tests/data"
 data.mkdir(parents=True, exist_ok=True)
 lines = corpus(sys.argv[1])[:250]
 base = dict(input=None, hard_vocab_limit=False, minloglevel=2, num_threads=1)

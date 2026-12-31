@@ -1,29 +1,13 @@
-[workspace]
-members = ["crates/spm"]
-
 [package]
-name = "translate-rs"
+name = "inferllm-translate"
 version = "0.1.0"
 edition = "2024"
-description = "Offline text translation in pure Rust, on forja"
+description = "Offline text translation on forja, with OPUS-MT, MADLAD-400, Hy-MT2 and Index-Translate"
 
 [dependencies]
-forja = { package = "forja-rs", path = "../forja-rs" }
-inferllm-rs = { path = "../inferllm-rs" }
+forja = { package = "forja-rs", path = "../../../forja-rs" }
+inferllm-core = { path = "../inferllm-core" }
 rayon = "1.12"
 regex-lite = "0.1"
 serde_json = "1"
-spm = { path = "crates/spm" }
-
-[profile.release]
-lto = "thin"
-codegen-units = 1
-
-[profile.dev]
-opt-level = 1
-
-# For tests: rebuilds much faster than release. Never measure speed with it.
-[profile.quick]
-inherits = "release"
-lto = "off"
-codegen-units = 16
+spm = { path = "../spm" }

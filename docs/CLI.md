@@ -21,6 +21,7 @@ Las opciones van como `--nombre valor` o `--nombre=valor`; repetidas, cuenta la 
 | `convert` | Escribe un GGUF, cuantizado o no |
 | `gptq`, `awq` | Calibra un directorio de Hugging Face |
 | `margin`, `logprobs` | Compara con el texto de otro programa |
+| `translate` | Traduce sin conexión. Tiene [sus propias opciones](#traducir) |
 
 ## Pasar de llama.cpp
 
@@ -156,6 +157,15 @@ Solo en `generate` y `chat`:
 | `--order`, `--damp` | `gptq` | `groups`, `energy` o `natural`; 0.05 |
 | `--ref`, `--ref-ids` | `margin` `logprobs` | El texto que escribió el otro programa, o sus ids |
 | `-k` | `logprobs` | Alternativas por posición (10) |
+
+### Traducir
+
+```sh
+inferllm-rs translate --from es --to en "Hola, mundo."
+inferllm-rs translate -m index-translate-2b --device cuda:0 --quant q8_0 -f es -t en -i carta.txt -o letter.txt
+```
+
+**Las opciones de `translate` no son las de las demás órdenes:** `-f` es `--from`, `-t` es `--to`, `-c` es `--context` y `-i`, `--input`. Las lista `inferllm-rs translate --help`, y las explica [su README](../crates/inferllm-translate/README.md), con los modelos y sus límites. Las de forja (`--device`, `--dtype`, `--quant`) son las mismas, pero sin `--device` usa la CPU.
 
 ### Se aceptan y no hacen nada
 

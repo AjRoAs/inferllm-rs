@@ -54,7 +54,10 @@
 //! [--samples 128] [--ctx 512] [--order groups|energy|natural] [--damp 0.05]`: calibrates a model of
 //! Hugging Face and writes another that transformers loads.
 //!
-//! `-m` takes a GGUF file or a directory of Hugging Face. All of them take forja's options, `--device`,
+//! `inferllm-rs translate --from es --to en TEXT`: translates without a connection. It has its own options,
+//! which `inferllm-rs translate --help` lists.
+//!
+//! `-m` takes a GGUF file or a directory of Hugging Face. All the others take forja's options, `--device`,
 //! `--dtype`, `--quant` and `--imatrix`: see [`forja::Setup`].
 //!
 //! `--lora FILE,...` and `--lora-scaled FILE:STRENGTH,...` add LoRA adapters: GGUF files for a GGUF model, and
@@ -85,7 +88,8 @@ const COMMANDS: [&str; 13] = [
 ];
 const USAGE: &str = "usage: inferllm-rs \
     generate|chat|serve|template|tokenize|margin|logprobs|bench|convert|perplexity|imatrix|gptq|awq -m MODEL ...\n\
-    or completion|cli|server, the same as the first three with the defaults of llama.cpp";
+    or completion|cli|server, the same as the first three with the defaults of llama.cpp\n\
+    or translate --from es --to en TEXT, with its own options: see translate --help";
 
 fn main() {
     if let Err(e) = run() {
@@ -399,6 +403,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if all.first().is_some_and(|a| a == "--version") {
         println!("inferllm-rs {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+    // Its options are not those of the others: `-t` is `--to`, `-f` is `--from`.
+    if all.first().is_some_and(|a| a == "translate") {
+        return inferllm_translate::cli::run(all[1..].to_vec());
     }
     // Alone or after the command.
     if all.is_empty() || all.iter().take(2).any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {

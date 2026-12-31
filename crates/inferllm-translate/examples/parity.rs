@@ -7,7 +7,7 @@
 
 use std::path::Path;
 use std::time::Instant;
-use translate_rs::{Engine, Translator};
+use inferllm_translate::{Engine, Translator};
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();

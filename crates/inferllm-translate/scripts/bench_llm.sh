@@ -4,7 +4,7 @@
 #
 #   scripts/bench_llm.sh PARITY PYTHON MODELO ORIGEN DESTINO REFERENCIA.jsonl [HILOS] [VUELTAS] [FRASES]
 #
-# PARITY es una copia privada de target/release/examples/parity. Los tiempos no cuentan la carga del
+# PARITY es una copia privada de ../../target/release/examples/parity. Los tiempos no cuentan la carga del
 # modelo; en translate-rs tampoco las dos primeras frases. DISPOSITIVOS="cpu cuda" elige cuáles.
 set -eu
 parity=$1 python=$2 model=$3 from=$4 to=$5 reference=$6 threads=${7:-4} rounds=${8:-3} count=${9:-24}

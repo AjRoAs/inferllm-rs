@@ -47,13 +47,9 @@ Las fases 2 y 4 no dependen de la 1. La 3 y la 4 son las que más modelos y más
 | `crates/inferllm-translate` | Lo demás de `translate-rs`: Marian, T5, búsqueda por haces, documento, glosario y números: 3.200 líneas | `inferllm-rs` |
 | `inferllm-rs` (la raíz) | `server`, `http`, `main`, `args`, `bench`: 4.500 líneas | Nadie: es el programa |
 
-**Hecho (30-12-2026):** `inferllm-core`, y `speak-rs` y `view-rs` lo usan sin el servidor.
+**Hecho (30-12-2026):** `inferllm-core`, que `speak-rs` y `view-rs` usan sin el servidor, y `translate-rs` entero, con su historia: es la orden `inferllm-rs translate`. `TRANSLATE_RS_MODELS` y la carpeta de modelos no cambian.
 
-**Falta absorber `translate-rs`,** en este orden:
-
-1. Traerlo con su historia (`git subtree`) y sus scripts, docs y datos de prueba. Sus tests leen los de aquí: cambia la ruta en `tests/tiny.rs`. Con él vienen `regex-lite` y `rayon`, que forja ya usa.
-2. `inferllm-rs translate`, con las opciones de hoy. `TRANSLATE_RS_MODELS` y la carpeta de modelos no cambian.
-3. Archivar el repo `translate-rs`, solo cuando lo anterior esté comprobado.
+**Falta** archivar el repo `translate-rs`. Sus tareas pendientes están en [TAREAS.md](../crates/inferllm-translate/docs/TAREAS.md).
 
 **Lo que se gana con translate-rs dentro:** los lotes de Index-Translate y Hy-MT2 (`batch` ya existe aquí), una ruta de traducción en el servidor y el Unigram que pide la fase 2. Son trabajo aparte, después de mover. Marian y T5 siguen con su propio transformer hasta que la oleada 4 traiga la atención cruzada.
 
