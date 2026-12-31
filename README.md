@@ -121,5 +121,5 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 - **El gestor de modelos** tiene uno cargado a la vez, no comprueba el hash de lo que descarga y no entra en repositorios que piden permiso. La página no guarda las conversaciones.
 - **El servidor** rechaza con un error lo que cambiaría la respuesta y no hace: `echo`, `suffix`, imágenes y sonido. Los campos que no conoce los ignora sin avisar. No cifra (sin HTTPS) y solo compara una clave.
 - Un cliente que cierra su mitad de escritura de la conexión cuenta como uno que se va, y su texto se cancela.
-- La caché se reutiliza desde el principio del prompt; un trozo común en medio se vuelve a leer. No se guarda en disco.
+- La caché se reutiliza desde el principio del prompt; un trozo común en medio se vuelve a leer. Con `serve --cache-disk` sigue ahí tras reiniciar.
 - Con Qwen3.5, Dory y Mamba solo se sigue desde un punto guardado o desde el final de lo leído. Además, los textos de Qwen3.5 simultáneos se calculan uno a uno en cada capa de atención, sin la ventaja del lote. Probado con un modelo pequeño de pesos al azar, no con uno real.

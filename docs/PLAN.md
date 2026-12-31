@@ -96,7 +96,6 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 |---|---|---|
 | Estados recurrentes: punto de control también al acabar el sistema y las herramientas | | Los que hay están al final del último mensaje y cada 4096 tokens: otra conversación con el mismo sistema lo relee si es más corto. `/completion` solo tiene los de cada 4096 |
 | Argumentos de una llamada según se escriben | llama.cpp, vLLM | Hoy cada llamada sale entera al final. Y una marca citada como texto detiene el stream hasta el final: solo debería contar si el modelo generó su token especial (bloomery) |
-| [Guardar y recuperar huecos en disco](#huecos-en-disco) | llama.cpp, Strata, inferrax | El archivo es entrada no fiable: versión, huella del modelo y tamaños comprobados |
 | Reutilizar un trozo del medio del prompt | llama.cpp (`n_cache_reuse`) | No sirve con estados recurrentes |
 | `t_max_predict_ms`, `n_indent`, `post_sampling_probs`, `grammar_lazy`, `echo`, `suffix` | llama.cpp | Hoy son un error |
 | Rechazar gramáticas con recursión por la izquierda | llama.cpp | Hoy se ignoran las alternativas que la usan |
@@ -106,15 +105,6 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 | Beam search, embeddings como prompt | vLLM | Al final: poco uso |
 | Embeddings, rerank y clasificación | llama.cpp, vLLM | Fase 6 |
 | `/v1/audio/*`, `/v1/realtime`, `/tts`, `/v1/images/generations` | según el motor | Fase 9 |
-
-### Huecos en disco
-
-- **Al arrancar** se leen solo las cabeceras; los datos, cuando un prompt coincide.
-- **La identidad** cubre el modelo, los tipos de los pesos y de la caché, el contexto y la versión del formato. Los tokens se comparan enteros, no por hash. La huella del modelo incluye muestras de los pesos, como en ExLlamaV3: dos cuantizaciones del mismo modelo pueden tener la misma cabecera.
-- **Escribir** en un archivo temporal, con suma de comprobación, y renombrar. Tope de disco, borrando lo menos usado.
-- **Un archivo roto** se descarta con un aviso y el prompt se vuelve a leer.
-- **El planificador no espera nunca al disco.** inferrax sí espera a una escritura pendiente, y eso puede parar a todos los textos.
-- **Dependencias:** ninguna nueva. inferrax usa `ring` y `sha2`, y llamadas que solo hay en Unix.
 
 ## Fase 4b: velocidad
 
@@ -188,7 +178,7 @@ Las imágenes y el audio son entrada no fiable: límite de bytes, de píxeles y 
 | Expertos en RAM y el resto en la GPU | llama.cpp, Strata, inferrax | Sin esto, un MoE grande no cabe en una máquina normal |
 | Expertos en SSD | Strata, inferrax | Después del anterior |
 | Caché KV en 8 y 4 bits | llama.cpp, vLLM | |
-| Descargar la caché KV a RAM y disco | Strata, vLLM | Comparte formato con los huecos guardados |
+| Descargar la caché KV a RAM y disco | Strata, vLLM | Las conversaciones que nadie usa ya van a los dos (`--cache-ram`, `--cache-disk`); falta la de un texto que se está escribiendo |
 | Repartir cada matriz entre GPU | llama.cpp, vLLM | `forja::collective` ya tiene las sumas y los repartos |
 | Paralelismo de datos y de expertos, varias máquinas | vLLM | `forja-remote` es la base. Lo último |
 

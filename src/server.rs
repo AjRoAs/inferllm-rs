@@ -42,6 +42,8 @@ const MAX_CONNECTIONS: usize = 512;
 /// Texts that one request can ask for.
 const MAX_CHOICES: usize = 128;
 const MAX_STOPS: usize = 16;
+/// How long nobody has to ask for anything to write the conversations to the disk.
+const QUIET: Duration = Duration::from_secs(2);
 /// How often to look whether a client that waits is still there.
 const LOOK: Duration = Duration::from_millis(250);
 /// The page: its paths, their types and what they have.
@@ -67,6 +69,10 @@ pub struct Options {
     pub parallel: usize,
     /// Bytes of the memory of the host for the conversations that lose their place: see [`Batch::park`].
     pub park: usize,
+    /// The directory for the conversations to go on after the server starts again, and bytes of all its files: see
+    /// [`Batch::disk`].
+    pub disk: Option<PathBuf>,
+    pub disk_most: u64,
     /// Tokens that [`Wish::draft`] guesses at each step, and how likely each one has to be.
     pub draft_tokens: usize,
     pub draft_least: f32,
@@ -238,9 +244,15 @@ fn run(
         *face.slots.lock().unwrap_or_else(PoisonError::into_inner) = batch.working();
         face.waiting.store(batch.waiting(), Relaxed);
         let first = if batch.is_idle() {
-            match inbox.recv() {
-                Ok(order) => Some(order),
-                Err(_) => break None,
+            let mut quiet = QUIET;
+            loop {
+                match inbox.recv_timeout(quiet) {
+                    Ok(order) => break Some(order),
+                    Err(RecvTimeoutError::Disconnected) => break 'all None,
+                    Err(RecvTimeoutError::Timeout) if batch.save() => quiet = Duration::from_millis(20),
+                    // Nothing left to write.
+                    Err(RecvTimeoutError::Timeout) => quiet = Duration::from_secs(3600),
+                }
             }
         } else {
             None
@@ -290,6 +302,9 @@ fn run(
         }
     };
     clients.values().for_each(Client::lost);
+    while batch.save() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     other
 }
 
@@ -469,10 +484,17 @@ impl Host<'_> {
         loop {
             let order = match next.take() {
                 None => inbox.recv().ok(),
-                Some(Loaded { model, draft, face, setup }) => {
+                Some(Loaded { model, draft, face, setup, print }) => {
                     let (parallel, cache) = (self.options.parallel, self.options.cache);
                     let batch = || {
                         let batch = Batch::new(&model, &face.tokenizer, parallel, face.context, cache).park(self.options.park);
+                        let batch = match (&self.options.disk, print) {
+                            (Some(dir), Some(print)) => batch.disk(dir, self.options.disk_most, print).unwrap_or_else(|e| {
+                                eprintln!("{}: {e}; no conversations will be written", dir.display());
+                                Batch::new(&model, &face.tokenizer, parallel, face.context, cache).park(self.options.park)
+                            }),
+                            _ => batch,
+                        };
                         match &draft {
                             Some(draft) => batch.draft(draft, self.options.draft_tokens.max(1), self.options.draft_least),
                             None => batch,

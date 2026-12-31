@@ -998,6 +998,52 @@ impl Session {
         let states: usize = self.clone().states().map(|(_, t)| t.dtype().bytes(t.len())).sum();
         states + self.caches.iter().map(KvCache::bytes).sum::<usize>()
     }
+    /// Its tensors by name, for a file, and the positions of its points if it needs them. `like` is as for
+    /// [`Session::unpack`].
+    pub(crate) fn pack(&self, like: &Session) -> (BTreeMap<String, Tensor>, Option<Vec<usize>>) {
+        let mut all = BTreeMap::new();
+        for (i, (k, v)) in self.caches.iter().enumerate().filter_map(|(i, c)| Some((i, c.get()?))) {
+            all.extend([(format!("{i}.k"), k), (format!("{i}.v"), v)]);
+        }
+        let mut lens = like.clone();
+        lens.points.clear();
+        let lens: Vec<usize> = lens.states().map(|(_, t)| t.shape()[0]).collect();
+        for (n, (_, t)) in self.clone().states().enumerate() {
+            // After a few tokens, `DeltaState::kept` has more than the state behind it.
+            let len = lens[n % lens.len()];
+            let more = t.rank() == 1 && len < t.shape()[0];
+            all.insert(format!("state.{n}"), if more { t.narrow(0, 0, len) } else { t.clone() });
+        }
+        (all, (!self.can_rewind()).then(|| self.points.iter().map(|p| p.len).collect()))
+    }
+    /// What [`Session::pack`] gave of `len` positions, whose tensors have to be as those of `like`, another session of
+    /// the same model.
+    pub(crate) fn unpack(like: &Session, len: usize, points: &[usize], mut all: BTreeMap<String, Tensor>) -> Result<Session> {
+        let mut take = |name: String, dtype: DType, shape: &[usize]| {
+            let found = all.remove(&name).filter(|t| t.dtype() == dtype && t.shape() == shape);
+            found.ok_or_else(|| Error::Format(format!("{name} is not a {dtype:?} of {shape:?}")))
+        };
+        let mut new = Session { places: HashMap::new(), points: Vec::new(), pos: len, ..like.clone() };
+        for (i, cache) in new.caches.iter_mut().enumerate() {
+            let Some((k, v)) = cache.get() else { continue };
+            let mut read = |name: &str, t: &Tensor| {
+                let mut shape = t.shape().to_vec();
+                let time = shape.len() - 2;
+                shape[time] = len;
+                take(format!("{i}.{name}"), t.dtype(), &shape)
+            };
+            *cache = KvCache::of(read("k", &k)?, read("v", &v)?);
+        }
+        let point = |&len: &usize| Point { len, deltas: like.deltas.clone(), mambas: like.mambas.clone() };
+        new.points = points.iter().take(POINTS).map(point).collect();
+        for (n, (_, t)) in new.states().enumerate() {
+            *t = take(format!("state.{n}"), t.dtype(), t.shape())?;
+        }
+        match all.keys().next() {
+            Some(name) => Err(Error::Format(format!("{name} is not of the model"))),
+            None => Ok(new),
+        }
+    }
     /// The tensors of the layers with linear attention or Mamba, now and at each point, with the number of the layer.
     fn states(&mut self) -> impl Iterator<Item = (usize, &mut Tensor)> {
         let points = self.points.iter_mut().map(|p| (&mut p.deltas, &mut p.mambas));

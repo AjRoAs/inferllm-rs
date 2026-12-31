@@ -301,7 +301,20 @@ Hay `--parallel` huecos, y cada uno recuerda lo último que leyó. Cuando otra p
 
 - **Límite:** el de [`--cache-ram`](CLI.md#servidor). Al llenarse salen las usadas hace más tiempo. Una que no cabe sola no se guarda.
 - **Tamaño:** el de sus claves y valores, sin el sitio reservado para crecer. En los modelos recurrentes se guardan también las copias del estado.
-- **Se pierden** al cambiar de modelo y al apagar el servidor.
+- **Se pierden** al cambiar de modelo y al apagar el servidor, salvo con [`--cache-disk`](#conversaciones-en-disco).
+
+## Conversaciones en disco
+
+Con `--cache-disk CARPETA`, lo leído de cada conversación se guarda en un archivo. Tras reiniciar el servidor, una petición que empiece igual sigue desde ahí en vez de leerse entera.
+
+- **Cuándo se escribe:** tras 2 segundos sin peticiones, al cambiar de modelo, o cuando una conversación sale de la RAM y el disco está libre. Si el servidor se cierra antes, lo último se pierde y se vuelve a leer.
+- **Solo desde 256 tokens,** y solo se lee si ahorra al menos otros tantos.
+- **Tamaño:** el de las claves y valores. Cada turno escribe la conversación entera y borra el archivo del anterior: cuenta con ello en un SSD. Al pasar de `--cache-disk-max` se borran las usadas hace más tiempo.
+- **Los demás textos no esperan al disco,** salvo por la copia desde la tarjeta gráfica, que se hace cuando no hay peticiones.
+- **Un archivo vale para el mismo modelo, adaptadores, dispositivo, `--quant`, `--dtype`, `--cache` y versión.** Con otra cosa no se usa. Copiar el modelo o cambiarle la fecha también lo invalida.
+- **Un archivo dañado se borra con un aviso** y el texto se vuelve a leer. La suma detecta daños, no a alguien que quiera engañar: no uses una carpeta donde escriban otros.
+- **Los archivos llevan la conversación sin cifrar.** La carpeta, si la crea el servidor, solo la puede abrir su usuario (en Linux y macOS).
+- No están las rutas `/slots/N?action=save` de llama.cpp.
 
 ## Modelo borrador
 
@@ -349,7 +362,7 @@ Los tokens adelantados son 0 sin [modelo borrador](#modelo-borrador).
 - La misma semilla no da el mismo texto: el generador de números es otro. Con `temperature: 0` sí se pueden comparar.
 - Con `--models-dir`, `llama-server` carga el modelo que nombra cada petición y puede tener varios. Aquí hay uno, y solo se cambia con `/models/load`.
 - `-c` es el contexto de **cada** texto, no el total que se reparte entre los huecos.
-- `/slots` no da los parámetros de cada texto, `/props` no se puede cambiar y los huecos no se guardan en disco.
+- `/slots` no da los parámetros de cada texto, `/props` no se puede cambiar y los huecos no se guardan con `action=save`: hay [otra forma](#conversaciones-en-disco).
 - `/metrics` cuenta lo escrito en cada paso, no al acabar cada texto, y `n_tokens_max` es un `gauge`.
 - En `/v1/responses`, una herramienta que no es una función es un error; llama.cpp la quita sin decirlo a quien la pide.
 - En `/v1/messages`, parar por un texto de `stop_sequences` da `stop_sequence`, como en Anthropic; llama.cpp da `end_turn`.

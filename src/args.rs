@@ -111,6 +111,8 @@ const OPTIONS: &[Opt] = &[
     flag(&["--no-webui"], &["serve"]),
     with(&["--parallel", "-np"], &["serve", "bench"]),
     with(&["--cache-ram", "-cram"], &["serve"]),
+    with(&["--cache-disk"], &["serve"]),
+    with(&["--cache-disk-max"], &["serve"]),
     // One text.
     flag(&["--no-display-prompt"], &["generate"]),
     flag(&["--ids"], &["generate"]),

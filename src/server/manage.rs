@@ -8,7 +8,7 @@
 //! `curl` downloads, because this program has no TLS.
 
 use super::*;
-use crate::batch::can_draft;
+use crate::batch::{can_draft, directory, fingerprint};
 use crate::model::Config;
 use crate::source::{Lora, Metadata};
 use forja::Setup;
@@ -58,6 +58,8 @@ pub(super) type Known = (Json, Option<String>);
 pub struct Loaded {
     pub(super) model: Model,
     pub(super) draft: Option<Model>,
+    /// Which files of [`Options::disk`] are its own.
+    pub(super) print: Option<u64>,
     pub(super) face: Arc<Face>,
     pub(super) setup: Setup,
 }
@@ -142,6 +144,14 @@ impl Options {
         let model = catch_unwind(AssertUnwindSafe(place));
         let model = model.unwrap_or_else(|_| Err(forja::Error::Format("the model is not valid".into())));
         let (model, draft) = model.and_then(|model| model).inspect_err(|_| release(&setup))?;
+        let print = match &self.disk {
+            Some(dir) => {
+                directory(dir)?;
+                let paths: Vec<_> = [&wish.path].into_iter().chain(wish.loras.iter().map(|l| &l.path)).cloned().collect();
+                Some(fingerprint(&paths, &format!("{setup:?} {:?} {:?}", model.config, self.cache))?)
+            }
+            None => None,
+        };
         let file = wish.path.file_name().map(|n| n.to_string_lossy().trim_end_matches(".gguf").to_string());
         let face = Face {
             name: wish.name.clone().or(file).unwrap_or("model".into()),
@@ -159,7 +169,7 @@ impl Options {
             waiting: AtomicUsize::new(0),
             tokenizer,
         };
-        Ok(Loaded { model, draft, face: Arc::new(face), setup })
+        Ok(Loaded { model, draft, print, face: Arc::new(face), setup })
     }
 }
 

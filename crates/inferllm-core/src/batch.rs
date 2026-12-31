@@ -6,12 +6,14 @@
 //! write have their caches in a [`KvPool`], where a step of all takes as many operations as a step
 //! of one. The caches stay after a text ends: a prompt that starts like something already read
 //! continues from there. What another text takes the place of can wait in the memory of the host: see
-//! [`Batch::park`].
+//! [`Batch::park`]. And in files, for another day: see [`Batch::disk`].
 //!
 //! Texts with other strengths for the LoRA adapters of the model go through it in a pass of their own.
 
+mod disk;
 mod draft;
 
+pub use disk::{directory, fingerprint};
 pub use draft::can_draft;
 
 use crate::grammar::{Grammar, GrammarState, NO_TOKEN};
@@ -19,9 +21,12 @@ use crate::model::{BATCH, Next, Part};
 use crate::{Model, Sampler, Session, TokenLogprob, Tokenizer};
 use forja::nn::KvPool;
 use forja::{DType, Device, Error, Result};
+use disk::Disk;
 use draft::{Drafter, Guess};
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Fewer common tokens than this are read again instead of copying a cache.
 const WORTH: usize = 16;
@@ -187,6 +192,7 @@ pub struct Batch<'a> {
     parked: Vec<Parked>,
     /// Bytes that `parked` may take.
     shelf: usize,
+    disk: Option<Disk>,
     /// See [`Batch::draft`].
     drafter: Option<Drafter<'a>>,
     cache: Option<DType>,
@@ -220,6 +226,7 @@ impl<'a> Batch<'a> {
             waiting: VecDeque::new(),
             parked: Vec::new(),
             shelf: 0,
+            disk: None,
             drafter: None,
             cache,
             context: context.min(model.config.context),
@@ -233,6 +240,48 @@ impl<'a> Batch<'a> {
     pub fn park(mut self, bytes: usize) -> Batch<'a> {
         self.shelf = bytes;
         self
+    }
+
+    /// Finds the texts of before in the files of `dir`, and writes there those that [`Batch::save`] is called for or that
+    /// have no room on the host, up to `most` bytes of all the models. `model` says which files are its own: see
+    /// [`fingerprint`].
+    pub fn disk(mut self, dir: &Path, most: u64, model: u64) -> Result<Batch<'a>> {
+        // Run once, the model says what its sessions have.
+        let mut like = self.empty.clone();
+        forja::attempt(|| forja::no_grad(|| self.model.forward(&[0; disk::PROBE], &mut like)))?;
+        let host = Device::cpu();
+        self.disk = Some(Disk::open(dir, most, model, like.to_devices(|_| &host))?);
+        Ok(self)
+    }
+
+    /// Starts to write the next thing that has been read and is not in a file, if there is a directory for it. False if
+    /// nothing is left: otherwise call it again after a while. For when nobody waits, because it copies the text from
+    /// the device.
+    pub fn save(&mut self) -> bool {
+        let Some(disk) = &mut self.disk else { return false };
+        if !disk.free() {
+            return disk.is_writing();
+        }
+        let host = Device::cpu();
+        for slot in self.slots.iter().filter(|s| s.job.is_none()) {
+            let bytes = match &slot.cache {
+                Cache::Own(session) => session.bytes(),
+                Cache::Pooled(id) => self.pool.bytes(*id),
+            };
+            if disk.has(&slot.seen, &slot.strengths, bytes) {
+                continue;
+            }
+            let copy = forja::attempt(|| match &slot.cache {
+                Cache::Own(session) => session.to_devices(|_| &host),
+                Cache::Pooled(id) => Session::of(self.pool.get_on(*id, slot.seen.len(), &host)),
+            });
+            if let Ok(session) = copy {
+                disk.write(&session, &slot.seen, &slot.strengths);
+                return true;
+            }
+        }
+        let next = self.parked.iter().find(|p| !disk.has(&p.seen, &p.strengths, p.bytes));
+        next.inspect(|p| disk.write(&p.session, &p.seen, &p.strengths)).is_some()
     }
 
     /// Has `model`, a small one that [`can_draft`], guess up to `most` tokens of each text at every step, for the
@@ -329,6 +378,11 @@ impl<'a> Batch<'a> {
 
     /// Gives slots to the texts that wait, in order.
     fn admit(&mut self, events: &mut Vec<(u64, Event)>) {
+        if let Some((session, seen, strengths)) = self.disk.as_mut().and_then(Disk::arrived) {
+            self.clock += 1;
+            let bytes = session.bytes();
+            self.parked.push(Parked { session, seen, strengths, used: self.clock, bytes });
+        }
         let mut next = 0;
         while next < self.waiting.len() {
             let working = self.slots.iter().filter(|s| s.job.is_some()).count();
@@ -366,6 +420,10 @@ impl<'a> Batch<'a> {
                 next += 1;
                 continue;
             }
+            if self.disk.as_mut().is_some_and(|d| d.wait(usable, strengths, kept)) {
+                next += 1;
+                continue;
+            }
             let from = &self.slots[source];
             // Going on in the same slot forgets the rest of what it holds: not for a short beginning.
             let goes_on = parked.is_none() && from.job.is_none() && 2 * kept >= from.seen.len();
@@ -399,6 +457,25 @@ impl<'a> Batch<'a> {
             }
             slot.job = Some(job);
         }
+        // What came from the disk may take more than there is for it.
+        if self.waiting.is_empty() {
+            self.shed(self.shelf);
+        }
+    }
+
+    /// Leaves up to `most` bytes on the host, without those used longest ago. They go to the disk, if they are not there
+    /// and it is free.
+    fn shed(&mut self, most: usize) {
+        while self.parked.iter().map(|p| p.bytes).sum::<usize>() > most {
+            let oldest = (0..self.parked.len()).min_by_key(|&i| self.parked[i].used).expect("they take memory");
+            let p = self.parked.swap_remove(oldest);
+            if let Some(disk) = &mut self.disk
+                && !disk.has(&p.seen, &p.strengths, p.bytes)
+                && disk.free()
+            {
+                disk.write(&p.session, &p.seen, &p.strengths);
+            }
+        }
     }
 
     /// Parks what slot `at` has, if it fits and there is nothing else with all of it.
@@ -427,10 +504,8 @@ impl<'a> Batch<'a> {
         }
         // Of no use beside this one.
         self.parked.retain(|p| !(alike(p) && slot.seen.starts_with(&p.seen) && slot.reaches(p.seen.len())));
-        while self.parked.iter().map(|p| p.bytes).sum::<usize>() > self.shelf - bytes {
-            let oldest = (0..self.parked.len()).min_by_key(|&i| self.parked[i].used).expect("they take memory");
-            self.parked.swap_remove(oldest);
-        }
+        self.shed(self.shelf - bytes);
+        let slot = &self.slots[at];
         let host = Device::cpu();
         let copy = forja::attempt(|| match &slot.cache {
             Cache::Own(session) => session.to_devices(|_| &host),
@@ -480,6 +555,10 @@ impl<'a> Batch<'a> {
         // Those with one token go first, then the prompts, the oldest first.
         let mut order: Vec<usize> = (0..self.slots.len()).filter(|&i| self.slots[i].left() > 0).collect();
         if order.is_empty() {
+            if self.disk.as_ref().is_some_and(Disk::is_reading) {
+                // All wait for a file.
+                std::thread::sleep(Duration::from_millis(1));
+            }
             return events;
         }
         order.sort_by_key(|&i| {

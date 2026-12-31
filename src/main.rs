@@ -383,6 +383,11 @@ fn serve(
                 (ram / 4).min(8 << 30) as usize
             }
         },
+        disk: args.get("--cache-disk").map(Into::into),
+        disk_most: match args.number::<i64>("--cache-disk-max")? {
+            Some(mib) => u64::try_from(mib).map_or(u64::MAX, |mib| mib.saturating_mul(1 << 20)),
+            None => 10 << 30,
+        },
         context: match args.number::<usize>("-c")? {
             None if !args.llama => Some(8192),
             given => given.filter(|&n| n > 0),
