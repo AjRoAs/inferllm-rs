@@ -69,6 +69,8 @@ pub struct Options {
     pub page: bool,
     /// Texts generated at once; the others wait.
     pub parallel: usize,
+    /// Whether a request loads the model that it names.
+    pub autoload: bool,
     /// Models in memory at once, one if it is 0. To load one more, the one used longest ago goes.
     pub models_max: usize,
     /// Bytes of the memory of the host for the conversations that lose their place, among all the models: see
@@ -99,7 +101,8 @@ enum Order {
 
 /// What the thread that loads models is told.
 enum Change {
-    Load(Wish),
+    /// With `true`, without cutting the answers of others: if it cannot be, nothing changes.
+    Load(Wish, bool),
     /// All of them without one.
     Unload(Option<Arc<manage::Face>>),
 }
@@ -480,8 +483,8 @@ impl Host<'_> {
     fn work<'s>(&'s self, threads: &'s Scope<'s, '_>, changes: &Receiver<Change>, first: Option<Loaded>) {
         let mut running: Vec<Seat> = first.into_iter().map(|loaded| self.seat(threads, loaded)).collect();
         for change in changes {
-            let wish = match change {
-                Change::Load(wish) => wish,
+            let (wish, gentle) = match change {
+                Change::Load(wish, gentle) => (wish, gentle),
                 Change::Unload(face) => {
                     let one = |seat: &Seat| face.as_ref().is_none_or(|face| Arc::ptr_eq(&seat.0, face));
                     while let Some(at) = running.iter().position(one) {
@@ -494,20 +497,32 @@ impl Host<'_> {
             if let Some(at) = running.iter().position(|(face, _)| manage::same(&face.wish.path, &wish.path)) {
                 self.stop(running.remove(at));
             }
-            while running.len() >= self.options.models_max.max(1) {
-                self.stop_least_used(&mut running);
+            let max = self.options.models_max.max(1);
+            while running.len() >= max && self.stop_least_used(&mut running, gentle) {}
+            if running.len() >= max {
+                self.state().loading = None;
+                continue;
             }
             let loaded = loop {
                 match self.options.load(&wish) {
-                    Err(forja::Error::OutOfMemory(_)) if !running.is_empty() => self.stop_least_used(&mut running),
+                    Err(forja::Error::OutOfMemory(_)) if self.stop_least_used(&mut running, gentle) => {}
                     end => break end,
                 }
             };
+            let memory = matches!(loaded, Err(forja::Error::OutOfMemory(_)));
+            if memory && !running.is_empty() {
+                let mut state = self.state();
+                (state.loading, state.tight) = (None, true);
+                continue;
+            }
             let loaded = loaded.map_err(|e| e.to_string()).and_then(|l| self.defaults_fit(&l.face).map(|_| l));
             match loaded {
                 Ok(loaded) => {
                     eprintln!("{}: {}", loaded.face.name, loaded.describe());
                     let mut state = self.state();
+                    if state.failed.as_ref().is_some_and(|(path, ..)| manage::same(path, &wish.path)) {
+                        state.failed = None;
+                    }
                     state.loading = None;
                     state.loaded.push(loaded.face.clone());
                     self.touch(&loaded.face);
@@ -517,7 +532,7 @@ impl Host<'_> {
                 Err(why) => {
                     eprintln!("{}: {why}", wish.path.display());
                     let mut state = self.state();
-                    (state.loading, state.failed) = (None, Some((wish.path, why)));
+                    (state.loading, state.failed) = (None, Some((wish.path, why, memory)));
                 }
             }
         }
@@ -560,16 +575,18 @@ impl Host<'_> {
         let _ = thread.join();
     }
 
-    /// Unloads the model that nobody has asked for the longest, better one that is not writing.
-    fn stop_least_used(&self, running: &mut Vec<Seat>) {
-        let least = (0..running.len()).min_by_key(|&i| {
-            let face = &running[i].0;
-            let (working, waiting) = face.busy();
-            (working + waiting > 0, face.used.load(Relaxed))
-        });
-        if let Some(at) = least {
-            self.stop(running.remove(at));
-        }
+    /// Unloads the model that nobody has asked for the longest, better one that is not answering, or only one that is
+    /// not if it is `gentle`. False if there is none.
+    fn stop_least_used(&self, running: &mut Vec<Seat>, gentle: bool) -> bool {
+        // Locked until it is out of the list, for no request to take it meanwhile.
+        let mut state = self.state();
+        let all = running.iter().enumerate().map(|(at, (face, _))| (!state.idle(face), face.used.load(Relaxed), at));
+        let Some((.., at)) = all.filter(|(busy, ..)| !(gentle && *busy)).min() else { return false };
+        let seat = running.remove(at);
+        state.loaded.retain(|face| !Arc::ptr_eq(face, &seat.0));
+        drop(state);
+        self.stop(seat);
+        true
     }
 
     /// Notes that somebody asks for a model.
@@ -707,7 +724,15 @@ impl Host<'_> {
                     json!({"id": face.name, "object": "model", "created": self.started,
                         "owned_by": "inferllm-rs", "meta": {"n_ctx": face.context, "n_vocab": face.vocabulary}})
                 };
-                let data: Vec<Json> = self.state().loaded.iter().map(one).collect();
+                let mut data: Vec<Json> = self.state().loaded.iter().map(one).collect();
+                if self.options.autoload {
+                    // If the directory cannot be read, those in memory still answer.
+                    for (name, _) in self.loadable().unwrap_or_default() {
+                        if !data.iter().any(|m| m["id"] == name) {
+                            data.push(json!({"id": name, "object": "model", "created": self.started, "owned_by": "inferllm-rs"}));
+                        }
+                    }
+                }
                 return ok(c, json!({"object": "list", "data": data}));
             }
             "/metrics" => {
@@ -725,8 +750,8 @@ impl Host<'_> {
             "/lora-adapters" if r.method == "POST" && self.guarded().is_err() => {
                 self.guarded().expect_err("just seen")
             }
-            _ if method.is_some() => match self.choose(r) {
-                Ok(face) => match self.server(&face).write(c, r, path, &headers) {
+            _ if method.is_some() => match self.choose(r, &|| c.gone()) {
+                Ok(hold) => match self.server(&hold.0).write(c, r, path, &headers) {
                     Ok(Reply::Sent(end)) => return end,
                     Ok(Reply::Whole(body)) => return ok(c, body),
                     Err(refusal) => refusal,
@@ -745,8 +770,8 @@ impl Host<'_> {
 
     /// The model for a request. With room for only one, it is the one there is, whatever `model` says: many clients
     /// send any name.
-    fn choose(&self, r: &Request) -> Result<Arc<manage::Face>, Refusal> {
-        let several = self.options.models_max > 1;
+    fn choose(&self, r: &Request, gone: &dyn Fn() -> bool) -> Result<manage::Hold, Refusal> {
+        let several = self.options.models_max > 1 || self.options.autoload;
         let named = if several { model_of(r) } else { None };
         let state = self.state();
         let found = match &named {
@@ -755,7 +780,12 @@ impl Host<'_> {
         };
         if let Some(face) = found {
             self.touch(face);
-            return Ok(face.clone());
+            return Ok(manage::Hold::new(face));
+        }
+        // To look at a model does not load it.
+        if let Some(name) = named.as_ref().filter(|_| self.options.autoload && r.method == "POST") {
+            drop(state);
+            return self.bring(name, gone);
         }
         let coming = state.loading.as_ref().is_some_and(|path| named.as_ref().is_none_or(|name| manage::called(path, name)));
         if coming && (named.is_some() || state.loaded.is_empty()) {

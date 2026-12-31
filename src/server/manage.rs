@@ -94,6 +94,25 @@ pub(super) struct Face {
     pub orders: Sender<Order>,
     /// When it was last asked for, in requests.
     pub used: AtomicU64,
+    /// Requests that it is answering.
+    pub holds: AtomicUsize,
+}
+
+/// The model of a request, which does not leave for another request while this is there.
+pub(super) struct Hold(pub Arc<Face>);
+
+impl Hold {
+    /// With [`State`] locked: who chooses the model that leaves looks at it.
+    pub fn new(face: &Arc<Face>) -> Hold {
+        face.holds.fetch_add(1, Relaxed);
+        Hold(face.clone())
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.holds.fetch_sub(1, Relaxed);
+    }
 }
 
 impl Face {
@@ -195,6 +214,7 @@ impl Options {
             waiting: AtomicUsize::new(0),
             orders,
             used: AtomicU64::new(0),
+            holds: AtomicUsize::new(0),
             tokenizer,
         };
         Ok(Loaded { model, draft, print, face: Arc::new(face), setup, inbox })
@@ -215,8 +235,19 @@ pub(super) fn release(setup: &Setup) {
 pub(super) struct State {
     pub loaded: Vec<Arc<Face>>,
     pub loading: Option<PathBuf>,
-    /// The last one that could not be loaded, and why.
-    pub failed: Option<(PathBuf, String)>,
+    /// The last one that could not be loaded, why, and whether it only lacked memory.
+    pub failed: Option<(PathBuf, String, bool)>,
+    /// What requests wait for, once for each.
+    pub wanted: Vec<PathBuf>,
+    /// The device has no memory for one more model beside those there are.
+    pub tight: bool,
+}
+
+impl State {
+    /// Whether a model can leave without cutting any answer.
+    pub fn idle(&self, face: &Face) -> bool {
+        face.holds.load(Relaxed) == 0 && !self.wanted.iter().any(|path| same(path, &face.wish.path))
+    }
 }
 
 /// A model that can be loaded.
@@ -649,6 +680,69 @@ impl Host<'_> {
         found.ok_or_else(|| Refusal(404, format!("there is no model {id:?}"), Some("model_not_found")))
     }
 
+    /// How to load a file: the one that the server started with keeps its name and its template.
+    fn wish_of(&self, path: PathBuf) -> Wish {
+        let start = self.start.clone().filter(|s| same(&s.path, &path));
+        start.unwrap_or(Wish { path, ..Wish::default() })
+    }
+
+    /// The models that a request can name although they are not loaded, and what they are called.
+    pub(super) fn loadable(&self) -> Result<Vec<(String, Wish)>, Refusal> {
+        let all = self.found()?.into_iter().filter(|m| !m.adapter).map(|m| {
+            let wish = self.wish_of(m.path);
+            let id = m.id.strip_suffix(".gguf").unwrap_or(&m.id).to_string();
+            (wish.name.clone().unwrap_or(id), wish)
+        });
+        Ok(all.collect())
+    }
+
+    /// Loads the model that a request names, or waits for who is loading it. It waits until there is room without
+    /// cutting the answers of others.
+    pub(super) fn bring(&self, name: &str, gone: &dyn Fn() -> bool) -> Result<Hold, Refusal> {
+        self.guarded()?;
+        let found = self.loadable()?.into_iter().find(|(known, wish)| known == name || called(&wish.path, name));
+        let Some((_, wish)) = found else {
+            return Err(Refusal(404, format!("there is no model {name:?}"), Some("model_not_found")));
+        };
+        self.state().wanted.push(wish.path.clone());
+        let end = self.wait_for(&wish, gone);
+        let mut state = self.state();
+        if let Some(at) = state.wanted.iter().position(|path| *path == wish.path) {
+            state.wanted.swap_remove(at);
+        }
+        end
+    }
+
+    /// shortcut: a model that never stops answering is never replaced; give turns if that happens.
+    fn wait_for(&self, wish: &Wish, gone: &dyn Fn() -> bool) -> Result<Hold, Refusal> {
+        let mut tried = false;
+        while !gone() {
+            let mut state = self.state();
+            if let Some(face) = state.loaded.iter().find(|face| same(&face.wish.path, &wish.path)) {
+                self.touch(face);
+                return Ok(Hold::new(face));
+            }
+            if let Some(path) = &state.loading {
+                tried |= same(path, &wish.path);
+            } else {
+                if let Some((_, why, memory)) = state.failed.as_ref().filter(|(path, ..)| same(path, &wish.path))
+                    && (tried || !memory)
+                {
+                    // One that is not valid would empty the memory again and again.
+                    return Err(Refusal(500, format!("the model could not be loaded: {why}"), Some("model_not_loaded")));
+                }
+                let room = !state.tight && state.loaded.len() < self.options.models_max.max(1);
+                if room || state.loaded.is_empty() || state.loaded.iter().any(|face| state.idle(face)) {
+                    (state.loading, state.tight, tried) = (Some(wish.path.clone()), false, true);
+                    let _ = self.changes.send(Change::Load(wish.clone(), true));
+                }
+            }
+            drop(state);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err(Refusal(503, "nobody waits for the model".into(), None))
+    }
+
     /// An error if anyone who reaches the server could change what it does for all.
     pub(super) fn guarded(&self) -> Result<(), Refusal> {
         if !self.local && self.options.key.is_none() {
@@ -682,9 +776,7 @@ impl Host<'_> {
                 if found.adapter {
                     return bad(format!("{} is a LoRA adapter: start the server with its model and --lora", found.id));
                 }
-                // The one that the server started with keeps its name and its template.
-                let start = self.start.clone().filter(|s| same(&s.path, &found.path));
-                let mut wish = start.unwrap_or(Wish { path: found.path, ..Wish::default() });
+                let mut wish = self.wish_of(found.path);
                 wish.device = text("device")?.filter(|d| !d.is_empty()).or(wish.device);
                 wish.quant = text("quant")?.or(wish.quant);
                 wish.context = number("context")?.or(wish.context);
@@ -695,7 +787,7 @@ impl Host<'_> {
                 }
                 state.loading = Some(wish.path.clone());
                 state.failed = None;
-                let _ = self.changes.send(Change::Load(wish));
+                let _ = self.changes.send(Change::Load(wish, false));
             }
             "/models/unload" => {
                 let name = text("model")?;
@@ -809,7 +901,7 @@ impl Host<'_> {
             let mut out = json!({"id": m.id, "object": "model", "created": self.started, "owned_by": "inferllm-rs",
                 "path": m.path.to_string_lossy(), "size": m.bytes, "deletable": !m.files.is_empty(), "adapter": m.adapter,
                 "status": {"value": value}});
-            if let Some((_, why)) = state.failed.as_ref().filter(|(path, _)| is(Some(path))) {
+            if let Some((_, why, _)) = state.failed.as_ref().filter(|(path, ..)| is(Some(path))) {
                 out["status"]["failed"] = true.into();
                 out["status"]["error"] = why.as_str().into();
             }

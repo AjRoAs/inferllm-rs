@@ -24,7 +24,7 @@ fn a_model_makes_room_for_another() {
         Source::open(&made.0, &setup()).unwrap().save(dir.0.join(name)).unwrap();
     }
     let args = vec![format!("--device={}", device.id())];
-    let options = Options { setup: args, models: Some(dir.0.clone()), models_max: 3, parallel: 1, context: Some(64), ..Options::default() };
+    let options = Options { setup: args, models: Some(dir.0.clone()), models_max: 3, autoload: true, parallel: 1, context: Some(64), ..Options::default() };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     std::thread::spawn(move || serve(&listener, &options, None).unwrap());
@@ -57,4 +57,29 @@ fn a_model_makes_room_for_another() {
     assert_eq!(loaded("b.gguf"), ["b.gguf"]);
     assert!(device.limit_memory(None));
     assert_eq!(loaded("a.gguf"), ["a.gguf", "b.gguf"]);
+
+    // The requests that load their models wait for the other to end, and none is cut.
+    send("POST", "/models/unload", "{}");
+    device.release_memory().unwrap();
+    let ask = |name: &str| send("POST", "/v1/completions", &json!({"model": name, "prompt": "hi", "max_tokens": 40, "temperature": 0, "ignore_eos": true}).to_string());
+    let want = ask("a")["choices"].clone();
+    send("POST", "/models/unload", "{}");
+    while send("GET", "/models", "")["data"].as_array().unwrap().iter().any(|m| m["status"]["value"] == "loaded") {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    device.release_memory().unwrap();
+    assert!(device.limit_memory(Some(device.memory_usage().unwrap().used + (after - before) * 7 / 4)));
+    std::thread::scope(|threads| {
+        for i in 0..4 {
+            let (ask, want) = (&ask, &want);
+            threads.spawn(move || {
+                for turn in 0..3 {
+                    let name = ["a", "b"][(i + turn) % 2];
+                    let answer = ask(name);
+                    assert_eq!((&answer["model"], &answer["choices"]), (&json!(name), want), "{answer}");
+                }
+            });
+        }
+    });
+    assert!(device.limit_memory(None));
 }

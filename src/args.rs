@@ -109,6 +109,7 @@ const OPTIONS: &[Opt] = &[
     with(&["--alias", "-a"], &["serve"]),
     with(&["--models-dir"], &["serve"]),
     with(&["--models-max"], &["serve"]),
+    flag(&["--models-autoload"], &["serve"]),
     flag(&["--no-webui"], &["serve"]),
     with(&["--parallel", "-np"], &["serve", "bench"]),
     with(&["--cache-ram", "-cram"], &["serve"]),

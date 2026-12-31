@@ -1339,6 +1339,67 @@ fn several_models() {
     wait(&[]);
 }
 
+/// A request loads the model that it names, and waits for its turn without cutting the texts of others.
+#[test]
+fn requests_load_their_models() {
+    let (dir, made) = (Dir::new("autoload"), Dir::new("autoload-source"));
+    write(&made, 2);
+    for name in ["a.gguf", "b.gguf"] {
+        Source::open(&made.0, &setup()).unwrap().save(dir.0.join(name)).unwrap();
+    }
+    std::fs::write(dir.0.join("broken.gguf"), "GGUF and nothing else").unwrap();
+    for max in [1, 2] {
+        let options = Options {
+            setup: device(),
+            models: Some(dir.0.clone()),
+            models_max: max,
+            autoload: true,
+            parallel: 2,
+            context: Some(512),
+            ..Options::default()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || serve(&listener, &options, None).unwrap());
+        let get = |path: &str| send(address, &request("GET", path, "", ""));
+        let ask = |model: Json, max: usize| {
+            post(address, "/v1/completions", json!({"model": model, "prompt": "hello", "max_tokens": max, "temperature": 0, "ignore_eos": true}))
+        };
+        let there = |id: &str| {
+            let all = get("/models").json();
+            all["data"].as_array().unwrap().iter().any(|m| m["id"] == id && m["status"]["value"] == "loaded")
+        };
+        let names: Vec<Json> = get("/v1/models").json()["data"].as_array().unwrap().iter().map(|m| m["id"].clone()).collect();
+        assert_eq!(names, ["a", "b", "broken"]);
+        // To look does not load.
+        assert_eq!((get("/props?model=a").status, ask(Json::Null, 9).status, ask("c".into(), 9).status), (503, 503, 404));
+        let first = ask("a.gguf".into(), 60).json();
+        assert_eq!(first["model"], "a");
+        assert_eq!(ask(Json::Null, 60).json()["choices"], first["choices"]);
+        std::thread::scope(|threads| {
+            for i in 0..6 {
+                let (ask, first) = (&ask, &first);
+                threads.spawn(move || {
+                    for turn in 0..3 {
+                        let name = if (i + turn) % 2 == 0 { "a" } else { "b" };
+                        let answer = ask(name.into(), 60);
+                        assert_eq!(answer.status, 200, "{}", answer.body);
+                        let answer = answer.json();
+                        assert_eq!((&answer["model"], &answer["choices"]), (&json!(name), &first["choices"]));
+                    }
+                });
+            }
+        });
+        // One that is not valid is tried only once.
+        assert_eq!(ask("broken".into(), 9).status, 500);
+        assert_eq!(ask("a".into(), 9).status, 200);
+        let before = ["a.gguf", "b.gguf"].map(&there);
+        let refused = ask("broken".into(), 9);
+        assert_eq!((refused.status, &refused.json()["error"]["code"]), (500, &json!("model_not_loaded")));
+        assert!(before[0] && before == ["a.gguf", "b.gguf"].map(&there));
+    }
+}
+
 /// Loading, changing and deleting the models of a directory, without one at the start.
 #[test]
 fn models_of_a_directory() {

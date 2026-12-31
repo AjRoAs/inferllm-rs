@@ -148,6 +148,7 @@ Solo en `generate` y `chat`:
 | `--alias` (`-a`) | nombre del archivo | Nombre del modelo en las respuestas |
 | `--models-dir` | | Carpeta con los modelos que se pueden cargar, descargar y borrar desde la página o la [API](API.md#modelos). Con ella `-m` no hace falta: arranca sin modelo |
 | `--models-max` | 1 | Modelos en la memoria [a la vez](API.md#varios-a-la-vez). Para cargar otro sale el que lleva más tiempo sin usarse |
+| `--models-autoload` | | Cada petición [carga el modelo que nombra](API.md#cargar-el-que-nombra-la-petición), de `--models-dir` |
 | `--no-webui` | | Sin la página web de `/` |
 
 ### Medir y cuantizar

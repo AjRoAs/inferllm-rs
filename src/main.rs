@@ -356,6 +356,9 @@ fn serve(
     if let Some(dir) = models.as_ref().filter(|dir| !dir.is_dir()) {
         return Err(format!("--models-dir {}: there is no such directory", dir.display()).into());
     }
+    if models.is_none() && args.has("--models-autoload") {
+        return Err("--models-autoload needs --models-dir DIR".into());
+    }
     let own = ["--alias", "--loops", "--template", "--chat-template", "--lora", "--lora-scaled", "--draft"].into_iter().find(|name| args.has(name));
     let first = match (args.get("-m"), own) {
         (Some(path), _) => {
@@ -370,6 +373,7 @@ fn serve(
     let options = server::Options {
         setup: args.setup(|| forja::Device::best().id())?,
         models,
+        autoload: args.has("--models-autoload"),
         models_max: match args.number::<usize>("--models-max")? {
             Some(0) => return Err("--models-max must be from 1 on".into()),
             max => max.unwrap_or(1),

@@ -24,7 +24,7 @@ inferllm-rs serve -m modelo.gguf --device cuda:0 --parallel 4 -c 8192   # http:/
 | `/apply-template` | POST | El texto que la plantilla hace de una conversación, sin generar |
 | `/v1/chat/completions/input_tokens`, `/chat/completions/input_tokens` | POST | Cuántos tokens ocupa una conversación |
 | `/` | GET | [Página web](#página-web) para conversar y gestionar los modelos |
-| `/v1/models` | GET | Los modelos cargados, o una lista vacía |
+| `/v1/models` | GET | Los modelos cargados, y con `--models-autoload` los que se pueden cargar |
 | `/models` | GET | [Todos los modelos](#modelos) que se pueden cargar, con su estado |
 | `/models/load`, `/models/unload`, `/models/search`, `/models/files`, `/models/download`, `/models/cancel`, `/models/delete` | POST | [Gestionarlos](#modelos) |
 | `/props` | GET | Valores por defecto, plantilla, contexto |
@@ -69,7 +69,17 @@ inferllm-rs serve --models-dir ~/models --models-max 3
 - **La memoria no se reserva.** Si las conversaciones de uno la llenan, los textos de otro pueden esperar o fallar. En la CPU no hay límite: elige un máximo que quepa en la RAM.
 - `--cache-ram` se reparte a partes iguales entre los que caben, y `--cache-disk-max` es para todos juntos.
 - Cargar otra vez el mismo archivo con otras opciones sustituye al que había.
-- Una petición no carga el modelo que nombra: cárgalo antes con `/models/load`.
+
+### Cargar el que nombra la petición
+
+Con `--models-autoload`, una petición POST que nombra un modelo de la carpeta lo carga y espera. Vale también con uno solo a la vez, y entonces `model` cuenta: un nombre que no existe da 404 en vez de responder otro. Sin `model`, responde el que haya si solo hay uno.
+
+- **No corta a nadie:** si no cabe otro, espera a que uno acabe sus respuestas. Uno que nunca queda libre no se cambia.
+- **La primera respuesta tarda** lo que tarde la carga, sin enviar nada mientras: sube el tiempo de espera del cliente.
+- **Se carga con las opciones del servidor.** Para otras, usa `/models/load`.
+- **Uno que no es válido** da 500 con el motivo, y no se vuelve a intentar mientras sea el último fallo. `/models/load` lo intenta de nuevo.
+- `/v1/models` da también los que se pueden cargar; los que están en la memoria llevan `meta`. Las rutas GET no cargan nada.
+- Si otros equipos llegan al servidor, hace falta una clave.
 
 `GET /models` y las rutas `load` y `unload` se llaman como en `llama-server` con varios modelos; las otras son propias. Todas las de POST responden enseguida `{"success": true}` y el trabajo sigue: el resultado se ve en `GET /models`.
 
@@ -382,7 +392,7 @@ Los tokens adelantados son 0 sin [modelo borrador](#modelo-borrador).
 ## Diferencias con llama-server
 
 - La misma semilla no da el mismo texto: el generador de números es otro. Con `temperature: 0` sí se pueden comparar.
-- Con `--models-dir`, `llama-server` carga el modelo que nombra cada petición, hasta 4. Aquí se cargan con `/models/load`, y `--models-max` es 1 si no se dice otro.
+- Con `--models-dir`, `llama-server` carga el modelo que nombra cada petición, hasta 4. Aquí hacen falta `--models-autoload` y `--models-max 4`.
 - `-c` es el contexto de **cada** texto, no el total que se reparte entre los huecos.
 - `/slots` no da los parámetros de cada texto, `/props` no se puede cambiar y los huecos no se guardan con `action=save`: hay [otra forma](#conversaciones-en-disco).
 - `/metrics` cuenta lo escrito en cada paso, no al acabar cada texto, y `n_tokens_max` es un `gauge`.
