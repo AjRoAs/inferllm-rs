@@ -99,7 +99,7 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 | `t_max_predict_ms`, `n_indent`, `post_sampling_probs`, `grammar_lazy`, `echo`, `suffix` | llama.cpp | Hoy son un error |
 | Rechazar gramáticas con recursión por la izquierda | llama.cpp | Hoy se ignoran las alternativas que la usan |
 | Expresiones regulares y listas de opciones como formato de salida | vLLM | Se traducen a la gramática que ya hay |
-| Varios modelos cargados, con descarga del menos usado | llama.cpp | Hoy hay uno |
+| Cargar solo el modelo que nombra una petición | llama.cpp | Hoy hay que pedirlo antes con `/models/load` |
 | `-hf`, variables `LLAMA_ARG_*`, plantillas por nombre, `--reverse-prompt` | llama.cpp | |
 | Beam search, embeddings como prompt | vLLM | Al final: poco uso |
 | Embeddings, rerank y clasificación | llama.cpp, vLLM | Fase 6 |

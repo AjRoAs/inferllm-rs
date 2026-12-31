@@ -370,6 +370,10 @@ fn serve(
     let options = server::Options {
         setup: args.setup(|| forja::Device::best().id())?,
         models,
+        models_max: match args.number::<usize>("--models-max")? {
+            Some(0) => return Err("--models-max must be from 1 on".into()),
+            max => max.unwrap_or(1),
+        },
         page: !args.has("--no-webui"),
         // llama.cpp writes "choose for me" as -1.
         parallel: args.number::<i64>("--parallel")?.filter(|&n| n != -1).unwrap_or(4).max(1) as usize,

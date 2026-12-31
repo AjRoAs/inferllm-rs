@@ -108,6 +108,7 @@ const OPTIONS: &[Opt] = &[
     with(&["--api-key-file"], &["serve"]),
     with(&["--alias", "-a"], &["serve"]),
     with(&["--models-dir"], &["serve"]),
+    with(&["--models-max"], &["serve"]),
     flag(&["--no-webui"], &["serve"]),
     with(&["--parallel", "-np"], &["serve", "bench"]),
     with(&["--cache-ram", "-cram"], &["serve"]),

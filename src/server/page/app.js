@@ -162,7 +162,7 @@ async function refresh() {
     $("access").hidden = true;
     models = state.data;
     directory = state.directory;
-    const text = JSON.stringify([state, deleting]);
+    const text = JSON.stringify([state, deleting, chosen, writing !== null]);
     if (text !== shown) {
       shown = text;
       show();
@@ -186,7 +186,10 @@ async function refresh() {
 }
 
 const short = (id) => local(id).replace(/(-00001-of-\d+)?\.gguf$/, "");
-const loaded = () => models.find((m) => m.status.value === "loaded");
+/** The model to talk with, if there are several in memory. */
+let chosen = null;
+const inMemory = () => models.filter((m) => m.status.value === "loaded");
+const loaded = () => inMemory().find((m) => m.id === chosen) ?? inMemory()[0];
 
 function show() {
   const focused = document.activeElement?.id;
@@ -227,7 +230,11 @@ function row(m) {
       button("no", "Conservar", () => ((deleting = null), refresh())),
     );
   } else if (status === "loaded") {
-    buttons.append(button("main", "Sacar", () => act("/models/unload", {}), { ariaLabel: `Sacar de la memoria: ${m.id}` }));
+    if (inMemory().length > 1) {
+      const talk = () => ((chosen = m.id), refresh());
+      buttons.append(button("talk", "Usar", talk, { disabled: m === loaded() || writing !== null }));
+    }
+    buttons.append(button("main", "Sacar", () => act("/models/unload", { model: m.id }), { ariaLabel: `Sacar de la memoria: ${m.id}` }));
   } else if (status === "unloaded") {
     if (!m.adapter) buttons.append(button("main", "Cargar", () => load(m.id), { disabled: busy }));
     if (m.deletable && directory) {
@@ -250,6 +257,7 @@ function row(m) {
 
 function load(model) {
   const body = { model };
+  chosen = model;
   if ($("device").value) body.device = $("device").value;
   if ($("quant").value !== "default") body.quant = $("quant").value;
   for (const name of ["context", "loops"]) if ($(name).value !== "") body[name] = Number($(name).value);
@@ -651,9 +659,9 @@ let used = 0;
 async function ready() {
   const model = loaded();
   const next = models.find((m) => m.status.value === "loading");
-  const now = !$("access").hidden ? "locked" : next ? "loading" : model ? "loaded" : "unloaded";
+  const now = !$("access").hidden ? "locked" : model ? "loaded" : next ? "loading" : "unloaded";
   look();
-  $("name").textContent = model || next ? short((next ?? model).id) : "Modelos";
+  $("name").textContent = model || next ? short((model ?? next).id) : "Modelos";
   $("send").disabled = !model || writing !== null;
   gauge();
   // A first message with no answer is not kept in `messages`, but what happened has to be seen.
@@ -665,7 +673,7 @@ async function ready() {
   asked = id;
   $("think-row").hidden = true;
   if (model) {
-    const props = await call("/props").then((r) => r.json(), () => ({}));
+    const props = await call(`/props?model=${encodeURIComponent(model.id)}`).then((r) => r.json(), () => ({}));
     $("think-row").hidden = !props.chat_template?.includes("enable_thinking");
   }
 }
@@ -686,7 +694,7 @@ function welcome(now) {
     locked: ["Este servidor pide una clave", "Escríbela arriba para entrar."],
     loading: ["Cargando el modelo", "Los pesos pasan a la memoria. Uno grande tarda un rato."],
     loaded: ["Escribe el primer mensaje", "La conversación no se guarda: si recargas la página, se pierde."],
-    unloaded: ["Carga un modelo para empezar", "Pulsa «Cargar» en uno de los de arriba. Solo hay uno en la memoria: al cargar otro, sale el que hay."],
+    unloaded: ["Carga un modelo para empezar", "Pulsa «Cargar» en uno de los de arriba. Si ya no caben más en la memoria, sale el que lleva más tiempo sin usarse."],
   }[now];
   const there = $("log").firstElementChild;
   if (there?.className === "welcome" && there.firstElementChild.textContent === title) return;
@@ -824,7 +832,7 @@ async function* events(answer) {
 }
 
 function options() {
-  const out = {};
+  const out = { model: loaded()?.id };
   for (const name of ["temperature", "top_p", "max_tokens"]) if ($(name).value !== "") out[name] = Number($(name).value);
   if (!$("think-row").hidden) out.chat_template_kwargs = { enable_thinking: $("think").checked };
   const system = $("system").value.trim();

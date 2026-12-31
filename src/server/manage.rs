@@ -62,6 +62,8 @@ pub struct Loaded {
     pub(super) print: Option<u64>,
     pub(super) face: Arc<Face>,
     pub(super) setup: Setup,
+    /// What [`Face::orders`] sends.
+    pub(super) inbox: Receiver<Order>,
 }
 
 /// What the threads of the connections see of the model.
@@ -88,6 +90,29 @@ pub(super) struct Face {
     pub slots: Mutex<Vec<Option<Working>>>,
     /// How many texts waited for one.
     pub waiting: AtomicUsize,
+    /// To its thread.
+    pub orders: Sender<Order>,
+    /// When it was last asked for, in requests.
+    pub used: AtomicU64,
+}
+
+impl Face {
+    /// How many texts have a slot and how many wait for one.
+    pub fn busy(&self) -> (usize, usize) {
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        (slots.iter().flatten().count(), self.waiting.load(Relaxed))
+    }
+
+    /// Whether a request that names a model means this one.
+    pub fn is(&self, name: &str) -> bool {
+        self.name == name || called(&self.wish.path, name)
+    }
+}
+
+/// Whether a name is that of a file or directory, or its id in `GET /models`.
+pub(super) fn called(path: &Path, name: &str) -> bool {
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    file == name || file.strip_suffix(".gguf") == Some(name)
 }
 
 impl Loaded {
@@ -153,6 +178,7 @@ impl Options {
             None => None,
         };
         let file = wish.path.file_name().map(|n| n.to_string_lossy().trim_end_matches(".gguf").to_string());
+        let (orders, inbox) = channel();
         let face = Face {
             name: wish.name.clone().or(file).unwrap_or("model".into()),
             template,
@@ -167,9 +193,11 @@ impl Options {
             free: model.adapters().map(|(_, free)| free).collect(),
             slots: Mutex::new(vec![None; self.parallel]),
             waiting: AtomicUsize::new(0),
+            orders,
+            used: AtomicU64::new(0),
             tokenizer,
         };
-        Ok(Loaded { model, draft, print, face: Arc::new(face), setup })
+        Ok(Loaded { model, draft, print, face: Arc::new(face), setup, inbox })
     }
 }
 
@@ -185,7 +213,7 @@ pub(super) fn release(setup: &Setup) {
 /// What there is and what is coming.
 #[derive(Default)]
 pub(super) struct State {
-    pub current: Option<Arc<Face>>,
+    pub loaded: Vec<Arc<Face>>,
     pub loading: Option<PathBuf>,
     /// The last one that could not be loaded, and why.
     pub failed: Option<(PathBuf, String)>,
@@ -260,7 +288,7 @@ fn models(dir: &Path) -> io::Result<Vec<Found>> {
     Ok(out)
 }
 
-fn same(a: &Path, b: &Path) -> bool {
+pub(super) fn same(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
@@ -667,14 +695,22 @@ impl Host<'_> {
                 }
                 state.loading = Some(wish.path.clone());
                 state.failed = None;
-                let _ = self.orders.send(Order::Load(wish));
+                let _ = self.changes.send(Change::Load(wish));
             }
             "/models/unload" => {
+                let name = text("model")?;
                 let state = self.state();
                 if state.loading.is_some() {
                     return Err(Refusal(409, "a model is being loaded".into(), None));
                 }
-                let _ = self.orders.send(Order::Unload);
+                let face = match name {
+                    Some(name) => match state.loaded.iter().find(|face| face.is(&name)) {
+                        Some(face) => Some(face.clone()),
+                        None => return Err(Refusal(404, format!("the model {name:?} is not loaded"), Some("model_not_found"))),
+                    },
+                    None => None,
+                };
+                let _ = self.changes.send(Change::Unload(face));
             }
             "/models/search" => {
                 let sort = match text("sort")?.as_deref().unwrap_or("trending") {
@@ -747,8 +783,7 @@ impl Host<'_> {
                 }
                 // Held until the end: nobody can load it meanwhile.
                 let state = self.state();
-                let used = [state.current.as_ref().map(|f| &f.wish.path), state.loading.as_ref()];
-                if used.into_iter().flatten().any(|p| same(p, &found.path)) {
+                if state.loaded.iter().map(|f| &f.wish.path).chain(&state.loading).any(|p| same(p, &found.path)) {
                     return Err(Refusal(409, "the model is loaded: unload it first".into(), None));
                 }
                 for file in &found.files {
@@ -765,7 +800,7 @@ impl Host<'_> {
         let state = self.state();
         let one = |m: &Found| {
             let is = |p: Option<&PathBuf>| p.is_some_and(|p| same(p, &m.path));
-            let current = state.current.as_ref().filter(|f| is(Some(&f.wish.path)));
+            let current = state.loaded.iter().find(|f| is(Some(&f.wish.path)));
             let value = match (is(state.loading.as_ref()), current) {
                 (true, _) => "loading",
                 (false, Some(_)) => "loaded",
@@ -816,6 +851,7 @@ impl Host<'_> {
         let device = self.options.setup.iter().find_map(|a| a.strip_prefix("--device=")).unwrap_or("cpu");
         Ok(json!({"object": "list", "data": data, "devices": devices,
             "defaults": {"device": device, "context": self.options.context.filter(|&n| n > 0)},
+            "models_max": self.options.models_max.max(1),
             "directory": self.options.models.as_ref().map(|d| d.to_string_lossy()),
             "downloads": self.downloads().iter().map(coming).collect::<Vec<_>>()}))
     }

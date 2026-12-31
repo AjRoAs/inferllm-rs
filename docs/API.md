@@ -24,7 +24,7 @@ inferllm-rs serve -m modelo.gguf --device cuda:0 --parallel 4 -c 8192   # http:/
 | `/apply-template` | POST | El texto que la plantilla hace de una conversación, sin generar |
 | `/v1/chat/completions/input_tokens`, `/chat/completions/input_tokens` | POST | Cuántos tokens ocupa una conversación |
 | `/` | GET | [Página web](#página-web) para conversar y gestionar los modelos |
-| `/v1/models` | GET | El modelo cargado, o una lista vacía |
+| `/v1/models` | GET | Los modelos cargados, o una lista vacía |
 | `/models` | GET | [Todos los modelos](#modelos) que se pueden cargar, con su estado |
 | `/models/load`, `/models/unload`, `/models/search`, `/models/files`, `/models/download`, `/models/cancel`, `/models/delete` | POST | [Gestionarlos](#modelos) |
 | `/props` | GET | Valores por defecto, plantilla, contexto |
@@ -55,14 +55,28 @@ inferllm-rs serve --models-dir ~/models --device cuda:0        # sin -m, arranca
 curl http://127.0.0.1:8080/models/load -d '{"model": "Qwen3-0.6B-Q8_0.gguf"}'
 ```
 
-Hay **uno en memoria a la vez**. Cargar otro saca antes el que hay, porque los dos no cabrían; si el nuevo falla, no queda ninguno. Los textos a medias acaban con el error `the model was unloaded`. El campo `model` de las peticiones de texto se ignora: responde el que esté cargado. Sin modelo, dan 503.
+Por defecto hay **uno en memoria a la vez**: cargar otro saca antes el que hay. El campo `model` de las peticiones de texto se ignora, y responde el que esté cargado. Si el nuevo falla, no queda ninguno. Los textos a medias acaban con el error `the model was unloaded`. Sin modelo, dan 503.
+
+### Varios a la vez
+
+```bash
+inferllm-rs serve --models-dir ~/models --models-max 3
+```
+
+- **`model` elige quién responde:** el nombre del modelo o su `id`, con `.gguf` o sin él. En las rutas GET, `?model=NOMBRE`. Si no está cargado da 404, y si falta y hay varios, 400: nunca responde otro.
+- **Al llegar al máximo sale el que lleva más tiempo sin recibir peticiones,** antes uno parado que uno que escribe. También si la GPU no tiene memoria para los pesos del nuevo.
+- **Generan a la vez** y se reparten el dispositivo: cada uno va más despacio. Mientras uno se carga, los demás siguen.
+- **La memoria no se reserva.** Si las conversaciones de uno la llenan, los textos de otro pueden esperar o fallar. En la CPU no hay límite: elige un máximo que quepa en la RAM.
+- `--cache-ram` se reparte a partes iguales entre los que caben, y `--cache-disk-max` es para todos juntos.
+- Cargar otra vez el mismo archivo con otras opciones sustituye al que había.
+- Una petición no carga el modelo que nombra: cárgalo antes con `/models/load`.
 
 `GET /models` y las rutas `load` y `unload` se llaman como en `llama-server` con varios modelos; las otras son propias. Todas las de POST responden enseguida `{"success": true}` y el trabajo sigue: el resultado se ve en `GET /models`.
 
 | Ruta | Petición |
 |---|---|
 | `/models/load` | `model`, un `id` de `GET /models`. Opcionales: `device` y `quant`, como `--device` y `--quant` (`"quant": ""` es sin cuantizar); `context`, tokens de cada texto (0, todo el del modelo); `loops`, como `--loops`. Lo que no se da es lo del servidor |
-| `/models/unload` | `{}` |
+| `/models/unload` | `model`, opcional: sin él salen todos |
 | `/models/search` | Busca en Hugging Face repositorios con GGUF. Todo es opcional: `search`; `kind`, `model` o `adapter`; `max_parameters`; `sort`, `trending` (por defecto), `downloads`, `likes`, `modified` o `created`; y `cursor`, el `next` de la página anterior. Responde `{"models": [...], "next"}`, de 30 en 30. Cada uno lleva `repo`, `downloads`, `likes`, `modified`, `files` (los nombres de sus GGUF, sin tamaños), `parameters`, `context`, `architecture` y `supported`: si el motor tiene esa arquitectura, o `null` si no se sabe |
 | `/models/files` | `repo`, `autor/nombre` o la dirección de su página en huggingface.co. Responde `{"repo", "files": [{"file", "size", "parts"}], "token_bytes", "problem"}`, solo los GGUF. Lee el principio de uno para dar `token_bytes`, lo que ocupa cada token de contexto en la caché, y `problem`, por qué no lo puede leer el motor. Son `null` si no se sabe o no hay problema |
 | `/models/download` | `repo` y `file`, uno de los anteriores. Un archivo en partes se baja entero |
@@ -73,7 +87,7 @@ Hay **uno en memoria a la vez**. Cargar otro saca antes el que hay, porque los d
 
 | Campo | Qué es |
 |---|---|
-| `data[]` | `id`, `path`, `size`, `deletable`, `adapter` y `status`: `{"value": "loaded"}`, `loading` o `unloaded`, con `failed` y `error` si no se pudo cargar. El cargado lleva `meta`, con `n_ctx`, `n_vocab` y `setup` |
+| `data[]` | `id`, `path`, `size`, `deletable`, `adapter` y `status`: `{"value": "loaded"}`, `loading` o `unloaded`, con `failed` y `error` si no se pudo cargar. Los cargados llevan `meta`, con `n_ctx`, `n_vocab` y `setup` |
 | `downloads[]` | `id`, `repo`, `file`, `size`, `done` y `error`. Al terminar desaparece y el modelo sale en `data`. Pedir otra vez una que falló la reanuda |
 | `devices[]` | `id`, `name`, `memory` y `free` (bytes, o `null` si no se puede saber sin abrir el dispositivo). Vacío los primeros segundos: buscarlos tarda |
 | `defaults` | `device` y `context` con que se carga si no se dice otra cosa |
@@ -178,7 +192,7 @@ El servidor no guarda nada: cada petición lleva la conversación entera, y los 
 
 La respuesta es la de OpenAI. Lo que el modelo escribe entre `<think>` y `</think>` sale en un elemento `reasoning`. `status` es `incomplete` si se acaban los tokens o el contexto. En streaming, el texto y los [argumentos de las llamadas](#llamadas-en-streaming) salen según se escriben.
 
-Se ignoran `model`, `store`, `truncation` (lo que no cabe es un error), `strict`, `text.verbosity`, `context_management` y el razonamiento cifrado. Son un error `previous_response_id`, `conversation`, `prompt`, `background`, `moderation`, los logprobs y las herramientas que no son funciones, como `web_search`.
+Se ignoran `model` (salvo con [varios](#varios-a-la-vez)), `store`, `truncation` (lo que no cabe es un error), `strict`, `text.verbosity`, `context_management` y el razonamiento cifrado. Son un error `previous_response_id`, `conversation`, `prompt`, `background`, `moderation`, los logprobs y las herramientas que no son funciones, como `web_search`.
 
 ## Conversación, forma de Anthropic
 
@@ -201,7 +215,7 @@ El cliente oficial funciona con `base_url="http://127.0.0.1:8080"` y la clave de
 
 La respuesta es la de Anthropic, con `stop_reason` `end_turn`, `max_tokens`, `stop_sequence`, `tool_use` o `model_context_window_exceeded`. Lo que el modelo escribe entre `<think>` y `</think>` sale en un bloque `thinking`, con la firma vacía. En streaming, el texto y los [argumentos de las llamadas](#llamadas-en-streaming) salen según se escriben.
 
-Se ignoran `model`, `metadata`, `cache_control` (la caché es automática), `output_config.effort`, `strict` y `defer_loading` de las herramientas, `is_error` de los resultados y los bloques `redacted_thinking`. Son un error `mcp_servers`, `container` y las herramientas que ejecuta Anthropic.
+Se ignoran `model` (salvo con [varios](#varios-a-la-vez)), `metadata`, `cache_control` (la caché es automática), `output_config.effort`, `strict` y `defer_loading` de las herramientas, `is_error` de los resultados y los bloques `redacted_thinking`. Son un error `mcp_servers`, `container` y las herramientas que ejecuta Anthropic.
 
 ## Texto, forma de OpenAI
 
@@ -276,13 +290,13 @@ En las rutas de OpenAI `code` es `null` o un texto (`invalid_api_key`, `context_
 | 400 | Opción inválida o no admitida, gramática que ningún texto cumple, prompt que no cabe en el contexto |
 | 401 | Falta la clave o es otra |
 | 403 | Página web de otro sitio, otro nombre en `Host`, o gestionar modelos desde fuera sin clave |
-| 404, 405 | Ruta, modelo o descarga que no existe; método que no es el suyo |
+| 404, 405 | Ruta, modelo o descarga que no existe, o modelo sin cargar si puede haber varios (`model_not_found`); método que no es el suyo |
 | 409 | Otro modelo se está cargando, borrar el cargado, descargar lo que ya está |
 | 408, 413, 431 | Petición que tarda más de 30 s en llegar, cuerpo de más de 32 MiB, cabeceras de más de 64 KiB o más de 100 |
 | 500 | Falló al generar, o ningún token puede seguir a lo escrito según la gramática |
 | 501 | Ruta de llama.cpp que no está, o `/infill` sin tokens FIM |
 | 502 | Hugging Face o `curl` fallan |
-| 503 | Sin modelo cargado (`model_not_loaded`), más de 512 conexiones, o `fail_on_no_slot` sin huecos |
+| 503 | Sin modelo cargado o cargándose (`model_not_loaded`), más de 512 conexiones, o `fail_on_no_slot` sin huecos |
 
 Las peticiones que no caben en `--parallel` no fallan: esperan su turno.
 
@@ -368,7 +382,7 @@ Los tokens adelantados son 0 sin [modelo borrador](#modelo-borrador).
 ## Diferencias con llama-server
 
 - La misma semilla no da el mismo texto: el generador de números es otro. Con `temperature: 0` sí se pueden comparar.
-- Con `--models-dir`, `llama-server` carga el modelo que nombra cada petición y puede tener varios. Aquí hay uno, y solo se cambia con `/models/load`.
+- Con `--models-dir`, `llama-server` carga el modelo que nombra cada petición, hasta 4. Aquí se cargan con `/models/load`, y `--models-max` es 1 si no se dice otro.
 - `-c` es el contexto de **cada** texto, no el total que se reparte entre los huecos.
 - `/slots` no da los parámetros de cada texto, `/props` no se puede cambiar y los huecos no se guardan con `action=save`: hay [otra forma](#conversaciones-en-disco).
 - `/metrics` cuenta lo escrito en cada paso, no al acabar cada texto, y `n_tokens_max` es un `gauge`.

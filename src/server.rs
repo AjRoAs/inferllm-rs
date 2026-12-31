@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use parts::Piece;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread::{Scope, ScopedJoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Connections open at once; each one is a thread.
@@ -68,7 +69,10 @@ pub struct Options {
     pub page: bool,
     /// Texts generated at once; the others wait.
     pub parallel: usize,
-    /// Bytes of the memory of the host for the conversations that lose their place: see [`Batch::park`].
+    /// Models in memory at once, one if it is 0. To load one more, the one used longest ago goes.
+    pub models_max: usize,
+    /// Bytes of the memory of the host for the conversations that lose their place, among all the models: see
+    /// [`Batch::park`].
     pub park: usize,
     /// The directory for the conversations to go on after the server starts again, and bytes of all its files: see
     /// [`Batch::disk`].
@@ -87,19 +91,21 @@ pub struct Options {
     pub defaults: Map<String, Json>,
 }
 
-/// What the thread of the model is told.
+/// What the thread of a model is told.
 enum Order {
-    Text(Box<Ticket>),
-    Load(Wish),
-    Unload,
+    Text(Box<(Text, Client)>),
+    Quit,
 }
 
-/// A text for the model that read its tokens.
-struct Ticket {
-    text: Text,
-    client: Client,
-    model: Arc<manage::Face>,
+/// What the thread that loads models is told.
+enum Change {
+    Load(Wish),
+    /// All of them without one.
+    Unload(Option<Arc<manage::Face>>),
 }
+
+/// A model and its thread.
+type Seat<'s> = (Arc<manage::Face>, ScopedJoinHandle<'s, ()>);
 
 /// Where the events of a text go.
 struct Client {
@@ -109,7 +115,18 @@ struct Client {
     quit: Arc<AtomicBool>,
 }
 
-/// What lasts as long as the program, whatever model there is.
+/// Ends the program if its thread panics, because nobody would answer the connections.
+struct End;
+
+impl Drop for End {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            std::process::exit(101);
+        }
+    }
+}
+
+/// What lasts as long as the program, whatever models there are.
 struct Host<'a> {
     options: &'a Options,
     /// Only this machine can connect.
@@ -118,7 +135,9 @@ struct Host<'a> {
     answers: AtomicU64,
     connections: AtomicUsize,
     metrics: Mutex<metrics::Metrics>,
-    orders: Sender<Order>,
+    changes: Sender<Change>,
+    /// Counts the requests, to know which model was used last.
+    turns: AtomicU64,
     /// The model that the server started with.
     start: Option<Wish>,
     state: Mutex<manage::State>,
@@ -138,7 +157,6 @@ struct Server<'a> {
     context: usize,
     started: u64,
     answers: &'a AtomicU64,
-    orders: &'a Sender<Order>,
 }
 
 /// An error for the client: status, message and OpenAI's code.
@@ -174,10 +192,9 @@ fn now() -> u64 {
 /// Serves on `listener` until the program ends, first with the model `first`. Without a chat template,
 /// conversations are refused. Fails if the defaults of `options` are not valid.
 ///
-/// The models run on this thread. If one panics the program ends, because nobody would answer the
-/// connections.
+/// Each model runs on a thread of its own. If one panics the program ends.
 pub fn serve(listener: &TcpListener, options: &Options, first: Option<Loaded>) -> io::Result<()> {
-    let (orders, inbox) = channel();
+    let (changes, inbox) = channel();
     let host = Host {
         options,
         local: listener.local_addr()?.ip().is_loopback(),
@@ -185,22 +202,15 @@ pub fn serve(listener: &TcpListener, options: &Options, first: Option<Loaded>) -
         answers: AtomicU64::new(0),
         connections: AtomicUsize::new(0),
         metrics: Mutex::default(),
-        orders,
+        changes,
+        turns: AtomicU64::new(0),
         start: first.as_ref().map(|l| l.face.wish.clone()),
-        state: Mutex::new(manage::State { current: first.as_ref().map(|l| l.face.clone()), ..Default::default() }),
+        state: Mutex::new(manage::State { loaded: first.iter().map(|l| l.face.clone()).collect(), ..Default::default() }),
         downloads: Arc::default(),
         devices: Arc::default(),
     };
     if let Some(first) = &first {
         host.defaults_fit(&first.face).map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
-    }
-    struct End;
-    impl Drop for End {
-        fn drop(&mut self) {
-            if std::thread::panicking() {
-                std::process::exit(101);
-            }
-        }
     }
     std::thread::scope(|threads| {
         let host = &host;
@@ -228,20 +238,20 @@ pub fn serve(listener: &TcpListener, options: &Options, first: Option<Loaded>) -
             }
         });
         let _end = End;
-        host.work(&inbox, first);
+        host.work(threads, &inbox, first);
     });
     Ok(())
 }
 
-/// Runs a model until something else has to be done, which it returns.
+/// Runs a model until it is told to quit.
 fn run(
     mut batch: Batch,
     inbox: &Receiver<Order>,
     face: &Arc<manage::Face>,
     metrics: &Mutex<metrics::Metrics>,
-) -> Option<Order> {
+) {
     let mut clients: HashMap<u64, Client> = HashMap::new();
-    let other = 'all: loop {
+    'all: loop {
         *face.slots.lock().unwrap_or_else(PoisonError::into_inner) = batch.working();
         face.waiting.store(batch.waiting(), Relaxed);
         let first = if batch.is_idle() {
@@ -249,7 +259,7 @@ fn run(
             loop {
                 match inbox.recv_timeout(quiet) {
                     Ok(order) => break Some(order),
-                    Err(RecvTimeoutError::Disconnected) => break 'all None,
+                    Err(RecvTimeoutError::Disconnected) => break 'all,
                     Err(RecvTimeoutError::Timeout) if batch.save() => quiet = Duration::from_millis(20),
                     // Nothing left to write.
                     Err(RecvTimeoutError::Timeout) => quiet = Duration::from_secs(3600),
@@ -259,14 +269,8 @@ fn run(
             None
         };
         for order in first.into_iter().chain(inbox.try_iter()) {
-            let Ticket { text, client, .. } = *match order {
-                Order::Text(ticket) if Arc::ptr_eq(&ticket.model, face) => ticket,
-                Order::Text(ticket) => {
-                    ticket.client.lost();
-                    continue;
-                }
-                other => break 'all Some(other),
-            };
+            let Order::Text(ticket) = order else { break 'all };
+            let (text, client) = *ticket;
             match batch.submit(text) {
                 Ok(id) => {
                     clients.insert(id, client);
@@ -301,18 +305,11 @@ fn run(
                 clients.remove(&id);
             }
         }
-    };
-    clients.values().for_each(Client::lost);
+    }
+    // They see that nobody will send more.
+    drop(clients);
     while batch.save() {
         std::thread::sleep(Duration::from_millis(5));
-    }
-    other
-}
-
-impl Client {
-    /// Says that the model of the text is not there.
-    fn lost(&self) {
-        let _ = self.events.send((self.index, Event::Failed("the model was unloaded".into())));
     }
 }
 
@@ -458,7 +455,7 @@ impl Events {
                 Ok(event) => return Ok(Some(event)),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Ok(Some((0, Event::Failed("the model stopped".into()))));
+                    return Ok(Some((0, Event::Failed("the model was unloaded".into()))));
                 }
             }
         }
@@ -479,58 +476,105 @@ fn refuse_with(c: &mut Connection, status: u16, body: &Json, headers: &[(&str, &
 }
 
 impl Host<'_> {
-    /// The thread of the models: runs the one there is, and changes it.
-    fn work(&self, inbox: &Receiver<Order>, first: Option<Loaded>) {
-        let mut next = first;
-        loop {
-            let order = match next.take() {
-                None => inbox.recv().ok(),
-                Some(Loaded { model, draft, face, setup, print }) => {
-                    let (parallel, cache) = (self.options.parallel, self.options.cache);
-                    let batch = || {
-                        let batch = Batch::new(&model, &face.tokenizer, parallel, face.context, cache).park(self.options.park);
-                        let batch = match (&self.options.disk, print) {
-                            (Some(dir), Some(print)) => batch.disk(dir, self.options.disk_most, print).unwrap_or_else(|e| {
-                                eprintln!("{}: {e}; no conversations will be written", dir.display());
-                                Batch::new(&model, &face.tokenizer, parallel, face.context, cache).park(self.options.park)
-                            }),
-                            _ => batch,
-                        };
-                        match &draft {
-                            Some(draft) => batch.draft(draft, self.options.draft_tokens.max(1), self.options.draft_least),
-                            None => batch,
-                        }
-                    };
-                    let order = setup.run(|| forja::no_grad(|| run(batch(), inbox, &face, &self.metrics)));
-                    self.state().current = None;
-                    drop((model, draft));
-                    manage::release(&setup);
-                    order
+    /// Loads and unloads models, each of which runs on a thread of its own.
+    fn work<'s>(&'s self, threads: &'s Scope<'s, '_>, changes: &Receiver<Change>, first: Option<Loaded>) {
+        let mut running: Vec<Seat> = first.into_iter().map(|loaded| self.seat(threads, loaded)).collect();
+        for change in changes {
+            let wish = match change {
+                Change::Load(wish) => wish,
+                Change::Unload(face) => {
+                    let one = |seat: &Seat| face.as_ref().is_none_or(|face| Arc::ptr_eq(&seat.0, face));
+                    while let Some(at) = running.iter().position(one) {
+                        self.stop(running.remove(at));
+                    }
+                    continue;
                 }
             };
-            match order {
-                None => return,
-                Some(Order::Unload) => {}
-                Some(Order::Text(ticket)) => ticket.client.lost(),
-                Some(Order::Load(wish)) => {
-                    let loaded = self.options.load(&wish).map_err(|e| e.to_string());
-                    let loaded = loaded.and_then(|l| self.defaults_fit(&l.face).map(|_| l));
+            // The same file with other options takes the place of the one before.
+            if let Some(at) = running.iter().position(|(face, _)| manage::same(&face.wish.path, &wish.path)) {
+                self.stop(running.remove(at));
+            }
+            while running.len() >= self.options.models_max.max(1) {
+                self.stop_least_used(&mut running);
+            }
+            let loaded = loop {
+                match self.options.load(&wish) {
+                    Err(forja::Error::OutOfMemory(_)) if !running.is_empty() => self.stop_least_used(&mut running),
+                    end => break end,
+                }
+            };
+            let loaded = loaded.map_err(|e| e.to_string()).and_then(|l| self.defaults_fit(&l.face).map(|_| l));
+            match loaded {
+                Ok(loaded) => {
+                    eprintln!("{}: {}", loaded.face.name, loaded.describe());
                     let mut state = self.state();
                     state.loading = None;
-                    match loaded {
-                        Ok(loaded) => {
-                            eprintln!("{}: {}", loaded.face.name, loaded.describe());
-                            state.current = Some(loaded.face.clone());
-                            next = Some(loaded);
-                        }
-                        Err(why) => {
-                            eprintln!("{}: {why}", wish.path.display());
-                            state.failed = Some((wish.path, why));
-                        }
-                    }
+                    state.loaded.push(loaded.face.clone());
+                    self.touch(&loaded.face);
+                    drop(state);
+                    running.push(self.seat(threads, loaded));
+                }
+                Err(why) => {
+                    eprintln!("{}: {why}", wish.path.display());
+                    let mut state = self.state();
+                    (state.loading, state.failed) = (None, Some((wish.path, why)));
                 }
             }
         }
+    }
+
+    /// Starts the thread of a model.
+    fn seat<'s>(&'s self, threads: &'s Scope<'s, '_>, loaded: Loaded) -> Seat<'s> {
+        let face = loaded.face.clone();
+        let run = move || {
+            let _end = End;
+            let Loaded { model, draft, face, setup, print, inbox } = loaded;
+            let (parallel, cache) = (self.options.parallel, self.options.cache);
+            // What there is for all the models that fit.
+            let park = self.options.park / self.options.models_max.max(1);
+            let batch = || {
+                let batch = Batch::new(&model, &face.tokenizer, parallel, face.context, cache).park(park);
+                let batch = match (&self.options.disk, print) {
+                    (Some(dir), Some(print)) => batch.disk(dir, self.options.disk_most, print).unwrap_or_else(|e| {
+                        eprintln!("{}: {e}; no conversations will be written", dir.display());
+                        Batch::new(&model, &face.tokenizer, parallel, face.context, cache).park(park)
+                    }),
+                    _ => batch,
+                };
+                match &draft {
+                    Some(draft) => batch.draft(draft, self.options.draft_tokens.max(1), self.options.draft_least),
+                    None => batch,
+                }
+            };
+            setup.run(|| forja::no_grad(|| run(batch(), &inbox, &face, &self.metrics)));
+            drop((model, draft));
+            manage::release(&setup);
+        };
+        (face, threads.spawn(run))
+    }
+
+    /// Unloads a model, and waits until its memory is free.
+    fn stop(&self, (face, thread): Seat) {
+        self.state().loaded.retain(|other| !Arc::ptr_eq(other, &face));
+        let _ = face.orders.send(Order::Quit);
+        let _ = thread.join();
+    }
+
+    /// Unloads the model that nobody has asked for the longest, better one that is not writing.
+    fn stop_least_used(&self, running: &mut Vec<Seat>) {
+        let least = (0..running.len()).min_by_key(|&i| {
+            let face = &running[i].0;
+            let (working, waiting) = face.busy();
+            (working + waiting > 0, face.used.load(Relaxed))
+        });
+        if let Some(at) = least {
+            self.stop(running.remove(at));
+        }
+    }
+
+    /// Notes that somebody asks for a model.
+    fn touch(&self, face: &manage::Face) {
+        face.used.store(self.turns.fetch_add(1, Relaxed) + 1, Relaxed);
     }
 
     /// A default that is wrong would be an error in every request.
@@ -552,7 +596,6 @@ impl Host<'_> {
             context: face.context,
             started: self.started,
             answers: &self.answers,
-            orders: &self.orders,
         }
     }
 
@@ -664,15 +707,12 @@ impl Host<'_> {
                     json!({"id": face.name, "object": "model", "created": self.started,
                         "owned_by": "inferllm-rs", "meta": {"n_ctx": face.context, "n_vocab": face.vocabulary}})
                 };
-                let data: Vec<Json> = self.state().current.iter().map(one).collect();
+                let data: Vec<Json> = self.state().loaded.iter().map(one).collect();
                 return ok(c, json!({"object": "list", "data": data}));
             }
             "/metrics" => {
-                let face = self.state().current.clone();
-                let (processing, waiting) = face.map_or((0, 0), |face| {
-                    let slots = face.slots.lock().unwrap_or_else(PoisonError::into_inner);
-                    (slots.iter().flatten().count(), face.waiting.load(Relaxed))
-                });
+                let all: Vec<_> = self.state().loaded.iter().map(|face| face.busy()).collect();
+                let (processing, waiting) = all.iter().fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
                 let text = self.metrics.lock().unwrap_or_else(PoisonError::into_inner).text(processing, waiting);
                 headers.push(("Content-Type", "text/plain; version=0.0.4"));
                 return c.answer(200, &headers, text.as_bytes(), r.keep);
@@ -685,7 +725,7 @@ impl Host<'_> {
             "/lora-adapters" if r.method == "POST" && self.guarded().is_err() => {
                 self.guarded().expect_err("just seen")
             }
-            _ if method.is_some() => match self.current() {
+            _ if method.is_some() => match self.choose(r) {
                 Ok(face) => match self.server(&face).write(c, r, path, &headers) {
                     Ok(Reply::Sent(end)) => return end,
                     Ok(Reply::Whole(body)) => return ok(c, body),
@@ -703,12 +743,57 @@ impl Host<'_> {
         refuse_with(c, refusal.0, &body, &headers, r.keep)
     }
 
-    /// The model there is.
-    fn current(&self) -> Result<Arc<manage::Face>, Refusal> {
+    /// The model for a request. With room for only one, it is the one there is, whatever `model` says: many clients
+    /// send any name.
+    fn choose(&self, r: &Request) -> Result<Arc<manage::Face>, Refusal> {
+        let several = self.options.models_max > 1;
+        let named = if several { model_of(r) } else { None };
         let state = self.state();
-        let why = if state.loading.is_some() { "the model is being loaded" } else { "no model is loaded" };
-        state.current.clone().ok_or_else(|| Refusal(503, why.into(), Some("model_not_loaded")))
+        let found = match &named {
+            Some(name) => state.loaded.iter().find(|face| face.is(name)),
+            None => state.loaded.first().filter(|_| state.loaded.len() == 1),
+        };
+        if let Some(face) = found {
+            self.touch(face);
+            return Ok(face.clone());
+        }
+        let coming = state.loading.as_ref().is_some_and(|path| named.as_ref().is_none_or(|name| manage::called(path, name)));
+        if coming && (named.is_some() || state.loaded.is_empty()) {
+            return Err(Refusal(503, "the model is being loaded".into(), Some("model_not_loaded")));
+        }
+        if state.loaded.is_empty() {
+            return Err(Refusal(503, "no model is loaded".into(), Some("model_not_loaded")));
+        }
+        let all = state.loaded.iter().map(|face| face.name.as_str()).collect::<Vec<_>>().join(", ");
+        Err(match named {
+            Some(name) => Refusal(404, format!("the model {name:?} is not loaded; there are: {all}"), Some("model_not_found")),
+            None => Refusal(400, format!("model must say which one of the loaded: {all}"), None),
+        })
     }
+}
+
+/// The model that a request names, in its body or as `?model=`.
+fn model_of(r: &Request) -> Option<String> {
+    let body = serde_json::from_slice::<Json>(&r.body).ok();
+    if let Some(name) = body.as_ref().and_then(|body| body.get("model")?.as_str()) {
+        return Some(name.to_string());
+    }
+    let value = r.query.split('&').find_map(|part| part.strip_prefix("model="))?;
+    let (mut bytes, mut rest) = (Vec::new(), value.as_bytes());
+    while let [first, after @ ..] = rest {
+        let code = after.get(..2).filter(|_| *first == b'%').and_then(|hex| std::str::from_utf8(hex).ok());
+        match code.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+            Some(byte) => {
+                bytes.push(byte);
+                rest = &after[2..];
+            }
+            None => {
+                bytes.push(if *first == b'+' { b' ' } else { *first });
+                rest = after;
+            }
+        }
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// What the model gave for a request.
@@ -1015,8 +1100,8 @@ impl Server<'_> {
                     last_lp: None,
                 });
                 let client = Client { index, events: sender.clone(), quit };
-                // It fails only when the program is ending, and then nothing comes back either.
-                let _ = self.orders.send(Order::Text(Box::new(Ticket { text, client, model: self.face.clone() })));
+                // It fails if the model has been unloaded, and then `Events` says so.
+                let _ = self.face.orders.send(Order::Text(Box::new((text, client))));
             }
         }
         (choices, Events { from, looked: Instant::now() })

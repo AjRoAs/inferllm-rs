@@ -147,6 +147,7 @@ Solo en `generate` y `chat`:
 | `--api-key`, `--api-key-file` | | Una sola clave. Mejor en `INFERLLM_API_KEY` o `LLAMA_API_KEY`: la línea de comandos la ven otros usuarios de la máquina |
 | `--alias` (`-a`) | nombre del archivo | Nombre del modelo en las respuestas |
 | `--models-dir` | | Carpeta con los modelos que se pueden cargar, descargar y borrar desde la página o la [API](API.md#modelos). Con ella `-m` no hace falta: arranca sin modelo |
+| `--models-max` | 1 | Modelos en la memoria [a la vez](API.md#varios-a-la-vez). Para cargar otro sale el que lleva más tiempo sin usarse |
 | `--no-webui` | | Sin la página web de `/` |
 
 ### Medir y cuantizar

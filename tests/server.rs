@@ -1254,6 +1254,91 @@ fn other_paths_of_llama() {
     assert_eq!(get("/completion").status, 405);
 }
 
+/// Several models at once: each request goes to the one it names, and the one used longest ago leaves.
+#[test]
+fn several_models() {
+    let (dir, made) = (Dir::new("several"), Dir::new("several-source"));
+    write(&made, 2);
+    for name in ["a.gguf", "b ñ.gguf", "c.gguf"] {
+        Source::open(&made.0, &setup()).unwrap().save(dir.0.join(name)).unwrap();
+    }
+    let options = Options {
+        setup: device(),
+        models: Some(dir.0.clone()),
+        models_max: 2,
+        parallel: 2,
+        context: Some(512),
+        ..Options::default()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || serve(&listener, &options, None).unwrap());
+    let get = |path: &str| send(address, &request("GET", path, "", ""));
+    let wait = |want: &[&str]| {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let all = get("/models").json()["data"].as_array().unwrap().clone();
+            let of = |value: &str| -> Vec<String> {
+                all.iter().filter(|m| m["status"]["value"] == value).map(|m| m["id"].as_str().unwrap().into()).collect()
+            };
+            if of("loading").is_empty() && of("loaded") == want {
+                return;
+            }
+            assert!(Instant::now() < end, "{all:?} and not {want:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let load = |id: &str| assert_eq!(post(address, "/models/load", json!({"model": id})).status, 200);
+    let ask = |model: Json, max: usize| {
+        post(address, "/v1/completions", json!({"model": model, "prompt": "hello", "max_tokens": max, "temperature": 0, "ignore_eos": true}))
+    };
+    assert_eq!(ask("a".into(), 9).status, 503);
+    load("a.gguf");
+    wait(&["a.gguf"]);
+    // Only one, but it is not the one that is asked for.
+    let refused = ask("b ñ".into(), 9);
+    assert_eq!((refused.status, &refused.json()["error"]["code"]), (404, &json!("model_not_found")));
+    let want = ask(Json::Null, 9).json()["choices"].clone();
+    load("b ñ.gguf");
+    wait(&["a.gguf", "b ñ.gguf"]);
+    assert_eq!(ask(Json::Null, 9).status, 400);
+    assert_eq!(get("/v1/models").json()["data"].as_array().unwrap().len(), 2);
+    assert_eq!((get("/props").status, get("/props?model=c").status), (400, 404));
+    for (query, path) in [("a", "a.gguf"), ("b%20%c3%b1.gguf", "b ñ.gguf"), ("b+%C3%B1", "b ñ.gguf")] {
+        assert!(get(&format!("/props?model={query}")).json()["model_path"].as_str().unwrap().ends_with(path));
+    }
+    // Both write at the same time.
+    std::thread::scope(|threads| {
+        let both = ["a", "b ñ", "a.gguf", "b ñ.gguf"].map(|name| (name, threads.spawn(move || ask(name.into(), 9).json())));
+        for (name, answer) in both {
+            let answer = answer.join().unwrap();
+            assert_eq!((&answer["choices"], &answer["model"]), (&want, &json!(name.trim_end_matches(".gguf"))));
+        }
+    });
+    // "a" is asked for after "b", and goes on while the other two change places.
+    let long = ask("a".into(), 480).json()["choices"].clone();
+    std::thread::scope(|threads| {
+        let text = threads.spawn(|| ask("a".into(), 480));
+        std::thread::sleep(Duration::from_millis(5));
+        load("c.gguf");
+        assert_eq!(text.join().unwrap().json()["choices"], long);
+    });
+    wait(&["a.gguf", "c.gguf"]);
+    assert_eq!((ask("b ñ".into(), 9).status, ask("c".into(), 9).status), (404, 200));
+    // Loading again one that there is does not take the place of another.
+    assert_eq!(post(address, "/models/load", json!({"model": "a.gguf", "context": 64})).status, 200);
+    wait(&["a.gguf", "c.gguf"]);
+    assert_eq!(get("/props?model=a").json()["default_generation_settings"]["n_ctx"], 64);
+    assert_eq!(post(address, "/models/delete", json!({"model": "c.gguf"})).status, 409);
+    assert_eq!(post(address, "/models/unload", json!({"model": "b ñ"})).status, 404);
+    assert_eq!(post(address, "/models/unload", json!({"model": "a"})).status, 200);
+    wait(&["c.gguf"]);
+    load("a.gguf");
+    wait(&["a.gguf", "c.gguf"]);
+    assert_eq!(post(address, "/models/unload", json!({})).status, 200);
+    wait(&[]);
+}
+
 /// Loading, changing and deleting the models of a directory, without one at the start.
 #[test]
 fn models_of_a_directory() {
