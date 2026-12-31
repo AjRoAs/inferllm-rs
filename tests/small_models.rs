@@ -161,6 +161,20 @@ fn experts_of_llama_cpp() {
     }
 }
 
+/// The experts of the first layer on the CPU and the rest wherever the tests run.
+#[test]
+fn experts_on_the_cpu() {
+    for name in ["small-qwen2moe", "small-qwen3moe", "small-mixtral"] {
+        for layers in [1, usize::MAX] {
+            let mut source = Source::open(dir(name), &setup()).unwrap();
+            source.experts_on_cpu(layers);
+            let model = source.place(&setup(), 64, None).unwrap().load().unwrap();
+            let (ids, want) = case(name);
+            close(&model.logits(&ids, 0, ids.len()).to_vec(), &want.concat(), &format!("{name}, {layers} layers"));
+        }
+    }
+}
+
 /// Dory 2.0 against its graph in f64, which scripts/gen_small_dory.py has, with the loops of the file
 /// and with others.
 #[test]

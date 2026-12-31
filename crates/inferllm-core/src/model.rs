@@ -553,6 +553,12 @@ impl MoeLayer {
         let routing = route(&logits, self.top_k, self.normalize);
         let assigned = routing.indices.to_vec_i32();
         let k = self.top_k;
+        // The experts can be on the CPU, with the rest of the layer on a GPU: what goes there and back is one row per token.
+        let (from, there) = (h.device(), self.experts[0][0].weight.device());
+        let (moved, shares) = match there != from {
+            true => (h.to_dtype(DType::F32).to_device(there), routing.weights.to_device(there)),
+            false => (h.clone(), routing.weights),
+        };
         let mut buckets: Vec<(Vec<u32>, Vec<u32>)> = vec![(Vec::new(), Vec::new()); self.experts.len()];
         for (slot, &expert) in assigned.iter().enumerate() {
             buckets[expert as usize].0.push((slot / k) as u32);
@@ -560,7 +566,7 @@ impl MoeLayer {
         }
         // As `forja::nn::Moe`: all are gathered and put back at once, because adding those of each expert copies the output.
         let gathered: Vec<u32> = buckets.iter().flat_map(|b| b.0.iter().copied()).collect();
-        let gathered = h.select(&gathered);
+        let gathered = moved.select(&gathered);
         let (mut at, mut parts, mut back) = (0, Vec::new(), vec![0; tokens * k]);
         for (expert, (toks, slots)) in self.experts.iter().zip(&buckets) {
             if toks.is_empty() {
@@ -573,7 +579,7 @@ impl MoeLayer {
         }
         let parts = Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0);
         let each = parts.index_select(0, &back).reshape(&[tokens, k, embd]);
-        let mut out = (&each * &routing.weights.unsqueeze(-1)).sum_axis(1).reshape(&[tokens, embd]);
+        let mut out = (&each * &shares.unsqueeze(-1)).sum_axis(1).reshape(&[tokens, embd]).to_device(from);
         if let Some((shared, sgate)) = &self.shared {
             let mut s = MoeLayer::run_expert(shared, h, gelu).to_dtype(DType::F32);
             if let Some(sg) = sgate {

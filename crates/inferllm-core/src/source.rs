@@ -49,6 +49,15 @@ pub struct Source {
     adapters: Vec<Attached>,
     /// The bytes that the caches will take in all.
     state: usize,
+    /// In how many layers, the first ones, the experts are on the CPU. `None` for as few as possible.
+    experts: Option<usize>,
+}
+
+/// Whether a weight, without the number of its layer, is of one of the experts: all together, or one by one as in the first
+/// Mixtral, `ffn_up.3.weight`.
+fn is_expert(name: &str) -> bool {
+    let numbered = |rest: &str| rest.starts_with(|c: char| c.is_ascii_digit());
+    name.contains("_exps.") || ["ffn_gate.", "ffn_up.", "ffn_down."].iter().any(|p| name.strip_prefix(p).is_some_and(numbered))
 }
 
 /// The memory that computing takes besides the weights and the caches.
@@ -324,6 +333,7 @@ impl Source {
                 part: false,
                 adapters: attached(&Remap::new()),
                 state: 0,
+                experts: None,
             });
         }
         let dir = if path.is_dir() {
@@ -363,6 +373,7 @@ impl Source {
             part,
             adapters: attached(&names(tied, arch, moe)?),
             state: 0,
+            experts: None,
         })
     }
 
@@ -388,7 +399,8 @@ impl Source {
         let entries = config.kv_heads * config.head_dim * context.max(64);
         let each = cache.unwrap_or(DType::F32).bytes(entries);
         self.state = 2 * each * config.layers;
-        if !setup.devices.is_split() {
+        // As in llama.cpp, asking for the experts of a model without them changes nothing.
+        if !setup.devices.is_split() && (self.experts.is_none() || config.moe.is_none()) {
             return Ok(self);
         }
         if config.looped.is_some() {
@@ -399,6 +411,9 @@ impl Source {
             .state([each; 2]);
         if !self.weights.contains(HEAD) {
             blocks = blocks.tied(TABLE);
+        }
+        if config.moe.is_some() {
+            blocks = blocks.apart(is_expert, self.experts);
         }
         let state = [1, config.embd];
         let (weights, placement) = setup.place(self.weights, &blocks, &state, |w| {
@@ -425,6 +440,12 @@ impl Source {
         }
         eprintln!("{placement}");
         Ok(Source { weights, ..self })
+    }
+
+    /// Keeps the experts of the first `layers` layers on the CPU and the rest of them where [`Source::place`] puts it. Without
+    /// this it takes out as few as needed for all the rest to fit in the devices before the CPU, as in `cuda:0+cpu`.
+    pub fn experts_on_cpu(&mut self, layers: usize) {
+        self.experts = Some(layers);
     }
 
     /// Changes how many times the middle of the model runs for each token, if it is one that does.

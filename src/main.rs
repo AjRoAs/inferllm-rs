@@ -438,6 +438,7 @@ fn serve(
             given => given.filter(|&n| n > 0),
         },
         cache,
+        experts: args.experts()?,
         key: args
             .text("--api-key", "--api-key-file")?
             .map(|key| key.trim().to_string())
@@ -556,6 +557,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut source = Source::open_with(&path, &setup, &args.loras()?, command == "convert")?;
     if let Some(loops) = loops {
         source.set_loops(loops)?;
+    }
+    if let Some(layers) = args.experts()? {
+        source.experts_on_cpu(layers);
     }
     let template = |source: &Source| match &own {
         Some(text) => source.template_of(text),

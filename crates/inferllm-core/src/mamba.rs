@@ -21,8 +21,8 @@ pub(crate) struct MambaLayer {
     pub x_proj: Linear,
     pub dt_proj: Linear,
     pub out_proj: Linear,
-    /// Depthwise causal conv weights `[1, inner]` per tap, oldest first.
-    conv: Vec<Tensor>,
+    /// Depthwise causal conv weights `[conv, inner]`, those of the oldest input first.
+    conv: Tensor,
     conv_bias: Option<Tensor>,
     /// `-exp(A_log)` of shape `[inner, state]`.
     a: Tensor,
@@ -90,9 +90,7 @@ impl MambaLayer {
             x_proj: linear("ssm_x")?,
             dt_proj: linear("ssm_dt")?,
             out_proj: linear("ssm_out")?,
-            conv: (0..c.conv)
-                .map(|t| conv.narrow(1, t, 1).reshape(&[1, c.inner]))
-                .collect(),
+            conv: conv.transpose(0, 1),
             conv_bias,
             a,
             d,
@@ -116,13 +114,12 @@ impl MambaLayer {
         } else {
             x.clone()
         };
-        let mut mixed = self
-            .conv
-            .iter()
-            .enumerate()
-            .map(|(k, w)| &seen.narrow(0, k, t) * w)
-            .reduce(|a, b| &a + &b)
-            .expect("conv kernel >= 1");
+        let mut mixed = if t == 1 {
+            (&seen * &self.conv).sum_axis(0).reshape(&[1, c.inner])
+        } else {
+            let tap = |k: usize| &seen.narrow(0, k, t) * &self.conv.narrow(0, k, 1);
+            (0..c.conv).map(tap).reduce(|a, b| &a + &b).expect("conv kernel >= 1")
+        };
         if let Some(bias) = &self.conv_bias {
             mixed = &mixed + bias;
         }

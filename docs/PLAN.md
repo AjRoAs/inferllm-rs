@@ -167,7 +167,7 @@ Las imágenes y el audio son entrada no fiable: límite de bytes, de píxeles y 
 | Qué | Lo tienen | Notas |
 |---|---|---|
 | Expertos en la GPU sin leer los índices en la CPU | llama.cpp, vLLM | En forja. Primero medir: hoy se calculan de uno en uno |
-| Expertos en RAM y el resto en la GPU | llama.cpp, Strata, inferrax | Sin esto, un MoE grande no cabe en una máquina normal |
+| Expertos en RAM y el resto en la GPU | llama.cpp, Strata, inferrax | Hecho: los justos para que quepa lo demás, o `--n-cpu-moe`. Falta medirlo en una GPU, y tener en ella los más usados |
 | Capas densas en SSD | llama.cpp (por el mapeo) | Hecho en CPU (`forja::io::Pager`). Falta leer del SSD a la GPU |
 | Expertos en SSD | Strata, inferrax | Después del anterior |
 | Caché KV en 8 y 4 bits | llama.cpp, vLLM | |

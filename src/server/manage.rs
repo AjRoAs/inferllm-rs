@@ -159,6 +159,9 @@ impl Options {
         if let Some(loops) = wish.loops {
             source.set_loops(loops)?;
         }
+        if let Some(layers) = self.experts {
+            source.experts_on_cpu(layers);
+        }
         let (tokenizer, whole) = (source.tokenizer()?, source.config()?.context);
         let template = match &wish.template {
             Some(text) => Some(source.template_of(text)?),

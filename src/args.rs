@@ -50,6 +50,8 @@ const OPTIONS: &[Opt] = &[
     flag(&["--offline"], HUB),
     with(&["--device", "-dev"], ALL),
     with(&["-ngl", "--gpu-layers", "--n-gpu-layers"], ALL),
+    flag(&["--cpu-moe", "-cmoe"], RUN),
+    with(&["--n-cpu-moe", "-ncmoe"], RUN),
     with(&["--dtype"], ALL),
     with(&["--quant"], ALL),
     with(&["--imatrix"], ALL),
@@ -202,6 +204,7 @@ const VARIABLES: &[(&str, &str)] = &[
     ("HF_FILE", "-hff"),
     ("DEVICE", "--device"),
     ("N_GPU_LAYERS", "-ngl"),
+    ("N_CPU_MOE", "--n-cpu-moe"),
     ("THREADS", "-t"),
     ("CTX_SIZE", "-c"),
     ("N_PREDICT", "-n"),
@@ -456,6 +459,14 @@ impl Args {
         Ok(out)
     }
 
+    /// In how many layers, the first ones, the experts stay on the CPU.
+    pub fn experts(&self) -> Result<Option<usize>, Error> {
+        match self.has("--cpu-moe") {
+            true => Ok(Some(usize::MAX)),
+            false => self.number("--n-cpu-moe"),
+        }
+    }
+
     /// `f16` or `f32`, for keys and values alike.
     pub fn cache(&self) -> Result<&str, Error> {
         let names = ["--cache", "-ctk", "-ctv"];
@@ -620,6 +631,9 @@ mod tests {
             assert_eq!(device(line).as_deref(), Some(want), "{line}");
         }
         assert_eq!(device("generate -ngl 5 --device auto"), None);
+        for (line, want) in [("generate", None), ("serve -cmoe", Some(usize::MAX)), ("cli --n-cpu-moe 7", Some(7))] {
+            assert_eq!(args(line).unwrap().experts().unwrap(), want, "{line}");
+        }
         let cache = |line: &str| args(line).unwrap().cache().map(str::to_string).ok();
         assert_eq!(cache("generate").as_deref(), Some("f32"));
         assert_eq!(cache("generate -ctk f16 -ctv f16").as_deref(), Some("f16"));
