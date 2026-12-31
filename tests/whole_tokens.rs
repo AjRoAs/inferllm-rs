@@ -81,3 +81,48 @@ fn whole_tokens() {
     let mut st = Grammar::gbnf_of(&format!("root ::= {}", many.join(" | ")), &tokenizer).unwrap().state();
     assert!(st.allowed_tokens(&vocab, |id| id == 258)[1]);
 }
+
+/// Any text until a trigger, and the grammar from its start on.
+#[test]
+fn lazy_grammars() {
+    let dir = Dir::new("lazy-grammars");
+    write(&dir, 2);
+    let source = Source::open(&dir.0, &setup()).unwrap();
+    let tokenizer = source.tokenizer().unwrap();
+    let vocab: Vec<Vec<u8>> = (0..tokenizer.vocab_size() as u32).map(|id| tokenizer.bytes(id, false)).collect();
+    let id = |b: u8| vocab.iter().position(|x| *x == [b]).unwrap() as u32;
+    let start = |src: &str, words: &[&str], tokens: &[u32]| {
+        let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+        Grammar::gbnf_of(src, &tokenizer).unwrap().lazy(&tokenizer, &words, tokens).unwrap().state()
+    };
+    // The trigger can start and end inside a token: 256 is "he" and 257 "hel".
+    let mut st = start("root ::= \"elhx\" [0-9]", &["zzz", "elh"], &[]);
+    for id in [257, id(b'z'), 257] {
+        assert!(st.is_waiting() && !st.is_over());
+        st.accept(id, &vocab[id as usize]);
+    }
+    assert!(st.is_waiting());
+    st.accept(id(b'h'), b"h");
+    assert!(!st.is_waiting() && !st.is_dead());
+    let mask = st.allowed_tokens(&vocab, |_| false);
+    assert_eq!(mask.iter().filter(|x| **x).count(), 1);
+    assert!(mask[id(b'x') as usize]);
+    st.accept(id(b'x'), b"x");
+    st.accept(id(b'7'), b"7");
+    assert!(st.is_over());
+    // What the token of the trigger brings and the grammar does not take.
+    let mut st = start("root ::= \"hh\"", &["h"], &[]);
+    st.accept(256, b"he");
+    assert!(!st.is_waiting() && st.is_dead());
+    // A token, and not its characters.
+    let mut st = start("root ::= <[256]> \"!\"", &[], &[256]);
+    for id in [id(b'h'), id(b'e'), 257] {
+        st.accept(id, &vocab[id as usize]);
+        assert!(st.is_waiting());
+    }
+    st.accept(256, b"he");
+    assert!(!st.is_waiting() && st.allowed_tokens(&vocab, |_| false)[id(b'!') as usize]);
+    let lazy = |words: &[String], tokens: &[u32]| Grammar::json_object().lazy(&tokenizer, words, tokens);
+    assert!(lazy(&[], &[]).is_err() && lazy(&[String::new()], &[]).is_err());
+    assert!(lazy(&[], &[258]).is_err() && lazy(&[], &[99_999]).is_err());
+}

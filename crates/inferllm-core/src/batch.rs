@@ -658,7 +658,7 @@ impl<'a> Batch<'a> {
             // After the token that was there, and after each guess while they are right.
             for (row, guess) in rows.by_ref().take(count).collect::<Vec<_>>().into_iter().zip(0..) {
                 let job = slot.job.as_mut().expect("it has run");
-                let mask = job.grammar.as_mut().map(|st| {
+                let mask = job.grammar.as_mut().filter(|st| !st.is_waiting()).map(|st| {
                     let vocab = self.vocab.as_ref().expect("built above");
                     st.allowed_tokens(vocab, |id| !job.ignore_end && self.tokenizer.is_end(id))
                 });

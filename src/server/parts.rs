@@ -465,8 +465,8 @@ impl Server<'_> {
     pub(super) fn parts<'a>(&self, ask: &'a Ask, one: bool) -> Parts<'a> {
         let prompt = &ask.prompts[0];
         let tail = self.tokenizer.decode(&prompt[prompt.len().saturating_sub(8)..], true);
-        // A grammar does not let the model go on thinking.
-        let open = ask.grammar.is_none() && tail.trim_end().ends_with("<think>");
+        // A grammar does not let the model go on thinking, unless it waits.
+        let open = ask.grammar.as_ref().is_none_or(Grammar::is_lazy) && tail.trim_end().ends_with("<think>");
         let tools = (ask.tool_choice != ToolChoice::None).then_some((&ask.tools[..], one));
         Parts::new(open, tools, matches!(ask.tool_choice, ToolChoice::Required | ToolChoice::Named(_)), ask.stream)
     }

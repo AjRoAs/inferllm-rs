@@ -322,6 +322,7 @@ impl Server<'_> {
         }
         let drawn = flag(given("post_sampling_probs"), "post_sampling_probs")?;
         let grammar = parse_grammar(body, self.tokenizer)?;
+        let shown = preserved(body, self.tokenizer)?;
         let fields = match given("response_fields") {
             None => Some(Vec::new()),
             Some(v) => v.as_array().and_then(|all| all.iter().map(|f| f.as_str().map(str::to_string)).collect()),
@@ -369,7 +370,7 @@ impl Server<'_> {
         stops.retain(|s| !s.is_empty());
         let stream = flag(given("stream"), "stream")?;
         let timings = flag(given("timings_per_token"), "timings_per_token")?;
-        let settings = json!({
+        let mut settings = json!({
             "seed": seed, "temperature": temperature,
             "dynatemp_range": sampler.dynatemp_range, "dynatemp_exponent": sampler.dynatemp_exponent,
             "top_k": top_k, "top_p": top_p, "min_p": min_p, "top_n_sigma": sampler.top_n_sigma,
@@ -387,6 +388,9 @@ impl Server<'_> {
             "samplers": chain, "timings_per_token": timings, "post_sampling_probs": drawn,
             "lora": strengths.iter().enumerate().map(|(id, scale)| json!({"id": id, "scale": scale})).collect::<Json>(),
         });
+        settings["grammar_lazy"] = flag(given("grammar_lazy"), "grammar_lazy")?.into();
+        settings["grammar_triggers"] = given("grammar_triggers").cloned().unwrap_or_else(|| json!([]));
+        settings["preserved_tokens"] = json!(shown);
         Ok(Native {
             ask: Ask {
                 mark: None,
@@ -408,6 +412,7 @@ impl Server<'_> {
                 strengths,
                 limits,
                 echoes: Vec::new(),
+                shown,
             },
             silent: max == 0,
             tokens: stream || flag(given("return_tokens"), "return_tokens")?,
@@ -654,9 +659,6 @@ pub(super) fn tune(body: &Map<String, Json>, sampler: &mut Sampler, context: usi
         Some(wanted) if wanted.as_array().is_none_or(|all| !all.is_empty()) => strengths(face, wanted)?,
         _ => face.strengths(),
     };
-    if flag(given("grammar_lazy"), "grammar_lazy")? {
-        return bad("grammar_lazy is not supported");
-    }
     let time = whole(body, &["t_max_predict_ms"], -1, i64::MIN)?;
     let limits = Limits {
         time: u64::try_from(time).ok().filter(|&ms| ms > 0).map(Duration::from_millis),

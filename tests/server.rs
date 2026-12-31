@@ -1120,6 +1120,11 @@ fn completions_of_llama() {
         json!({"typical_p": "x"}),
         json!({"dry_sequence_breakers": "x"}),
         json!({"samplers": ["infill"]}),
+        json!({"grammar": "root ::= \"a\"", "grammar_lazy": true}),
+        json!({"grammar": "root ::= \"a\"", "grammar_lazy": true, "grammar_triggers": []}),
+        json!({"grammar": "root ::= \"a\"", "grammar_lazy": true, "grammar_triggers": [{"type": 1, "value": "a"}]}),
+        json!({"grammar": "root ::= \"a\"", "grammar_lazy": true, "grammar_triggers": [{"type": 2, "value": "a+"}]}),
+        json!({"preserved_tokens": "a"}),
         json!({"lora": [{"id": 0, "scale": 1.0}]}),
         json!({"n_predict": -2}),
         json!({"repeat_penalty": 0}),
@@ -1326,6 +1331,36 @@ fn probabilities_after_the_steps() {
     for one in ask(json!({"temperature": 0})) {
         assert_eq!((&one["prob"], one["top_probs"].as_array().unwrap().len()), (&json!(1.0), 1));
     }
+}
+
+#[test]
+fn lazy_grammar() {
+    let (address, want) = start_with("lazy", 2, None, json!({"temperature": 0, "max_tokens": 12}));
+    let free = want("hello", 12);
+    // The trigger is a letter that the model writes by itself after others.
+    let (prompt, ids, at) = (b'a'..=b'z').find_map(|c| {
+        let prompt = char::from(c).to_string();
+        let said = post(address, "/completion", json!({"prompt": prompt, "n_predict": 12, "return_tokens": true})).json();
+        let ids = said["tokens"].as_array().unwrap().clone();
+        let letter = |id: &Json| {
+            let text = post(address, "/detokenize", json!({"tokens": [id]})).json()["content"].clone();
+            text.as_str().unwrap().bytes().all(|b| b.is_ascii_graphic())
+        };
+        let at = (1..ids.len()).find(|&i| !ids[..i].contains(&ids[i]) && letter(&ids[i]))?;
+        Some((prompt, ids, at))
+    }).unwrap();
+    for path in ["/completion", "/v1/completions"] {
+        let body = json!({"prompt": prompt, "n_predict": 12, "grammar": format!("root ::= <[{}]> \" done\"", ids[at]),
+            "grammar_lazy": true, "grammar_triggers": [{"type": 0, "value": "", "token": ids[at]}]});
+        let said = post(address, path, body).json();
+        let text = if path == "/completion" { &said["content"] } else { &said["choices"][0]["text"] };
+        let before = post(address, "/v1/completions", json!({"prompt": prompt, "max_tokens": at + 1})).json()["choices"][0]["text"].clone();
+        assert_eq!(*text, format!("{}{}", before.as_str().unwrap(), " done"), "{said}");
+    }
+    // Without it, the text is free.
+    let never = json!({"prompt": "hello", "grammar": "root ::= \"zzzzzz\"", "grammar_lazy": true,
+        "grammar_triggers": [{"type": 1, "value": "zzzzzz"}]});
+    assert_eq!(post(address, "/v1/completions", never).json()["choices"][0]["text"], free);
 }
 
 #[test]

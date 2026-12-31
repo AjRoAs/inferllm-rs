@@ -177,6 +177,26 @@ type Rule = Vec<Alt>;
 #[derive(Clone, Debug)]
 pub struct Grammar {
     shape: Arc<Shape>,
+    lazy: Option<Arc<Lazy>>,
+    /// The text of the tokens of control that also count as their characters.
+    shown: Arc<BTreeMap<u32, Vec<u8>>>,
+}
+
+/// What the text has to have before the grammar counts: see [`Grammar::lazy`].
+#[derive(Debug)]
+struct Lazy {
+    words: Vec<Vec<u8>>,
+    tokens: Vec<u32>,
+    /// The text of all the tokens of control.
+    control: BTreeMap<u32, Vec<u8>>,
+}
+
+/// The end of a text without a trigger, where one can have started.
+#[derive(Clone, Debug, Default)]
+struct Waiting {
+    text: Vec<u8>,
+    /// Each token and where it starts.
+    tokens: Vec<(u32, usize)>,
 }
 
 /// The rules, and what is known of them before any text.
@@ -321,6 +341,8 @@ pub struct GrammarState {
     /// Bytes in `states`, more or less.
     kept: usize,
     now: usize,
+    /// Until there is a trigger.
+    waiting: Option<Waiting>,
 }
 
 #[derive(Clone, Debug)]
@@ -335,6 +357,8 @@ struct State {
 
 /// Why a text ends when what it has can neither go on nor finish.
 const NO_TOKEN: &str = "grammar: no token of the model can come next";
+
+const NOT_AFTER: &str = "grammar: the model wrote a trigger with something that the grammar does not take";
 
 const TOO_AMBIGUOUS: &str = "grammar: too ambiguous: the same text can be read in too many ways";
 
@@ -502,6 +526,40 @@ impl Grammar {
         Ok(self)
     }
 
+    /// The same, but any text is good until one of `words` or of `tokens` comes. The grammar counts from the start of
+    /// it on, so its rules have to take it too.
+    pub fn lazy(mut self, tokenizer: &Tokenizer, words: &[String], tokens: &[u32]) -> Result<Grammar> {
+        if words.is_empty() && tokens.is_empty() {
+            return Err(err("it waits for a trigger and there is none"));
+        }
+        if words.iter().any(String::is_empty) {
+            return Err(err("an empty trigger"));
+        }
+        let count = tokenizer.vocab_size() as u32;
+        if let Some(id) = tokens.iter().find(|&&id| id >= count || tokenizer.is_end(id)) {
+            return Err(err(format!("the token {id} cannot be a trigger: the model does not have it, or it ends the text")));
+        }
+        let control = |id| Some((id, tokenizer.bytes(id, true))).filter(|x| !x.1.is_empty() && tokenizer.bytes(id, false).is_empty());
+        self.lazy = Some(Arc::new(Lazy {
+            words: words.iter().map(|w| w.clone().into_bytes()).collect(),
+            tokens: tokens.to_vec(),
+            control: (0..count).filter_map(control).collect(),
+        }));
+        Ok(self)
+    }
+
+    /// Whether it waits for a trigger.
+    pub fn is_lazy(&self) -> bool {
+        self.lazy.is_some()
+    }
+
+    /// The same, where the characters of the rules can also be those of these tokens, if they are of control.
+    pub fn showing(mut self, tokenizer: &Tokenizer, tokens: &[u32]) -> Grammar {
+        let control = tokens.iter().filter(|&&id| tokenizer.bytes(id, false).is_empty());
+        self.shown = Arc::new(control.map(|&id| (id, tokenizer.bytes(id, true))).collect());
+        self
+    }
+
     /// Initial state at the beginning of generation.
     pub fn state(&self) -> GrammarState {
         let mut state = GrammarState {
@@ -512,6 +570,7 @@ impl Grammar {
             lost: false,
             kept: 0,
             now: 0,
+            waiting: self.lazy.as_ref().map(|_| Waiting::default()),
         };
         state.keep(NONE);
         let first = (0..self.shape.rules[0].len()).map(|alt| (Pos { rule: 0, alt, elem: 0 }, DONE)).collect();
@@ -522,6 +581,11 @@ impl Grammar {
 }
 
 impl GrammarState {
+    /// Whether no trigger has come, and any token can: see [`Grammar::lazy`].
+    pub fn is_waiting(&self) -> bool {
+        self.waiting.is_some()
+    }
+
     /// Whether the current prefix is a complete, valid sentence of the grammar.
     pub fn can_finish(&self) -> bool {
         self.stacks.nodes[self.states[self.now].stacks].done
@@ -534,12 +598,16 @@ impl GrammarState {
 
     /// Whether the text is complete and nothing can follow it.
     pub fn is_over(&self) -> bool {
-        self.can_finish() && self.stacks.nodes[self.states[self.now].stacks].tops.is_empty()
+        !self.is_waiting() && self.can_finish() && self.stacks.nodes[self.states[self.now].stacks].tops.is_empty()
     }
 
     /// Why no token can come next, when [`Self::allowed_tokens`] has none.
     pub(crate) fn stuck(&self) -> &'static str {
-        if self.lost { TOO_AMBIGUOUS } else { NO_TOKEN }
+        match self.grammar.lazy {
+            _ if self.lost => TOO_AMBIGUOUS,
+            Some(_) if self.is_dead() => NOT_AFTER,
+            _ => NO_TOKEN,
+        }
     }
 
     /// Bitset of every byte accepted as the next byte. A whole token can be accepted by its number too.
@@ -549,6 +617,36 @@ impl GrammarState {
 
     /// Advances the state by a token, which stands for `bytes`.
     pub fn accept(&mut self, id: u32, bytes: &[u8]) {
+        let (lazy, shown) = (self.grammar.lazy.clone(), self.grammar.shown.clone());
+        let Some((lazy, mut had)) = lazy.zip(self.waiting.take()) else {
+            return self.read(id, shown.get(&id).map_or(bytes, Vec::as_slice));
+        };
+        let bytes = lazy.control.get(&id).map_or(bytes, Vec::as_slice);
+        if lazy.tokens.contains(&id) {
+            return self.read(id, bytes);
+        }
+        had.tokens.push((id, had.text.len()));
+        had.text.extend_from_slice(bytes);
+        let found = |word: &Vec<u8>| had.text.windows(word.len()).position(|w| w == word);
+        if let Some(start) = lazy.words.iter().find_map(found) {
+            let ends = had.tokens.iter().skip(1).map(|x| x.1).chain([had.text.len()]);
+            for (&(id, from), to) in had.tokens.iter().zip(ends).filter(|x| x.1 > start) {
+                self.read(id, &had.text[from.max(start)..to]);
+            }
+            return;
+        }
+        // Only the start of a word can be of use.
+        let longest = lazy.words.iter().map(Vec::len).max().unwrap_or(1);
+        let old = (had.text.len() + 1).saturating_sub(longest);
+        let gone = had.tokens.partition_point(|x| x.1 <= old).saturating_sub(1);
+        let from = had.tokens[gone].1;
+        had.tokens.drain(..gone);
+        had.tokens.iter_mut().for_each(|x| x.1 -= from);
+        had.text.drain(..from);
+        self.waiting = Some(had);
+    }
+
+    fn read(&mut self, id: u32, bytes: &[u8]) {
         let shape = self.grammar.shape.clone();
         let mut to = if bytes.is_empty() || within(&shape.tokens.named, id) { 0 } else { self.now };
         for &b in bytes {
@@ -602,12 +700,12 @@ impl GrammarState {
         }
     }
 
-    /// Which tokens can come next. End tokens can iff [`Self::can_finish`]. Call it always with the
+    /// Which tokens can come next. End tokens can iff [`Self::can_finish`]. Not for while it [waits](Self::is_waiting). Call it always with the
     /// same vocabulary: the masks are kept. None can if it is not possible to know: see [`Self::stuck`].
     pub fn allowed_tokens(&mut self, vocab: &[Vec<u8>], is_end: impl Fn(u32) -> bool) -> &[bool] {
         if self.states[self.now].mask.is_none() {
             let finish = self.can_finish();
-            let shape = self.grammar.shape.clone();
+            let (shape, shown) = (self.grammar.shape.clone(), self.grammar.shown.clone());
             let whole = self.whole();
             let mut by_id = vec![false; if whole.is_empty() { 0 } else { vocab.len() }];
             for left in 0..=TAIL {
@@ -628,6 +726,7 @@ impl GrammarState {
                 } else if within(&shape.tokens.named, id) {
                     false
                 } else {
+                    let bytes = shown.get(&id).unwrap_or(bytes);
                     let mut at = if bytes.is_empty() { 0 } else { self.now };
                     for &b in bytes {
                         at = self.step(at, b);
@@ -806,7 +905,7 @@ impl Builder {
 
     fn finish(mut self) -> Grammar {
         self.tokens.named = joined(self.tokens.named);
-        Grammar { shape: Arc::new(Shape::new(self.rules, self.tokens)) }
+        Grammar { shape: Arc::new(Shape::new(self.rules, self.tokens)), lazy: None, shown: Arc::default() }
     }
 
     fn literal(&self, s: &str) -> Alt {

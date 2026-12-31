@@ -356,6 +356,8 @@ struct Ask {
     limits: Limits,
     /// What goes before the text of each prompt: the prompt itself, if it is asked for.
     echoes: Vec<String>,
+    /// The tokens of control that are part of the text.
+    shown: Vec<u32>,
 }
 
 /// When a text ends besides its tokens and its stops, as in llama.cpp. For who completes code.
@@ -371,6 +373,7 @@ struct Limits {
 struct Choice {
     stream: TextStream,
     limits: Limits,
+    shown: Vec<u32>,
     /// The blanks so far in a line that has nothing else.
     blanks: Option<usize>,
     text: String,
@@ -436,7 +439,7 @@ impl Choice {
                 self.ids.push(id);
                 let now = Instant::now();
                 self.written = Some((self.written.map_or(now, |(first, _)| first), now));
-                let added = self.stream.push(&tokenizer.bytes(id, false));
+                let added = self.stream.push(&tokenizer.bytes(id, self.shown.contains(&id)));
                 if let Some(lp) = self.pending_lp.take()
                     && (!self.stream.stopped() || !added.is_empty())
                 {
@@ -1033,6 +1036,7 @@ impl Server<'_> {
             mark,
             limits: tuned.limits,
             echoes,
+            shown: preserved(body, self.tokenizer)?,
         })
     }
 
@@ -1216,6 +1220,7 @@ impl Server<'_> {
                 choices.0.push(Choice {
                     stream: TextStream::new(ask.stops.clone()),
                     limits: ask.limits,
+                    shown: ask.shown.clone(),
                     blanks: None,
                     text: echo.clone(),
                     cached: 0,
@@ -1603,8 +1608,52 @@ fn parse_grammar(body: &Map<String, Json>, tokenizer: &Tokenizer) -> Result<Opti
     let one = all.next();
     match all.next() {
         Some(_) => bad("grammar, json_schema, response_format and structured_outputs cannot go together"),
-        None => Ok(one),
+        None => one.map(|grammar| triggered(grammar, body, tokenizer)).transpose(),
     }
+}
+
+/// llama.cpp's `preserved_tokens`: texts, of which those that are one token count. If it is of control, it is part of
+/// the answer.
+fn preserved(body: &Map<String, Json>, tokenizer: &Tokenizer) -> Result<Vec<u32>, Refusal> {
+    let texts = match body.get("preserved_tokens") {
+        None | Some(Json::Null) => return Ok(Vec::new()),
+        Some(v) => v.as_array().and_then(|all| all.iter().map(Json::as_str).collect::<Option<Vec<_>>>()),
+    };
+    let Some(texts) = texts else { return bad("preserved_tokens must be a list of texts") };
+    let one = |text: &str| match tokenizer.encode_raw(text, true)[..] {
+        [id] => Some(id),
+        _ => None,
+    };
+    Ok(texts.into_iter().filter_map(one).collect())
+}
+
+/// The grammar as it waits with `grammar_lazy` for one of `grammar_triggers`, llama.cpp's options.
+fn triggered(grammar: Grammar, body: &Map<String, Json>, tokenizer: &Tokenizer) -> Result<Grammar, Refusal> {
+    let shown = preserved(body, tokenizer)?;
+    let grammar = grammar.showing(tokenizer, &shown);
+    if !flag(body.get("grammar_lazy"), "grammar_lazy")? {
+        return Ok(grammar);
+    }
+    let Some(triggers) = body.get("grammar_triggers").and_then(Json::as_array) else {
+        return bad("grammar_lazy needs grammar_triggers, a list");
+    };
+    let (mut words, mut tokens) = (Vec::new(), Vec::new());
+    for trigger in triggers {
+        match (trigger["type"].as_u64(), trigger["value"].as_str(), trigger["token"].as_u64()) {
+            (Some(0), _, Some(id)) => tokens.push(u32::try_from(id).unwrap_or(u32::MAX)),
+            (Some(1), Some(word), _) => match tokenizer.encode_raw(word, true)[..] {
+                // As in llama.cpp, because it may be of control and not be seen.
+                [id] if !shown.contains(&id) => {
+                    return bad(format!("the trigger {word:?} is one token: put it in preserved_tokens too"));
+                }
+                [id] => tokens.push(id),
+                _ => words.push(word.to_string()),
+            },
+            (Some(2 | 3), ..) => return bad("grammar_triggers of types 2 and 3, regular expressions, are not supported"),
+            _ => return bad("each of grammar_triggers must be {\"type\": 0, \"token\": number} or {\"type\": 1, \"value\": text}"),
+        }
+    }
+    grammar.lazy(tokenizer, &words, &tokens).map_err(|e| Refusal(400, e.to_string(), None))
 }
 
 /// vLLM's option: `structured_outputs` with one of `choice`, `regex`, `json`, `grammar` and `json_object`.

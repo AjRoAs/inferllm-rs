@@ -149,7 +149,7 @@ Valen en las tres rutas de texto y en `/infill`, salvo lo que diga la columna. U
 
 Solo una de `grammar`, `json_schema`, `response_format` y `structured_outputs`. En las rutas de OpenAI, `presence_penalty` y `frequency_penalty` ven solo la respuesta, salvo que se dé `repeat_penalty` o `repeat_last_n`: entonces ven los últimos tokens, prompt incluido, como en llama.cpp.
 
-**Son un error si se activan**, y se aceptan con el valor que las apaga: `adaptive_target`, `reasoning_budget_tokens` y `grammar_lazy`. `post_sampling_probs` solo vale en `/completion` e `/infill`.
+**Son un error si se activan**, y se aceptan con el valor que las apaga: `adaptive_target` y `reasoning_budget_tokens`. `post_sampling_probs` solo vale en `/completion` e `/infill`.
 
 ### Listas de opciones y expresiones regulares
 
@@ -190,6 +190,28 @@ root ::= <think> (!</think>){1,200} </think> "\n\n" ("sí" | "no")
 - **Un token nombrado ya no vale como caracteres** en esa gramática: `.*` no admite `</think>` si la gramática lo nombra.
 - **Un token que acaba el texto**, como `<|im_end|>`, es un error: la gramática acaba donde acaban sus reglas.
 - **Un carácter partido en varios tokens** se completa siempre antes de seguir.
+
+### Gramáticas que esperan
+
+Con `grammar_lazy`, el texto es libre hasta que aparece un disparador. Desde el principio de él cuenta la gramática, así que sus reglas también tienen que admitirlo. Por ejemplo, pensar sin límites y contestar con una palabra:
+
+```json
+{"grammar": "root ::= </think> \"\\n\\n\" (\"sí\" | \"no\")",
+ "grammar_lazy": true,
+ "grammar_triggers": [{"type": 1, "value": "</think>"}],
+ "preserved_tokens": ["</think>"]}
+```
+
+| `type` | Dispara |
+|---|---|
+| 0 | El token de número `token` |
+| 1 | El texto `value`, aunque empiece o acabe dentro de un token. Si es un solo token, tiene que estar también en `preserved_tokens`, y entonces solo dispara ese token |
+| 2 y 3 | Expresiones regulares: son un error |
+
+- **`preserved_tokens`** hace además que los tokens de control de la lista salgan en la respuesta y valgan como caracteres en la gramática.
+- **Si el disparador no aparece, el texto es libre** hasta el final.
+- **Vale con cualquier gramática o esquema** de la petición, en todas las rutas. En `/v1/chat/completions`, llama.cpp ignora estos tres campos.
+- **También dispara mientras el modelo piensa.**
 
 **Se ignoran**, porque no cambian el texto o no hay nada que hacer: `cache_prompt` (la caché se reutiliza siempre), `id_slot`, `n_keep`, `n_cache_reuse`, `return_progress` y `sse_ping_interval`.
 
