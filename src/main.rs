@@ -444,12 +444,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !COMMANDS.contains(&args.command.as_str()) {
         return Err(USAGE.into());
     }
+    if args.llama {
+        args.variables(std::env::vars_os())?;
+    }
     let from_hub = args.get("-hf").map(str::to_string);
     if from_hub.is_some() && args.has("-m") {
         return Err("-m and -hf cannot go together".into());
     }
-    if from_hub.is_none() && (args.has("-hff") || args.has("--offline")) {
-        return Err("-hff and --offline are for the model of -hf".into());
+    if from_hub.is_none() && ["-hff", "-hft", "--offline"].iter().any(|name| args.has(name)) {
+        return Err("-hff, -hft and --offline are for the model of -hf".into());
     }
     if let Some(threads) = args.number::<i64>("-t")?.filter(|&n| n > 0) {
         // SAFETY: nothing has started another thread yet. The pool of forja reads it when it starts.
@@ -457,7 +460,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut setup = Setup::from_args(&mut args.setup(|| forja::Device::best().id())?)?;
     if let Some(name) = from_hub {
-        let path = server::from_hub(&name, args.get("-hff"), args.has("--offline"))?;
+        let path = {
+            let token = args.get("-hft").map(str::to_string).or_else(|| std::env::var("HF_TOKEN").ok());
+            server::from_hub(&name, args.get("-hff"), token.as_deref(), args.has("--offline"))?
+        };
         args.set_model(path.into_os_string().into_string().map_err(|path| format!("{path:?} is not UTF-8"))?);
     }
     let command = args.command.as_str();

@@ -245,8 +245,11 @@ fn a_model_by_the_name_of_its_repository() {
     std::fs::write(site.0.join("list"), list.to_string()).unwrap();
     // Writes what it is asked for, and goes on with what there is as `--continue-at -`.
     let script = r#"#!/bin/sh
-for a; do last=$a; [ "$before" = --output ] && out=$a; before=$a; done
+for a; do case $a in https://*) last=$a ;; esac; [ "$before" = --output ] && out=$a; before=$a; done
 echo "$last" >> "$SITE/asked"
+case " $* " in *" --config - "*) sent=$(cat) ;; esac
+[ -e "$SITE/closed" ] && [ "$sent" != 'header = "Authorization: Bearer hf_good"' ] &&
+    { echo "curl: (22) The requested URL returned error: 401" >&2; exit 22; }
 [ -e "$SITE/down" ] && { echo "curl: (6) Could not resolve host" >&2; exit 6; }
 case $last in
 https://huggingface.co/api/models/own/small-GGUF/tree/main*) cat "$SITE/list" ;;
@@ -261,9 +264,11 @@ esac
 "#;
     std::fs::write(site.0.join("curl"), script).unwrap();
     std::fs::set_permissions(site.0.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let token = std::cell::Cell::new(None);
     let run = |model: &[&str]| {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_inferllm-rs"));
         command.args(["tokenize", "-p", "hello"]).args(model).env("INFERLLM_CACHE", &cache.0).env("SITE", &site.0);
+        command.env_remove("HF_TOKEN").envs(token.get().map(|token| ("HF_TOKEN", token)));
         let path = format!("{}:{}", site.0.display(), std::env::var("PATH").unwrap());
         let out = command.env("PATH", path).output().unwrap();
         let asked = std::fs::read_to_string(site.0.join("asked")).unwrap_or_default().lines().count();
@@ -274,6 +279,18 @@ esac
     let want = run(&["-m", file.to_str().unwrap()]);
     assert!(want.0 && want.3 == 0, "{}", want.2);
     assert!(!run(&["-hf", "own/small-GGUF", "--offline"]).0);
+    // One that asks for permission.
+    std::fs::write(site.0.join("closed"), "").unwrap();
+    assert!(run(&["-hf", "own/small-GGUF"]).2.contains("HF_TOKEN"));
+    for (wrong, why) in [("hf_bad", "the token is not valid"), ("a\"\nurl=x", "characters that no token has")] {
+        token.set(Some(wrong));
+        let said = run(&["-hf", "own/small-GGUF"]).2;
+        assert!(said.contains(why) && !said.contains(wrong), "{said}");
+    }
+    let given = run(&["-hf", "own/small-GGUF", "-hft", "hf_good"]);
+    assert_eq!((given.0, &given.1, given.3), (true, &want.1, 3), "{}", given.2);
+    std::fs::remove_dir_all(&cache.0).unwrap();
+    token.set(Some("hf_good"));
     // Some of it came before.
     let folder = cache.0.join("own--small-GGUF/Q8");
     std::fs::create_dir_all(&folder).unwrap();
@@ -284,6 +301,8 @@ esac
     assert_eq!((first.0, &first.1, first.3), (true, &want.1, 3), "{}", first.2);
     assert!(!part.exists());
     assert_eq!(std::fs::read(folder.join("small-Q8_0.gguf")).unwrap(), std::fs::read(&file).unwrap());
+    std::fs::remove_file(site.0.join("closed")).unwrap();
+    token.set(None);
     let again = run(&["-hf", "https://huggingface.co/own/small-GGUF:q8_0"]);
     assert_eq!((again.0, &again.1, again.3), (true, &want.1, 1), "{}", again.2);
     for (model, why) in [

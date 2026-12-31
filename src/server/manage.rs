@@ -16,7 +16,7 @@ use forja::io::gguf::Value;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::MutexGuard;
 
 mod hub;
@@ -362,15 +362,30 @@ fn gateway(why: String) -> Refusal {
     Refusal(502, why, None)
 }
 
+/// Starts `curl` with the token of a user of the site, if there is one. It goes through its input: every user of the
+/// machine sees the command line. `curl` does not give it to the other sites where this one sends it.
+fn start(curl: &mut Command, token: Option<&str>) -> Result<Child, String> {
+    let Some(token) = token else {
+        return curl.spawn().map_err(no_curl);
+    };
+    let mut child = curl.args(["--config", "-"]).stdin(Stdio::piped()).spawn().map_err(no_curl)?;
+    // One that ends without reading says why by itself.
+    let _ = child.stdin.take().map(|mut to| io::Write::write_fmt(&mut to, format_args!( "header = \"Authorization: Bearer {token}\"\n")));
+    Ok(child)
+}
+
 /// What the site answers, after its headers if `more` asks for them.
-fn fetch(address: &str, more: &[&str]) -> Result<Vec<u8>, Refusal> {
-    let out = curl().args(["--max-time", "30", "--max-filesize", "16M"]).args(more).arg(address).output();
-    let out = out.map_err(|e| gateway(no_curl(e)))?;
+fn fetch(address: &str, more: &[&str], token: Option<&str>) -> Result<Vec<u8>, Refusal> {
+    let mut curl = curl();
+    curl.args(["--max-time", "30", "--max-filesize", "16M"]).args(more).arg(address);
+    let out = start(&mut curl, token).and_then(|child| child.wait_with_output().map_err(no_curl)).map_err(gateway)?;
     if !out.status.success() {
         let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let more = match why.rsplit(' ').next() {
             Some("429") => " (too many requests: wait some minutes)",
-            Some("401" | "403") => " (repositories that ask for permission are not supported)",
+            Some("401") if token.is_some() => " (there is no such repository, or the token is not valid)",
+            Some("403") if token.is_some() => " (accept the conditions of the repository in its page first)",
+            Some("401" | "403") => " (there is no such repository, or it asks for permission: see HF_TOKEN in docs/CLI.md)",
             _ => "",
         };
         return Err(gateway(why + more));
@@ -419,7 +434,7 @@ impl Search {
     }
 
     fn run(&self) -> Result<Json, Refusal> {
-        let answer = fetch(&self.address(), &["--dump-header", "-"])?;
+        let answer = fetch(&self.address(), &["--dump-header", "-"], None)?;
         // JSON has no bare line ends inside, so the last empty line is the end of the headers.
         let end = answer.windows(4).rposition(|w| w == b"\r\n\r\n").map_or(0, |at| at + 4);
         let (headers, body) = answer.split_at(end);
@@ -541,8 +556,8 @@ fn look_inside(start: &[u8], cache: DType) -> (Option<usize>, Option<String>) {
 }
 
 /// The GGUF files of a repository, those in parts together, with the size of each part.
-fn remote_files(repo: &str) -> Result<Vec<Whole>, Refusal> {
-    let answer = fetch(&format!("{SITE}/api/models/{repo}/tree/main?recursive=true"), &[]);
+fn remote_files(repo: &str, token: Option<&str>) -> Result<Vec<Whole>, Refusal> {
+    let answer = fetch(&format!("{SITE}/api/models/{repo}/tree/main?recursive=true"), &[], token);
     let answer = answer.map_err(|e| gateway(format!("{repo}: {}", e.1)))?;
     let all: Vec<Json> = serde_json::from_slice(&answer).map_err(|e| gateway(format!("{repo}: {e}")))?;
     let file = |f: &Json| {
@@ -559,6 +574,8 @@ pub(super) struct Download {
     /// Those of the repository, with their sizes.
     parts: Parts,
     dir: PathBuf,
+    /// Of a user of the site, for the repositories that ask for permission.
+    token: Option<String>,
     stop: AtomicBool,
     /// Why it stopped.
     error: Mutex<Option<String>>,
@@ -597,7 +614,7 @@ impl Download {
                 let address = format!("{SITE}/{}/resolve/main/{file}", self.repo);
                 let mut curl = curl();
                 curl.args(["--retry", "5", "--speed-limit", "1", "--speed-time", "60", "--continue-at", "-"]);
-                let mut child = curl.arg("--output").arg(&part).arg(address).spawn().map_err(no_curl)?;
+                let mut child = start(curl.arg("--output").arg(&part).arg(address), self.token.as_deref())?;
                 let status = loop {
                     if self.stop.load(Relaxed) {
                         let _ = child.kill();
@@ -836,7 +853,7 @@ impl Host<'_> {
             }
             "/models/files" => {
                 let repo = repository(&text("repo")?.unwrap_or_default())?;
-                let files = remote_files(&repo)?;
+                let files = remote_files(&repo, None)?;
                 let one = |(file, parts): &Whole| {
                     let size: u64 = parts.iter().map(|(_, size)| size).sum();
                     json!({"file": file, "size": size, "parts": parts.len()})
@@ -845,7 +862,7 @@ impl Host<'_> {
                 let first = files.iter().map(|(file, _)| file).find(|file| !local(file).to_lowercase().contains("mmproj"));
                 let cache = self.options.cache.unwrap_or(DType::F32);
                 let range = format!("0-{}", HEADER - 1);
-                let start = first.map(|file| fetch(&format!("{SITE}/{repo}/resolve/main/{file}"), &["--range", &range]));
+                let start = first.map(|file| fetch(&format!("{SITE}/{repo}/resolve/main/{file}"), &["--range", &range], None));
                 // Without it, only the size of the context is not known.
                 let start = start.and_then(Result::ok).unwrap_or_default();
                 let (each, problem) = look_inside(&start, cache);
@@ -855,7 +872,7 @@ impl Host<'_> {
                 let dir = self.directory()?.to_path_buf();
                 let repo = repository(&text("repo")?.unwrap_or_default())?;
                 let file = text("file")?.unwrap_or_default();
-                let Some((_, parts)) = remote_files(&repo)?.into_iter().find(|(name, _)| *name == file) else {
+                let Some((_, parts)) = remote_files(&repo, None)?.into_iter().find(|(name, _)| *name == file) else {
                     return Err(Refusal(404, format!("{repo} has no GGUF file {file:?}"), None));
                 };
                 self.download(repo, parts, dir)?;
@@ -969,7 +986,7 @@ impl Host<'_> {
             return conflict(format!("{MAX_DOWNLOADS} downloads at once are the most"));
         }
         let id = self.answers.fetch_add(1, Relaxed);
-        let one = Download { id, repo, parts, dir, stop: AtomicBool::new(false), error: Mutex::new(None) };
+        let one = Download { id, repo, parts, dir, token: None, stop: AtomicBool::new(false), error: Mutex::new(None) };
         let one = Arc::new(one);
         all.push(one.clone());
         let list = self.downloads.clone();
@@ -1075,7 +1092,7 @@ mod tests {
     fn unfinished_files_do_not_mix() {
         let part = |repo: &str, file: &str| {
             let (repo, dir) = (repo.into(), PathBuf::from("dir"));
-            let one = Download { id: 0, repo, parts: Vec::new(), dir, stop: AtomicBool::new(false), error: Mutex::new(None) };
+            let one = Download { id: 0, repo, parts: Vec::new(), dir, token: None, stop: AtomicBool::new(false), error: Mutex::new(None) };
             one.places(file)
         };
         let all = [part("a/b", "x.gguf"), part("a/c", "x.gguf"), part("a/b", "d/x.gguf")];

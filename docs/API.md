@@ -105,7 +105,7 @@ Con `--models-autoload`, una petición POST que nombra un modelo de la carpeta l
 
 El directorio se lee sin entrar en subcarpetas, salvo las que tienen un `config.json`, que son modelos de Hugging Face.
 
-- **Descargar usa el `curl` del sistema**, solo por HTTPS desde huggingface.co, hasta 4 a la vez. Comprueba el tamaño y que sea un GGUF, no su hash. Mientras baja se llama `AUTOR--MODELO--ARCHIVO.part`. No hay repositorios que pidan permiso.
+- **Descargar usa el `curl` del sistema**, solo por HTTPS desde huggingface.co, hasta 4 a la vez. Comprueba el tamaño y que sea un GGUF, no su hash. Mientras baja se llama `AUTOR--MODELO--ARCHIVO.part`. No hay repositorios que pidan permiso: `HF_TOKEN` es solo para [`-hf`](CLI.md#modelos-de-hugging-face-por-su-nombre).
 - **Hugging Face limita las peticiones.** Al pasarse, buscar da 502 con `429` en el mensaje: hay que esperar unos minutos.
 - **Los adaptadores LoRA se buscan, se bajan y se borran, pero no se cargan desde aquí:** da 400. Se usan al arrancar, con `-m MODELO --lora ARCHIVO`, y siguen con ese modelo si se vuelve a cargar. Con `kind: "adapter"`, `supported` es siempre `false`. Un repositorio de adaptador puede traer también el modelo ya mezclado; ese sí se carga, si la arquitectura vale.
 - **`parameters` lo dice Hugging Face** de uno de los archivos del repositorio, y a veces es el de visión: un modelo de 35B puede salir como de 27M, también al filtrar con `max_parameters`.

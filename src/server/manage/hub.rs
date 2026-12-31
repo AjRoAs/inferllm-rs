@@ -57,8 +57,9 @@ fn here(dir: &Path, inside: &str, out: &mut Parts) {
 }
 
 /// The path of the model that `OWNER/NAME[:QUANTIZATION]` or its `file` say, which comes from Hugging Face if it is
-/// not here. Without connection, or with `offline`, the one that is here.
-pub fn from_hub(text: &str, file: Option<&str>, offline: bool) -> Result<PathBuf, String> {
+/// not here. Without connection, or with `offline`, the one that is here. `token` is that of a user of the site, for the
+/// repositories that ask for permission.
+pub fn from_hub(text: &str, file: Option<&str>, token: Option<&str>, offline: bool) -> Result<PathBuf, String> {
     // The colon of an address is not that of a quantization.
     let (name, quant) = match text.rsplit_once(':').filter(|(_, quant)| !quant.contains('/')) {
         Some((name, quant)) => (name, Some(quant)),
@@ -66,6 +67,11 @@ pub fn from_hub(text: &str, file: Option<&str>, offline: bool) -> Result<PathBuf
     };
     if quant == Some("") {
         return Err(format!("{text}: there is no quantization after the colon"));
+    }
+    let token = token.map(str::trim).filter(|token| !token.is_empty());
+    // It is written inside quotes for `curl`.
+    if token.is_some_and(|token| !token.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))) {
+        return Err("the token of Hugging Face has characters that no token has".into());
     }
     let repo = repository(name).map_err(|e| e.1)?;
     let dir = folder()?.join(repo.replace('/', "--"));
@@ -81,7 +87,7 @@ pub fn from_hub(text: &str, file: Option<&str>, offline: bool) -> Result<PathBuf
     if offline {
         return cached().ok_or_else(|| format!("{repo}: {wanted} is not in {}", dir.display()));
     }
-    let all = match remote_files(&repo) {
+    let all = match remote_files(&repo, token) {
         Ok(all) => all,
         Err(Refusal(_, why, _)) => {
             let found = cached().ok_or(&why)?;
@@ -105,7 +111,7 @@ pub fn from_hub(text: &str, file: Option<&str>, offline: bool) -> Result<PathBuf
     }
     // Before many gigabytes come for nothing.
     let range = format!("0-{}", HEADER - 1);
-    let start = fetch(&format!("{SITE}/{repo}/resolve/main/{first}"), &["--range", &range]).map_err(|e| e.1)?;
+    let start = fetch(&format!("{SITE}/{repo}/resolve/main/{first}"), &["--range", &range], token).map_err(|e| e.1)?;
     if let Some(why) = look_inside(&start, DType::F32).1 {
         return Err(format!("{first}: {why}"));
     }
@@ -121,6 +127,7 @@ pub fn from_hub(text: &str, file: Option<&str>, offline: bool) -> Result<PathBuf
         repo: repo.clone(),
         parts: parts.clone(),
         dir: inside,
+        token: token.map(str::to_string),
         stop: AtomicBool::new(false),
         error: Mutex::new(None),
     };

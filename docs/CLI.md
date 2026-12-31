@@ -51,8 +51,25 @@ Diferencias que quedan:
 - `-no-cnv` no vale en `cli`: para seguir un texto está `completion`.
 - La caché es `f32`, no `f16`. `-ctk` y `-ctv` tienen que ser iguales.
 - `--chat-template` toma una plantilla de Jinja, no el nombre de una de llama.cpp.
-- No se leen las variables `LLAMA_ARG_*`, solo `LLAMA_API_KEY`.
+- De las variables `LLAMA_ARG_*` se leen [las de lo que hay aquí](#variables).
 - `Vulkan0` no vale como dispositivo: la numeración es otra. Usa los ids de forja, `gpu:0`.
+
+### Variables
+
+`completion`, `cli` y `server` leen las variables de entorno de llama.cpp. Con los nombres de aquí (`generate`, `chat`, `serve`) no se leen.
+
+```sh
+LLAMA_ARG_HF_REPO=Qwen/Qwen3-0.6B-GGUF:Q8_0 LLAMA_ARG_CTX_SIZE=8192 LLAMA_ARG_PORT=8081 inferllm-rs server
+```
+
+- **La línea de comandos va antes** que la variable. Con `-m` no cuentan `LLAMA_ARG_HF_REPO` ni `LLAMA_ARG_HF_FILE`, y al revés. Una vacía no dice nada.
+- **Una que no se admite es un error,** como lo sería su opción. En `cli` y `completion` no cuentan las que solo usa el servidor.
+- **Con un valor:** `MODEL`, `HF_REPO`, `HF_FILE`, `DEVICE`, `N_GPU_LAYERS`, `THREADS`, `CTX_SIZE`, `N_PREDICT`, `N_PARALLEL`, `CACHE_TYPE_K`, `CACHE_TYPE_V`, `CACHE_RAM`, `TEMPERATURE`, `TOP_K`, `TOP_P`, `MIN_P`, `REPEAT_PENALTY`, `PRESENCE_PENALTY`, `FREQUENCY_PENALTY`, `CHAT_TEMPLATE`, `CHAT_TEMPLATE_FILE`, `CHAT_TEMPLATE_KWARGS`, `HOST`, `PORT`, `ALIAS`, `API_KEY_FILE`, `MODELS_DIR`, `MODELS_MAX`, `SPEC_DRAFT_MODEL`, `SPEC_DRAFT_N_MAX` (`DRAFT_MAX`) y `SPEC_DRAFT_P_MIN`. En `cli` y `completion`, también `ROPE_SCALING_TYPE`, `ROPE_SCALE` y `YARN_ORIG_CTX`.
+- **Sí o no** (`1`, `true`, `on`, `enabled` o `0`, `false`, `off`, `disabled`): `OFFLINE`, `MODELS_AUTOLOAD` y `UI`. `LLAMA_ARG_NO_UI`, con cualquier valor, es un no.
+- **`MODELS_AUTOLOAD` sin poner es un no;** en llama.cpp es un sí.
+- **Se aceptan y no hacen nada:** `BATCH`, `UBATCH`, `CACHE_REUSE`, `NUMA`, `LOG_VERBOSITY`, `FLASH_ATTN`, `ENDPOINT_METRICS`, `MMAP`, `MLOCK` y `PERF`; y si piden lo que aquí es siempre así, `JINJA`, `CONT_BATCHING`, `CACHE_PROMPT`, `ENDPOINT_SLOTS` (sí) y `CONTEXT_SHIFT` (no).
+
+Aparte, todas las órdenes leen `HF_TOKEN`, y las del servidor `LLAMA_API_KEY`.
 
 ## Opciones
 
@@ -65,6 +82,7 @@ Entre paréntesis, los otros nombres que valen.
 | `-m` (`--model`) | Archivo GGUF o directorio de Hugging Face |
 | `-hf` (`--hf-repo`, `-hfr`) | En vez de `-m`, un archivo GGUF por el nombre de su repositorio: `AUTOR/MODELO[:CUANTIZACIÓN]`. [Más](#modelos-de-hugging-face-por-su-nombre). No vale en `gptq` ni `awq` |
 | `-hff` (`--hf-file`) | Con `-hf`, un archivo concreto del repositorio |
+| `-hft` (`--hf-token`) | Con `-hf`, el token de Hugging Face. Mejor en `HF_TOKEN`: la línea de comandos la ven otros usuarios de la máquina |
 | `--offline` | Con `-hf`, usa lo ya descargado sin conectarse |
 | `--device` (`-dev`) | `cpu`, `gpu:0`, `cuda:0`, `best`, `auto`, `cuda:0+cpu`, `20@cuda:0+cpu`. También `CUDA0`, `CUDA0,CUDA1`, `ROCm0` y `none` |
 | `-ngl` (`--gpu-layers`, `--n-gpu-layers`) | Capas en la GPU, como en llama.cpp, donde la salida cuenta como una. 0 y 1: todo en la CPU. Más de las que hay: todas y la salida, con la tabla de entrada en la CPU. 99 o más, `all`, `auto` o -1: todo en la GPU. Sin `--device`, en el mejor dispositivo |
@@ -86,7 +104,8 @@ inferllm-rs chat -hf Qwen/Qwen3-0.6B-GGUF:Q8_0
 - **Sin conexión** usa lo que haya, y lo avisa. Con conexión pregunta cada vez por la lista de archivos.
 - **Si el repositorio cambia** sigue con el archivo que hay, y lo avisa: bórralo para tener el nuevo. Solo lo nota si cambia el tamaño.
 - **Antes de bajarlo entero** mira si la arquitectura y el tokenizador están admitidos.
-- **No están** los repositorios que piden permiso, los que no tienen GGUF, `-hft`, `-hfd` ni el `mmproj` de las imágenes.
+- **Los que piden permiso** (Llama, Gemma...): acepta sus condiciones en su página, crea un token de lectura en <https://huggingface.co/settings/tokens> y ponlo en `HF_TOKEN`. Se le pasa a `curl` sin que salga en su línea de comandos. No se lee el que guarda `hf auth login`.
+- **No están** los repositorios que no tienen GGUF, `-hfd` ni el `mmproj` de las imágenes.
 
 ### Adaptadores LoRA
 

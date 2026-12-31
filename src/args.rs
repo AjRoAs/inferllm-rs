@@ -3,6 +3,7 @@
 //! ignoring it would give another text without saying so.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 
 use inferllm_rs::Lora;
 
@@ -45,6 +46,7 @@ const OPTIONS: &[Opt] = &[
     with(&["-m", "--model"], ALL),
     with(&["-hf", "--hf-repo", "-hfr"], HUB),
     with(&["-hff", "--hf-file"], HUB),
+    with(&["-hft", "--hf-token"], HUB),
     flag(&["--offline"], HUB),
     with(&["--device", "-dev"], ALL),
     with(&["-ngl", "--gpu-layers", "--n-gpu-layers"], ALL),
@@ -188,6 +190,75 @@ const COMMANDS: [(&str, &str); 6] = [
     ("llama-server", "serve"),
 ];
 
+/// The variables that llama.cpp reads, after `LLAMA_ARG_`, and their options.
+const VARIABLES: &[(&str, &str)] = &[
+    ("MODEL", "-m"),
+    ("HF_REPO", "-hf"),
+    ("HF_FILE", "-hff"),
+    ("DEVICE", "--device"),
+    ("N_GPU_LAYERS", "-ngl"),
+    ("THREADS", "-t"),
+    ("CTX_SIZE", "-c"),
+    ("N_PREDICT", "-n"),
+    ("N_PARALLEL", "-np"),
+    ("CACHE_TYPE_K", "-ctk"),
+    ("CACHE_TYPE_V", "-ctv"),
+    ("CACHE_RAM", "--cache-ram"),
+    ("TEMPERATURE", "--temp"),
+    ("TOP_K", "--top-k"),
+    ("TOP_P", "--top-p"),
+    ("MIN_P", "--min-p"),
+    ("REPEAT_PENALTY", "--repeat-penalty"),
+    ("PRESENCE_PENALTY", "--presence-penalty"),
+    ("FREQUENCY_PENALTY", "--frequency-penalty"),
+    ("ROPE_SCALING_TYPE", "--rope-scaling"),
+    ("ROPE_SCALE", "--rope-scale"),
+    ("YARN_ORIG_CTX", "--yarn-orig-ctx"),
+    ("CHAT_TEMPLATE", "--chat-template"),
+    ("CHAT_TEMPLATE_FILE", "--chat-template-file"),
+    ("CHAT_TEMPLATE_KWARGS", "--chat-template-kwargs"),
+    ("HOST", "--host"),
+    ("PORT", "--port"),
+    ("ALIAS", "--alias"),
+    ("API_KEY_FILE", "--api-key-file"),
+    ("MODELS_DIR", "--models-dir"),
+    ("MODELS_MAX", "--models-max"),
+    ("SPEC_DRAFT_MODEL", "--model-draft"),
+    ("SPEC_DRAFT_N_MAX", "--draft-max"),
+    ("DRAFT_MAX", "--draft-max"),
+    ("SPEC_DRAFT_P_MIN", "--draft-p-min"),
+    ("BATCH", "-b"),
+    ("UBATCH", "-ub"),
+    ("CACHE_REUSE", "--cache-reuse"),
+    ("NUMA", "--numa"),
+    ("LOG_VERBOSITY", "-lv"),
+];
+
+/// Those that say yes or no, and the option of each answer: "" where it asks for what is done anyway or
+/// does not change the text, None where it cannot be had. `LLAMA_ARG_NO_...` is also a no.
+const SWITCHES: &[(&str, Option<&str>, Option<&str>)] = &[
+    ("OFFLINE", Some("--offline"), Some("")),
+    ("MODELS_AUTOLOAD", Some("--models-autoload"), Some("")),
+    ("UI", Some(""), Some("--no-webui")),
+    ("JINJA", Some(""), None),
+    ("CONT_BATCHING", Some(""), None),
+    ("CACHE_PROMPT", Some(""), None),
+    ("CONTEXT_SHIFT", None, Some("")),
+    ("ENDPOINT_SLOTS", Some(""), None),
+    ("ENDPOINT_METRICS", Some(""), Some("")),
+    ("MMAP", Some(""), Some("")),
+    ("MLOCK", Some(""), Some("")),
+    ("PERF", Some(""), Some("")),
+];
+
+/// Options that take the place of each other: one in the command line leaves the variables of the others out.
+const RIVALS: &[&[&str]] = &[
+    &["-m", "-hf", "-hff"],
+    &["--template", "--chat-template"],
+    &["--cache", "-ctk", "-ctv"],
+    &["--api-key", "--api-key-file"],
+];
+
 /// The options given, by their names in this program.
 #[derive(Debug)]
 pub struct Args {
@@ -236,6 +307,50 @@ impl Args {
             given.push((option.names[0], value.unwrap_or_default()));
         }
         Ok(Args { command, llama, given })
+    }
+
+    /// Takes the variables `LLAMA_ARG_...` among `all`. The command line goes before them. One without an option here
+    /// is an error, as the option would be. An empty one says nothing.
+    pub fn variables(&mut self, all: impl Iterator<Item = (OsString, OsString)>) -> Result<(), Error> {
+        let mut found = Vec::new();
+        for (name, value) in all {
+            let Some(short) = name.to_str().and_then(|n| n.strip_prefix("LLAMA_ARG_")) else { continue };
+            let value = value.to_str().ok_or_else(|| format!("LLAMA_ARG_{short} is not UTF-8"))?;
+            if value.is_empty() || short == "FLASH_ATTN" {
+                continue;
+            }
+            let switch = |short: &str| SWITCHES.iter().find(|(name, ..)| *name == short);
+            let (option, value) = if let Some((_, option)) = VARIABLES.iter().find(|(name, _)| *name == short) {
+                (*option, value)
+            } else if let Some((_, yes, no)) = switch(short).or_else(|| switch(short.strip_prefix("NO_")?)) {
+                let answer = match value {
+                    _ if short.starts_with("NO_") => no,
+                    "1" | "true" | "on" | "enabled" => yes,
+                    "0" | "false" | "off" | "disabled" => no,
+                    _ => return Err(format!("LLAMA_ARG_{short}={value}: it takes 1 or 0").into()),
+                };
+                (answer.ok_or_else(|| format!("LLAMA_ARG_{short}={value} is not supported"))?, "")
+            } else {
+                return Err(format!("LLAMA_ARG_{short} is not supported").into());
+            };
+            // The others do nothing.
+            let Some(option) = OPTIONS.iter().find(|o| o.names.contains(&option)) else { continue };
+            if !option.commands.is_empty() && !option.commands.contains(&self.command.as_str()) {
+                if self.command == "serve" {
+                    return Err(format!("the server does not use LLAMA_ARG_{short}").into());
+                }
+                // It is there for the server.
+                continue;
+            }
+            let ours = option.names[0];
+            let rivals = RIVALS.iter().find(|group| group.contains(&ours));
+            if !rivals.is_some_and(|group| group.iter().any(|name| self.has(name))) {
+                found.push((ours, value.to_string()));
+            }
+        }
+        // The last one counts.
+        self.given.splice(0..0, found);
+        Ok(())
     }
 
     /// Gives the path of a model as if it came in `-m`.
@@ -404,6 +519,33 @@ mod tests {
         assert_eq!(a.each("--logit-bias").collect::<Vec<_>>(), ["5+1", "6-1"]);
         for wrong in ["generate --tempp 1", "generate --port 1", "generate -n", "generate --ids=1", "generate word"] {
             assert!(args(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn variables_of_llama() {
+        let with = |line: &str, vars: &[(&str, &str)]| {
+            let mut a = args(line).unwrap();
+            let vars = vars.iter().map(|(name, value)| (format!("LLAMA_ARG_{name}").into(), value.into()));
+            a.variables(vars.chain([("HOME".into(), "x".into())])).map(|()| a).map_err(|e| e.to_string())
+        };
+        let a = with("server -c 5", &[("CTX_SIZE", "9"), ("PORT", "81"), ("TOP_K", ""), ("NO_UI", "1"), ("BATCH", "8")]).unwrap();
+        assert_eq!((a.get("-c"), a.get("--port"), a.get("--top-k"), a.has("--no-webui")), (Some("5"), Some("81"), None, true));
+        let a = with("server", &[("UI", "off"), ("OFFLINE", "0"), ("MODELS_AUTOLOAD", "true"), ("JINJA", "on")]).unwrap();
+        assert_eq!((a.has("--no-webui"), a.has("--offline"), a.has("--models-autoload")), (true, false, true));
+        // Another model in the command line, and what is for the server.
+        let a = with("cli -m a", &[("HF_REPO", "b/c"), ("HF_FILE", "d"), ("PORT", "81"), ("THREADS", "2")]).unwrap();
+        assert_eq!((a.get("-m"), a.get("-hf"), a.get("-hff"), a.get("-t")), (Some("a"), None, None, Some("2")));
+        let a = with("server", &[("HF_REPO", "b/c"), ("HF_FILE", "d")]).unwrap();
+        assert_eq!((a.get("-hf"), a.get("-hff")), (Some("b/c"), Some("d")));
+        for wrong in [("MMPROJ", "x"), ("JINJA", "0"), ("NO_JINJA", "1"), ("UI", "maybe"), ("ROPE_SCALE", "2"), ("CONTEXT_SHIFT", "1")] {
+            assert!(with("server", &[wrong]).is_err_and(|e| e.contains(wrong.0)), "{wrong:?}");
+        }
+        for (_, option) in VARIABLES {
+            assert!(OPTIONS.iter().chain(IDLE).any(|o| o.value && o.names.contains(option)), "{option}");
+        }
+        for option in SWITCHES.iter().flat_map(|(_, yes, no)| [yes, no]).flatten().filter(|o| !o.is_empty()) {
+            assert!(OPTIONS.iter().any(|o| !o.value && o.names.contains(option)), "{option}");
         }
     }
 
