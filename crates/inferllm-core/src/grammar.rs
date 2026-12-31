@@ -1,7 +1,9 @@
-//! Constrained decoding over byte-level grammars: GBNF, JSON objects, and JSON Schema.
+//! Constrained decoding over byte-level grammars: GBNF, JSON objects, JSON Schema, regular expressions and lists of
+//! texts.
 //!
 //! A [`Grammar`] compiles to right-recursive rules over byte sets (`[u64; 4]`) and nonterminals.
-//! [`GrammarState`] tracks the active call stacks byte by byte. It keeps every set of stacks it has
+//! [`GrammarState`] tracks the active call stacks byte by byte. Stacks that share what is under their
+//! top are kept once ([`Stacks`]), because an ambiguous grammar has many. It keeps every set of stacks it has
 //! been in, where each byte leads from there and the token mask: a text goes through few different
 //! ones, and going through the vocabulary again would take longer than the model.
 
@@ -10,8 +12,18 @@ use serde_json::{Map, Value as Json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-/// Maximum active call stacks kept at a single byte position to bound pathological grammars.
-const MAX_STACKS: usize = 512;
+mod regex;
+
+/// The last character of Unicode.
+const LAST_CHAR: u32 = 0x10ffff;
+/// Elements that repetitions can add, because a few characters can ask for many.
+const MAX_SIZE: usize = 100_000;
+/// Groups of GBNF one inside another, as in llama.cpp.
+const MAX_GROUPS: usize = 256;
+/// Sets of stacks and unions of two that one byte can make before the grammar is refused.
+const MAX_MADE: usize = 20_000;
+/// Positions of the longest stack before the grammar is refused: [`Stacks`] goes down them by recursion.
+const MAX_LONGEST: usize = 1000;
 /// Rules open at once, which is how deep a text can nest.
 const MAX_DEPTH: usize = 128;
 /// Bytes that a [`GrammarState`] keeps, more or less, before it starts again from where it is.
@@ -61,7 +73,7 @@ impl ByteSet {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Elem {
     Byte(ByteSet),
     Rule(usize),
@@ -73,7 +85,19 @@ type Rule = Vec<Alt>;
 /// A compiled byte-level context-free grammar with `rules[0]` as its root.
 #[derive(Clone, Debug)]
 pub struct Grammar {
-    rules: Arc<Vec<Rule>>,
+    shape: Arc<Shape>,
+}
+
+/// The rules, and what is known of them before any text.
+#[derive(Debug)]
+struct Shape {
+    rules: Vec<Rule>,
+    /// Which ones take the empty text.
+    empty: Vec<bool>,
+    /// The number of the cycle that each one that the root reaches is in, alone or with others: it goes after those
+    /// that can start with it.
+    group: Vec<usize>,
+    members: Vec<Vec<usize>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -83,8 +107,114 @@ struct Pos {
     elem: usize,
 }
 
-/// Active call stacks, each either empty (accepting) or ending at an [`Elem::Byte`].
-type Stacks = Vec<Vec<Pos>>;
+/// A set of call stacks, by its number in [`Stacks`].
+type Set = usize;
+/// Without stacks, and with only the empty one.
+const NONE: Set = 0;
+const DONE: Set = 1;
+
+/// The stacks by what they have on top: where a rule goes on, never at its end, and the set of those that are under it.
+/// Equal sets have the same number.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Node {
+    /// The empty stack is one of them.
+    done: bool,
+    tops: Arc<[(Pos, Set)]>,
+    /// Positions of the shortest one and of the longest one.
+    depth: (usize, usize),
+}
+
+#[derive(Clone, Debug)]
+struct Stacks {
+    nodes: Vec<Node>,
+    ids: HashMap<Node, Set>,
+    unions: HashMap<(Set, Set), Set>,
+    /// Bytes, more or less.
+    kept: usize,
+    /// Past this many sets and unions, those that come out are not right.
+    most: usize,
+}
+
+impl Stacks {
+    fn new() -> Stacks {
+        let mut new = Stacks { nodes: Vec::new(), ids: HashMap::new(), unions: HashMap::new(), kept: 0, most: 0 };
+        new.set(false, Vec::new());
+        new.set(true, Vec::new());
+        new
+    }
+
+    /// The set with these tops, in order and each once.
+    fn set(&mut self, done: bool, tops: Vec<(Pos, Set)>) -> Set {
+        let depths = || tops.iter().map(|&(_, under)| self.nodes[under].depth);
+        let least = if done { 0 } else { depths().map(|d| d.0 + 1).min().unwrap_or(0) };
+        let depth = (least, depths().map(|d| d.1 + 1).max().unwrap_or(0));
+        let node = Node { done, tops: tops.into(), depth };
+        if let Some(&id) = self.ids.get(&node) {
+            return id;
+        }
+        self.kept += 150 + size_of::<(Pos, Set)>() * node.tops.len();
+        self.ids.insert(node.clone(), self.nodes.len());
+        self.nodes.push(node);
+        self.nodes.len() - 1
+    }
+
+    fn made(&self) -> usize {
+        self.nodes.len() + self.unions.len()
+    }
+
+    fn union(&mut self, a: Set, b: Set) -> Set {
+        let (a, b) = (a.min(b), a.max(b));
+        if a == b || a == NONE || self.made() > self.most {
+            return b;
+        }
+        if let Some(&all) = self.unions.get(&(a, b)) {
+            return all;
+        }
+        let (Node { done, tops: x, .. }, Node { done: other, tops: y, .. }) = (self.nodes[a].clone(), self.nodes[b].clone());
+        let mut tops = Vec::with_capacity(x.len() + y.len());
+        let (mut x, mut y) = (x.iter().copied().peekable(), y.iter().copied().peekable());
+        loop {
+            tops.push(match (x.peek(), y.peek()) {
+                (Some(&(p, under)), Some(&(q, more))) if p == q => {
+                    x.next();
+                    y.next();
+                    (p, self.union(under, more))
+                }
+                (Some((p, _)), Some((q, _))) if p > q => y.next().expect("just seen"),
+                (Some(_), _) => x.next().expect("just seen"),
+                (None, Some(_)) => y.next().expect("just seen"),
+                (None, None) => break,
+            });
+        }
+        let all = self.set(done || other, tops);
+        self.unions.insert((a, b), all);
+        self.kept += 50;
+        all
+    }
+
+    /// Those of `under` with `top` on them, or none if all go over [`MAX_DEPTH`].
+    fn push(&mut self, top: Pos, under: Set) -> Set {
+        if under == NONE || self.nodes[under].depth.0 >= MAX_DEPTH {
+            return NONE;
+        }
+        if self.nodes[under].depth.1 >= MAX_LONGEST {
+            self.most = 0;
+        }
+        self.set(false, vec![(top, under)])
+    }
+
+    /// Takes `set` from another [`Stacks`].
+    fn copy(&mut self, from: &Stacks, set: Set, known: &mut HashMap<Set, Set>) -> Set {
+        if let Some(&here) = known.get(&set) {
+            return here;
+        }
+        let node = &from.nodes[set];
+        let tops = node.tops.iter().map(|&(top, under)| (top, self.copy(from, under, known))).collect();
+        let here = self.set(node.done, tops);
+        known.insert(set, here);
+        here
+    }
+}
 
 /// Incremental parsing state for a [`Grammar`].
 #[derive(Clone, Debug)]
@@ -92,7 +222,10 @@ pub struct GrammarState {
     grammar: Grammar,
     /// Those it has been in. The first one has no stacks: nothing can follow.
     states: Vec<State>,
-    ids: HashMap<Arc<Stacks>, usize>,
+    ids: HashMap<Set, usize>,
+    stacks: Stacks,
+    /// Some set was too large to know what can come next.
+    lost: bool,
     /// Bytes in `states`, more or less.
     kept: usize,
     now: usize,
@@ -100,7 +233,8 @@ pub struct GrammarState {
 
 #[derive(Clone, Debug)]
 struct State {
-    stacks: Arc<Stacks>,
+    /// The empty stack, if the text can end here, and those with an [`Elem::Byte`] on top.
+    stacks: Set,
     first: ByteSet,
     /// Where each byte leads, or 0 if it is not known yet.
     next: Box<[u32; 256]>,
@@ -108,16 +242,123 @@ struct State {
 }
 
 /// Why a text ends when what it has can neither go on nor finish.
-pub(crate) const NO_TOKEN: &str = "grammar: no token of the model can come next";
+const NO_TOKEN: &str = "grammar: no token of the model can come next";
+
+const TOO_AMBIGUOUS: &str = "grammar: too ambiguous: the same text can be read in too many ways";
 
 fn err(msg: impl Into<String>) -> Error {
     Error::Format(format!("grammar: {}", msg.into()))
+}
+
+impl Shape {
+    fn new(rules: Vec<Rule>) -> Shape {
+        // Which rules take the empty text: those with an alternative where all of them do.
+        let alts: Vec<(usize, &Alt)> = rules.iter().enumerate().flat_map(|(id, rule)| rule.iter().map(move |alt| (id, alt))).collect();
+        let (mut empty, mut users) = (vec![false; rules.len()], vec![Vec::new(); rules.len()]);
+        let mut missing: Vec<usize> = alts.iter().map(|(_, alt)| alt.len()).collect();
+        for (i, (_, alt)) in alts.iter().enumerate() {
+            for elem in *alt {
+                if let Elem::Rule(target) = elem {
+                    users[*target].push(i);
+                }
+            }
+        }
+        let mut work: Vec<usize> = (0..alts.len()).filter(|&i| missing[i] == 0).collect();
+        while let Some(i) = work.pop() {
+            if !std::mem::replace(&mut empty[alts[i].0], true) {
+                for &user in &users[alts[i].0] {
+                    missing[user] -= 1;
+                    work.extend((missing[user] == 0).then_some(user));
+                }
+            }
+        }
+        // What each rule can start with.
+        let (mut starts, mut from) = (vec![Vec::new(); rules.len()], vec![Vec::new(); rules.len()]);
+        for (id, alt) in alts {
+            for elem in alt {
+                let Elem::Rule(target) = *elem else { break };
+                starts[id].push(target);
+                from[target].push(id);
+                if !empty[target] {
+                    break;
+                }
+            }
+        }
+        // Kosaraju's components, without recursion because grammars come from outside.
+        let mut reached = vec![false; rules.len()];
+        let mut work = vec![0];
+        while let Some(id) = work.pop() {
+            if !std::mem::replace(&mut reached[id], true) {
+                work.extend(rules[id].iter().flatten().filter_map(|e| if let Elem::Rule(target) = e { Some(*target) } else { None }));
+            }
+        }
+        let (mut seen, mut order) = (vec![false; rules.len()], Vec::new());
+        for first in (0..rules.len()).filter(|&id| reached[id]) {
+            let mut work = vec![(first, false)];
+            while let Some((id, done)) = work.pop() {
+                if done {
+                    order.push(id);
+                } else if !std::mem::replace(&mut seen[id], true) {
+                    work.push((id, true));
+                    work.extend(starts[id].iter().map(|&target| (target, false)));
+                }
+            }
+        }
+        let (mut group, mut members) = (vec![usize::MAX; rules.len()], Vec::new());
+        for first in order.into_iter().rev() {
+            let mut together = Vec::new();
+            let mut work = vec![first];
+            while let Some(id) = work.pop() {
+                if reached[id] && group[id] == usize::MAX {
+                    group[id] = members.len();
+                    together.push(id);
+                    work.extend(&from[id]);
+                }
+            }
+            if !together.is_empty() {
+                members.push(together);
+            }
+        }
+        Shape { rules, empty, group, members }
+    }
+
+    /// The rules of a cycle that starts again before reading anything and has more to read behind, which would never
+    /// end. Without anything behind, one more turn adds no text. Only those that the root reaches count.
+    fn left_recursion(&self) -> Option<&[usize]> {
+        let again = |rule: usize, alt: &Alt| {
+            for elem in alt.iter().take(alt.len().saturating_sub(1)) {
+                let Elem::Rule(target) = *elem else { return false };
+                if self.group[target] == self.group[rule] {
+                    return true;
+                }
+                if !self.empty[target] {
+                    return false;
+                }
+            }
+            false
+        };
+        self.members.iter().find(|all| all.iter().any(|&rule| self.rules[rule].iter().any(|alt| again(rule, alt)))).map(Vec::as_slice)
+    }
 }
 
 impl Grammar {
     /// Parses a GBNF grammar (llama.cpp syntax) with `root` as the starting rule.
     pub fn gbnf(src: &str) -> Result<Grammar> {
         GbnfParser::new(src).parse()
+    }
+
+    /// One of these texts, whole.
+    pub fn choice(texts: &[&str]) -> Result<Grammar> {
+        let mut b = Builder::new();
+        let root = b.reserve("root");
+        let alts = texts.iter().map(|text| b.literal(text)).collect();
+        b.set(root, alts);
+        b.finish().possible()
+    }
+
+    /// The texts that match a regular expression from start to end. See the module `regex` for what it takes.
+    pub fn regex(src: &str) -> Result<Grammar> {
+        regex::parse(src)
     }
 
     /// A grammar matching any JSON object (`{ ... }`).
@@ -152,7 +393,11 @@ impl Grammar {
 
     /// The same, or an error if it takes no text at all.
     fn possible(self) -> Result<Grammar> {
-        if self.state().is_dead() {
+        let state = self.state();
+        if state.lost {
+            return Err(Error::Format(TOO_AMBIGUOUS.into()));
+        }
+        if state.is_dead() {
             return Err(err("no text matches it"));
         }
         Ok(self)
@@ -160,85 +405,37 @@ impl Grammar {
 
     /// Initial state at the beginning of generation.
     pub fn state(&self) -> GrammarState {
-        let (mut out, mut seen) = (Vec::new(), HashSet::new());
-        for alt in 0..self.rules[0].len() {
-            self.expand(vec![Pos { rule: 0, alt, elem: 0 }], 0, &mut out, &mut seen);
-        }
         let mut state = GrammarState {
             grammar: self.clone(),
             states: Vec::new(),
             ids: HashMap::new(),
+            stacks: Stacks::new(),
+            lost: false,
             kept: 0,
             now: 0,
         };
-        state.restart(out);
+        state.keep(NONE);
+        let first = (0..self.shape.rules[0].len()).map(|alt| (Pos { rule: 0, alt, elem: 0 }, DONE)).collect();
+        let first = state.expand(first);
+        state.now = state.keep(first);
         state
-    }
-
-    /// Follows finished rules and references from `stack` until every stack is either empty or
-    /// pointing at an [`Elem::Byte`]. The rules from `base` on were opened after the last byte.
-    fn expand(&self, stack: Vec<Pos>, base: usize, out: &mut Stacks, seen: &mut HashSet<(usize, Vec<Pos>)>) {
-        let mut work = vec![(base, stack)];
-        while let Some((mut base, mut s)) = work.pop() {
-            if out.len() >= MAX_STACKS {
-                break;
-            }
-            // Close finished rules.
-            while let Some(&top) = s.last() {
-                if top.elem < self.rules[top.rule][top.alt].len() {
-                    break;
-                }
-                s.pop();
-                if let Some(parent) = s.last_mut() {
-                    parent.elem += 1;
-                }
-            }
-            base = base.min(s.len());
-            if !seen.insert((base, s.clone())) {
-                continue;
-            }
-            let Some(&top) = s.last() else {
-                out.push(s);
-                continue;
-            };
-            let alt = &self.rules[top.rule][top.alt];
-            match alt[top.elem] {
-                Elem::Byte(set) if set.is_empty() => {}
-                Elem::Byte(_) => out.push(s),
-                Elem::Rule(target) => {
-                    // Opening again a rule that has read nothing would never end.
-                    if s[base..].iter().any(|p| p.rule == target) {
-                        continue;
-                    }
-                    // A rule with nothing left after this one is done: without closing it here, the
-                    // characters of a string would pile up.
-                    if top.elem + 1 == alt.len() {
-                        s.pop();
-                        base = base.min(s.len());
-                    }
-                    if s.len() >= MAX_DEPTH {
-                        continue;
-                    }
-                    for alt in (0..self.rules[target].len()).rev() {
-                        let mut child = s.clone();
-                        child.push(Pos { rule: target, alt, elem: 0 });
-                        work.push((base, child));
-                    }
-                }
-            }
-        }
     }
 }
 
 impl GrammarState {
     /// Whether the current prefix is a complete, valid sentence of the grammar.
     pub fn can_finish(&self) -> bool {
-        self.states[self.now].stacks.iter().any(Vec::is_empty)
+        self.stacks.nodes[self.states[self.now].stacks].done
     }
 
     /// Whether no continuation is possible.
     pub fn is_dead(&self) -> bool {
         self.now == 0
+    }
+
+    /// Why no token can come next, when [`Self::allowed_tokens`] has none.
+    pub(crate) fn stuck(&self) -> &'static str {
+        if self.lost { TOO_AMBIGUOUS } else { NO_TOKEN }
     }
 
     /// Bitset of every byte accepted as the next byte.
@@ -255,7 +452,7 @@ impl GrammarState {
     }
 
     /// Which tokens can come next. End tokens can iff [`Self::can_finish`]. Call it always with the
-    /// same vocabulary: the masks are kept.
+    /// same vocabulary: the masks are kept. None can if it is not possible to know: see [`Self::stuck`].
     pub fn allowed_tokens(&mut self, vocab: &[Vec<u8>], is_end: impl Fn(u32) -> bool) -> &[bool] {
         if self.states[self.now].mask.is_none() {
             let finish = self.can_finish();
@@ -272,6 +469,9 @@ impl GrammarState {
                     at != 0
                 });
             }
+            if self.lost {
+                mask.fill(false);
+            }
             self.kept += mask.len();
             self.states[self.now].mask = Some(mask);
         }
@@ -287,56 +487,109 @@ impl GrammarState {
         if next[byte as usize] != 0 {
             return next[byte as usize] as usize;
         }
-        let (mut out, mut seen) = (Vec::new(), HashSet::new());
-        for stack in stacks.iter() {
-            if let Some(&top) = stack.last()
-                && let Elem::Byte(set) = self.grammar.rules[top.rule][top.alt][top.elem]
-                && set.contains(byte)
-            {
-                let mut stack = stack.clone();
-                stack.last_mut().expect("it has a top").elem += 1;
-                self.grammar.expand(stack, usize::MAX, &mut out, &mut seen);
-            }
-        }
-        let to = self.keep(out);
+        let tops = self.stacks.nodes[*stacks].tops.clone();
+        let of = |&(top, under): &(Pos, Set)| match self.grammar.shape.rules[top.rule][top.alt][top.elem] {
+            Elem::Byte(set) if set.contains(byte) => Some((Pos { elem: top.elem + 1, ..top }, under)),
+            _ => None,
+        };
+        let work = tops.iter().filter_map(of).collect();
+        let set = self.expand(work);
+        let to = self.keep(set);
         self.states[from].next[byte as usize] = to as u32;
         to
     }
 
+    /// The stacks with a byte on top, or empty, that come from being at each position with each set under it: what
+    /// ends is closed, and what comes next is opened. A rule opens once, with all that can follow it.
+    fn expand(&mut self, mut work: Vec<(Pos, Set)>) -> Set {
+        let shape = self.grammar.shape.clone();
+        let stacks = &mut self.stacks;
+        stacks.most = stacks.made() + MAX_MADE;
+        let (mut done, mut out) = (false, BTreeMap::new());
+        // What follows the rules of each group to open. In a cycle nothing is behind, so all of it is under each rule.
+        let mut opened: BTreeMap<usize, Set> = BTreeMap::new();
+        // Goes from a position through what can be empty. True if it gets to the end of the rule.
+        let mut read = |stacks: &mut Stacks, opened: &mut BTreeMap<usize, Set>, mut pos: Pos, under: Set| {
+            let alt = &shape.rules[pos.rule][pos.alt];
+            while let Some(elem) = alt.get(pos.elem) {
+                match elem {
+                    Elem::Byte(set) => {
+                        if !set.is_empty() {
+                            let all = out.entry(pos).or_insert(NONE);
+                            *all = stacks.union(*all, under);
+                        }
+                        return false;
+                    }
+                    Elem::Rule(target) => {
+                        pos.elem += 1;
+                        let group = shape.group[*target];
+                        // A rule with nothing left after this one is done: without closing it here, the characters of
+                        // a string would pile up.
+                        let behind = if pos.elem == alt.len() { under } else { stacks.push(pos, under) };
+                        let all = opened.entry(group).or_insert(NONE);
+                        *all = stacks.union(*all, behind);
+                        if !shape.empty[*target] {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        };
+        let mut seen = HashSet::new();
+        while let Some((pos, under)) = work.pop() {
+            if stacks.made() > stacks.most {
+                break;
+            }
+            if seen.insert((pos, under)) && read(stacks, &mut opened, pos, under) {
+                done |= stacks.nodes[under].done;
+                work.extend(stacks.nodes[under].tops.iter());
+            }
+        }
+        while let Some((group, under)) = opened.pop_first() {
+            for &rule in &shape.members[group] {
+                for alt in 0..shape.rules[rule].len() {
+                    // Who opened it has gone on already if it is empty.
+                    read(stacks, &mut opened, Pos { rule, alt, elem: 0 }, under);
+                }
+            }
+            // They open each other with the same behind.
+            opened.remove(&group);
+        }
+        if stacks.made() > stacks.most {
+            self.lost = true;
+            return NONE;
+        }
+        stacks.set(done, out.into_iter().filter(|&(_, under)| under != NONE).collect())
+    }
+
     /// The number of the state with these stacks.
-    fn keep(&mut self, mut stacks: Stacks) -> usize {
-        stacks.sort_unstable();
-        stacks.dedup();
+    fn keep(&mut self, stacks: Set) -> usize {
         if let Some(&id) = self.ids.get(&stacks) {
             return id;
         }
         let mut first = ByteSet::empty();
-        for top in stacks.iter().filter_map(|s| s.last()) {
-            if let Elem::Byte(set) = self.grammar.rules[top.rule][top.alt][top.elem] {
+        for (top, _) in self.stacks.nodes[stacks].tops.iter() {
+            if let Elem::Byte(set) = self.grammar.shape.rules[top.rule][top.alt][top.elem] {
                 first.union_with(set);
             }
         }
-        let positions: usize = stacks.iter().map(Vec::len).sum();
-        self.kept += 1200 + size_of::<Vec<Pos>>() * stacks.len() + size_of::<Pos>() * positions;
-        let stacks = Arc::new(stacks);
-        self.ids.insert(stacks.clone(), self.states.len());
+        self.kept += 1200;
+        self.ids.insert(stacks, self.states.len());
         self.states.push(State { stacks, first, next: Box::new([0; 256]), mask: None });
         self.states.len() - 1
     }
 
-    /// Forgets every state and goes to the one with these stacks.
-    fn restart(&mut self, stacks: Stacks) {
-        self.states.clear();
-        self.ids.clear();
-        self.kept = 0;
-        self.keep(Vec::new());
-        self.now = self.keep(stacks);
-    }
-
     /// Forgets the other states if they take too much. Numbers from before are not valid after it.
     fn trim(&mut self) {
-        if self.kept > MAX_KEPT {
-            self.restart(self.states[self.now].stacks.to_vec());
+        if self.kept + self.stacks.kept > MAX_KEPT {
+            let old = std::mem::replace(&mut self.stacks, Stacks::new());
+            let now = self.stacks.copy(&old, self.states[self.now].stacks, &mut HashMap::new());
+            self.states.clear();
+            self.ids.clear();
+            self.kept = 0;
+            self.keep(NONE);
+            self.now = self.keep(now);
         }
     }
 }
@@ -349,6 +602,8 @@ struct Builder {
     rules: Vec<Rule>,
     names: HashMap<String, usize>,
     next_id: usize,
+    /// Those of [`MAX_SIZE`].
+    size: usize,
 }
 
 impl Builder {
@@ -357,6 +612,7 @@ impl Builder {
             rules: Vec::new(),
             names: HashMap::new(),
             next_id: 0,
+            size: 0,
         }
     }
 
@@ -381,11 +637,93 @@ impl Builder {
     }
 
     fn finish(self) -> Grammar {
-        Grammar { rules: Arc::new(self.rules) }
+        Grammar { shape: Arc::new(Shape::new(self.rules)) }
     }
 
     fn literal(&self, s: &str) -> Alt {
         s.as_bytes().iter().map(|&b| Elem::Byte(ByteSet::singleton(b))).collect()
+    }
+
+    fn grow(&mut self, by: usize) -> Result<()> {
+        self.size += by;
+        if self.size > MAX_SIZE { Err(err("too large")) } else { Ok(()) }
+    }
+
+    /// `one` from `min` to `max` times, or without end.
+    fn repeat(&mut self, mut one: Alt, min: usize, max: Option<usize>) -> Result<Alt> {
+        if one.is_empty() || max == Some(0) {
+            return Ok(Vec::new());
+        }
+        // The copies share a rule, so that repetitions of repetitions do not multiply.
+        if one.len() > 1 && max.unwrap_or(min + 1) > 1 {
+            let id = self.fresh("rep");
+            self.set(id, vec![one]);
+            one = vec![Elem::Rule(id)];
+        }
+        self.grow(min.max(max.unwrap_or(0)))?;
+        let mut out = one.repeat(min);
+        match max {
+            None => {
+                let more = self.fresh("star");
+                one.push(Elem::Rule(more));
+                self.set(more, vec![one, Vec::new()]);
+                out.push(Elem::Rule(more));
+            }
+            Some(max) => {
+                let mut rest = None;
+                for _ in min..max {
+                    let id = self.fresh("opt");
+                    self.set(id, vec![one.iter().copied().chain(rest).collect(), Vec::new()]);
+                    rest = Some(Elem::Rule(id));
+                }
+                out.extend(rest);
+            }
+        }
+        Ok(out)
+    }
+
+    /// One character of these ranges, in UTF-8.
+    fn chars(&mut self, ranges: &[(u32, u32)]) -> Alt {
+        let (mut ascii, mut alts) = (ByteSet::empty(), Vec::new());
+        let mut work = ranges.to_vec();
+        while let Some((lo, hi)) = work.pop() {
+            // Apart, those of each length, and without the surrogates, which are not characters.
+            let ends = [0x7f, 0x7ff, 0xd7ff, 0xdfff, 0xffff];
+            if let Some(end) = ends.into_iter().find(|&end| lo <= end && end < hi) {
+                work.extend([(lo, end), (end + 1, hi)]);
+                continue;
+            }
+            // Below the first byte that changes, all of them.
+            let low = [0x3f, 0xfff, 0x3ffff].into_iter().find(|low| lo > 0x7f && lo & !low != hi & !low && (lo & low != 0 || hi & low != *low));
+            if let Some(low) = low {
+                let middle = if lo & low != 0 { lo | low } else { (hi & !low) - 1 };
+                work.extend([(lo, middle), (middle + 1, hi)]);
+                continue;
+            }
+            // Only surrogates have no character here.
+            let (Some(from), Some(to)) = (char::from_u32(lo), char::from_u32(hi)) else { continue };
+            let (mut a, mut b) = ([0; 4], [0; 4]);
+            let (from, to) = (from.encode_utf8(&mut a).as_bytes(), to.encode_utf8(&mut b).as_bytes());
+            if let (&[from], &[to]) = (from, to) {
+                ascii.insert_range(from, to);
+                continue;
+            }
+            let of = |(&from, &to): (&u8, &u8)| {
+                let mut set = ByteSet::empty();
+                set.insert_range(from, to);
+                Elem::Byte(set)
+            };
+            alts.push(from.iter().zip(to).map(of).collect());
+        }
+        if !ascii.is_empty() {
+            alts.push(vec![Elem::Byte(ascii)]);
+        }
+        if alts.len() == 1 {
+            return alts.remove(0);
+        }
+        let id = self.fresh("chars");
+        self.set(id, alts);
+        vec![Elem::Rule(id)]
     }
 
     fn ws_rule(&mut self) -> usize {
@@ -959,16 +1297,21 @@ fn resolve_ref<'a>(root: &'a Json, ptr: &str) -> Option<&'a Json> {
 // ---------------------------------------------------------------------------
 
 struct GbnfParser<'a> {
+    text: &'a str,
+    /// Its bytes.
     src: &'a [u8],
     pos: usize,
+    groups: usize,
     builder: Builder,
 }
 
 impl<'a> GbnfParser<'a> {
     fn new(src: &'a str) -> GbnfParser<'a> {
         GbnfParser {
+            text: src,
             src: src.as_bytes(),
             pos: 0,
+            groups: 0,
             builder: Builder::new(),
         }
     }
@@ -987,7 +1330,8 @@ impl<'a> GbnfParser<'a> {
             if !self.eat(b"::=") {
                 return Err(err(format!("expected '::=' after rule {name:?}")));
             }
-            let alts = self.parse_alts()?;
+            self.skip_ws_and_comments(true);
+            let alts = self.parse_alts(false)?;
             let id = self.builder.reserve(&name);
             defined.insert(id, name);
             self.builder.set(id, alts);
@@ -1001,7 +1345,16 @@ impl<'a> GbnfParser<'a> {
                 return Err(err(format!("undefined rule {name:?}")));
             }
         }
-        self.builder.finish().possible()
+        let grammar = self.builder.finish();
+        if let Some(cycle) = grammar.shape.left_recursion() {
+            // The others of the cycle are groups and repetitions.
+            let name = cycle.iter().find_map(|id| defined.get(id)).map_or("root", String::as_str);
+            return Err(err(format!(
+                "rule {name:?} can start with itself (left recursion): write what repeats after it, \
+                 as in r ::= \"b\" \"a\"* and not r ::= r \"a\" | \"b\""
+            )));
+        }
+        grammar.possible()
     }
 
     fn peek(&self) -> Option<u8> {
@@ -1071,70 +1424,93 @@ impl<'a> GbnfParser<'a> {
         self.src[p..].starts_with(b"::=")
     }
 
-    fn parse_alts(&mut self) -> Result<Rule> {
+    /// Inside a group (`nested`) the text goes on in the next line.
+    fn parse_alts(&mut self, nested: bool) -> Result<Rule> {
         let mut alts = Vec::new();
         loop {
-            alts.push(self.parse_seq()?);
-            self.skip_ws_and_comments(false);
-            if self.peek() == Some(b'|') {
-                self.pos += 1;
-                self.skip_ws_and_comments(true);
-            } else {
-                break;
+            alts.push(self.parse_seq(nested)?);
+            if !self.eat(b"|") {
+                return Ok(alts);
             }
+            self.skip_ws_and_comments(true);
         }
-        Ok(alts)
     }
 
-    fn parse_seq(&mut self) -> Result<Alt> {
+    fn parse_seq(&mut self, nested: bool) -> Result<Alt> {
         let mut seq = Vec::new();
         loop {
-            self.skip_ws_and_comments(false);
+            self.skip_ws_and_comments(nested);
             match self.peek() {
-                None | Some(b'\n' | b'|' | b')') => break,
-                _ if self.looks_like_rule_start() => break,
+                None | Some(b'\n' | b'|' | b')') => return Ok(seq),
+                _ if self.looks_like_rule_start() => return Ok(seq),
                 _ => {}
             }
-            let atom = self.parse_atom()?;
-            self.skip_ws_and_comments(false);
-            match self.peek() {
-                Some(b'*') => {
-                    self.pos += 1;
-                    let h = self.builder.fresh("star");
-                    let mut rep = atom.clone();
-                    rep.push(Elem::Rule(h));
-                    self.builder.set(h, vec![rep, vec![]]);
-                    seq.push(Elem::Rule(h));
-                }
-                Some(b'+') => {
-                    self.pos += 1;
-                    let h = self.builder.fresh("plus");
-                    let mut rep = atom.clone();
-                    rep.push(Elem::Rule(h));
-                    self.builder.set(h, vec![rep, atom]);
-                    seq.push(Elem::Rule(h));
-                }
-                Some(b'?') => {
-                    self.pos += 1;
-                    let h = self.builder.fresh("opt");
-                    self.builder.set(h, vec![atom, vec![]]);
-                    seq.push(Elem::Rule(h));
-                }
-                _ => seq.extend(atom),
+            let mut atom = self.parse_atom()?;
+            loop {
+                self.skip_ws_and_comments(nested);
+                let (min, max) = match self.peek() {
+                    Some(b'*') => (0, None),
+                    Some(b'+') => (1, None),
+                    Some(b'?') => (0, Some(1)),
+                    Some(b'{') => self.parse_times(nested)?,
+                    _ => break,
+                };
+                self.pos += 1;
+                atom = self.builder.repeat(atom, min, max)?;
             }
+            seq.extend(atom);
         }
-        Ok(seq)
+    }
+
+    /// `{2}`, `{2,}` or `{2,5}`, up to its `}`.
+    fn parse_times(&mut self, nested: bool) -> Result<(usize, Option<usize>)> {
+        self.pos += 1;
+        self.skip_ws_and_comments(nested);
+        let Some(min) = self.parse_number()? else { return Err(err(format!("expected a number at byte {}", self.pos))) };
+        self.skip_ws_and_comments(nested);
+        let mut max = Some(min);
+        if self.eat(b",") {
+            self.skip_ws_and_comments(nested);
+            max = self.parse_number()?;
+            self.skip_ws_and_comments(nested);
+        }
+        if self.peek() != Some(b'}') {
+            return Err(err(format!("expected '}}' at byte {}", self.pos)));
+        }
+        if max.is_some_and(|max| max < min) {
+            return Err(err(format!("the most of a repetition is under the least at byte {}", self.pos)));
+        }
+        Ok((min, max))
+    }
+
+    fn parse_number(&mut self) -> Result<Option<usize>> {
+        let digits = self.src[self.pos..].iter().take_while(|b| b.is_ascii_digit()).count();
+        let text = &self.text[self.pos..self.pos + digits];
+        self.pos += digits;
+        match text.parse() {
+            _ if digits == 0 => Ok(None),
+            Ok(n) if n <= MAX_SIZE => Ok(Some(n)),
+            _ => Err(err(format!("too many repetitions: {text}"))),
+        }
     }
 
     fn parse_atom(&mut self) -> Result<Alt> {
         match self.peek() {
             Some(b'"') => self.parse_literal(),
             Some(b'[') => self.parse_char_class(),
+            Some(b'.') => {
+                self.pos += 1;
+                Ok(self.builder.chars(&[(0, LAST_CHAR)]))
+            }
+            Some(b'<' | b'!') => Err(err(format!("tokens (<...>) are not supported, at byte {}", self.pos))),
             Some(b'(') => {
                 self.pos += 1;
-                self.skip_ws_and_comments(true);
-                let alts = self.parse_alts()?;
-                self.skip_ws_and_comments(true);
+                self.groups += 1;
+                if self.groups > MAX_GROUPS {
+                    return Err(err(format!("too many groups one inside another at byte {}", self.pos)));
+                }
+                let alts = self.parse_alts(true)?;
+                self.groups -= 1;
                 if self.peek() != Some(b')') {
                     return Err(err(format!("expected ')' at byte {}", self.pos)));
                 }
@@ -1152,82 +1528,62 @@ impl<'a> GbnfParser<'a> {
         }
     }
 
-    fn parse_escape(&mut self) -> Result<u8> {
-        let Some(c) = self.peek() else {
-            return Err(err("unterminated escape"));
-        };
-        self.pos += 1;
-        match c {
-            b'n' => Ok(b'\n'),
-            b'r' => Ok(b'\r'),
-            b't' => Ok(b'\t'),
-            b'\\' => Ok(b'\\'),
-            b'"' => Ok(b'"'),
-            b']' => Ok(b']'),
-            b'[' => Ok(b'['),
-            b'x' => {
-                if self.pos + 2 > self.src.len() {
-                    return Err(err("short \\x escape"));
-                }
-                let hex = std::str::from_utf8(&self.src[self.pos..self.pos + 2])
-                    .map_err(|_| err("invalid \\x escape"))?;
-                let v = u8::from_str_radix(hex, 16).map_err(|_| err("invalid \\x escape"))?;
-                self.pos += 2;
-                Ok(v)
-            }
-            other => Ok(other),
+    /// A character, or a `\\` and what follows.
+    fn parse_char(&mut self) -> Result<char> {
+        let rest = &self.text[self.pos..];
+        let mut chars = rest.chars();
+        let (c, next) = (chars.next(), chars.next());
+        let Some(c) = c else { return Err(err("unterminated text or character class")) };
+        self.pos += c.len_utf8();
+        if c != '\\' {
+            return Ok(c);
         }
+        let Some(c) = next else { return Err(err("unterminated escape")) };
+        self.pos += c.len_utf8();
+        let digits = match c {
+            'n' => return Ok('\n'),
+            'r' => return Ok('\r'),
+            't' => return Ok('\t'),
+            'x' => 2,
+            'u' => 4,
+            'U' => 8,
+            c if c.is_ascii_alphanumeric() => return Err(err(format!("unknown escape \\{c}"))),
+            c => return Ok(c),
+        };
+        let hex = rest.get(2..2 + digits).filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        let Some(c) = hex.and_then(|hex| u32::from_str_radix(hex, 16).ok()).and_then(char::from_u32) else {
+            return Err(err(format!("\\{c} needs the {digits} hexadecimal digits of a character")));
+        };
+        self.pos += digits;
+        Ok(c)
     }
 
     fn parse_literal(&mut self) -> Result<Alt> {
         self.pos += 1; // opening '"'
-        let mut out = Vec::new();
-        while let Some(b) = self.peek() {
-            self.pos += 1;
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => out.push(Elem::Byte(ByteSet::singleton(self.parse_escape()?))),
-                other => out.push(Elem::Byte(ByteSet::singleton(other))),
-            }
+        let mut text = String::new();
+        while !self.eat(b"\"") {
+            text.push(self.parse_char()?);
         }
-        Err(err("unterminated string literal"))
+        Ok(self.builder.literal(&text))
     }
 
     fn parse_char_class(&mut self) -> Result<Alt> {
         self.pos += 1; // opening '['
-        let negate = self.peek() == Some(b'^');
-        if negate {
-            self.pos += 1;
-        }
-        let mut set = ByteSet::empty();
-        let mut first = true;
-        while let Some(b) = self.peek() {
-            if b == b']' && !first {
+        let negate = self.eat(b"^");
+        let mut ranges = Vec::new();
+        while ranges.is_empty() || !self.eat(b"]") {
+            let lo = self.parse_char()? as u32;
+            let mut hi = lo;
+            if self.peek() == Some(b'-') && self.src.get(self.pos + 1).is_some_and(|&n| n != b']') {
                 self.pos += 1;
-                if negate {
-                    set = set.invert();
-                }
-                return Ok(vec![Elem::Byte(set)]);
+                hi = self.parse_char()? as u32;
             }
-            first = false;
-            self.pos += 1;
-            let lo = if b == b'\\' { self.parse_escape()? } else { b };
-            if self.peek() == Some(b'-')
-                && self.src.get(self.pos + 1).is_some_and(|&n| n != b']')
-            {
-                self.pos += 1;
-                let hi_raw = self.peek().ok_or_else(|| err("unterminated char class"))?;
-                self.pos += 1;
-                let hi = if hi_raw == b'\\' { self.parse_escape()? } else { hi_raw };
-                if hi < lo {
-                    return Err(err("inverted character range"));
-                }
-                set.insert_range(lo, hi);
-            } else {
-                set.insert(lo);
+            if hi < lo {
+                return Err(err("inverted character range"));
             }
+            ranges.push((lo, hi));
         }
-        Err(err("unterminated character class"))
+        Ok(self.builder.chars(&if negate { regex::others(ranges) } else { ranges }))
     }
 }
 
@@ -1264,6 +1620,77 @@ mod tests {
     }
 
     #[test]
+    fn gbnf_repetitions_lines_and_any_character() {
+        for (src, yes, no) in [
+            (r#"root ::= "a"{3}"#, vec!["aaa"], vec!["aa", "aaaa"]),
+            (r#"root ::= "ab"{1,3} "c""#, vec!["abc", "abababc"], vec!["c", "ababababc", "abbc"]),
+            (r#"root ::= [ab]{ 2 , }"#, vec!["ab", "babab"], vec!["", "a"]),
+            (r#"root ::= "a"{0} "b"{0,2}"#, vec!["", "b", "bb"], vec!["a", "bbb"]),
+            // One after another repeats all that was before.
+            (r#"root ::= "a"{2}*"#, vec!["", "aa", "aaaa"], vec!["a", "aaa"]),
+            (r#"root ::= "a"+?"#, vec!["", "a", "aa"], vec!["b"]),
+            (r#"root ::= ("a" | "b"{2}){2}"#, vec!["aa", "abb", "bbbb"], vec!["ab", "a"]),
+            ("root ::= .{2}", vec!["ñ\n", "€😀"], vec!["a", "abc"]),
+            ("root ::=\r\n  \"a\" (\n  \"b\" # one\n  | x\n  \"d\"\n  *\n)? \"e\"\nx ::= \"c\"", vec!["ae", "abe", "acdde"], vec!["abde", "a"]),
+        ] {
+            let g = Grammar::gbnf(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+            assert!(yes.iter().all(|text| matches(&g, text)), "{src}");
+            assert!(no.iter().all(|text| !matches(&g, text)), "{src}");
+        }
+        for (src, why) in [
+            (r#"root ::= "a"{"#, "a number"), (r#"root ::= "a"{,2}"#, "a number"), (r#"root ::= "a"{2"#, "'}'"), (r#"root ::= "a"{3,2}"#, "under the least"),
+            (r#"root ::= "a"{99999999999999999999}"#, "too many"), (r#"root ::= ("a"{90000} "b"){90000}"#, "too large"), ("root ::= <think>", "tokens"),
+            (r#"root ::= *"#, "unexpected"), ("root ::= \"a\"\n*", "rule name"), (r#"root ::= root{2} "a" | "b""#, "itself"),
+        ] {
+            let got = Grammar::gbnf(src).unwrap_err().to_string();
+            assert!(got.contains(why), "{src}: {got}");
+        }
+        assert!(Grammar::gbnf(&format!("root ::= {}", "(".repeat(100_000))).unwrap_err().to_string().contains("too many groups"));
+    }
+
+    /// Texts and classes are of characters, as in llama.cpp, and not of bytes.
+    #[test]
+    fn gbnf_reads_characters() {
+        let takes = |src: &str, text: &str| matches(&Grammar::gbnf(src).unwrap(), text);
+        assert!(takes("root ::= [á-ú]+", "áñú") && !takes("root ::= [á-ú]+", "ā"));
+        assert!(takes(r#"root ::= [^"\n]"#, "€") && !takes(r#"root ::= [^"\n]"#, "\"") && !takes("root ::= [^ñ]", "ñ"));
+        assert!(takes(r#"root ::= "\xf1\u20ac\U0001F600" [\x41-\u00ff\-]"#, "ñ€😀é") && takes(r"root ::= []\]a]+", "]a"));
+        // Half a character is not one.
+        let mut st = Grammar::gbnf("root ::= [^a]").unwrap().state();
+        st.advance(&[0xc3]);
+        assert!(!st.can_finish() && !st.is_dead());
+        for src in [r#"root ::= "\q""#, r#"root ::= "\u12""#, r#"root ::= "\ud800""#, "root ::= [a", "root ::= \"a", "root ::= [b-a]", "root ::= [", "root ::= \"\\"] {
+            assert!(Grammar::gbnf(src).is_err(), "{src}");
+        }
+    }
+
+    #[test]
+    fn characters_of_a_range() {
+        let ends = [0, 1, 0x40, 0x7f, 0x80, 0xbf, 0xc0, 0x7ff, 0x800, 0xfff, 0x1000, 0x1234, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0xffff, 0x10000, 0x12345, 0x3ffff, 0x40000, LAST_CHAR];
+        for lo in ends {
+            for hi in ends.into_iter().filter(|&hi| hi >= lo && !(lo >= 0xd800 && hi <= 0xdfff)) {
+                let mut b = Builder::new();
+                let root = b.reserve("root");
+                let alt = b.chars(&[(lo, hi)]);
+                b.set(root, vec![alt]);
+                let g = b.finish();
+                let near = ends.into_iter().flat_map(|c| [c.saturating_sub(1), c, c + 1]).chain((0..60).map(|i| i * 18_517));
+                for c in near.filter_map(char::from_u32) {
+                    assert_eq!(matches(&g, &c.to_string()), (lo..=hi).contains(&(c as u32)), "{c:?} in {lo:x}-{hi:x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn choices() {
+        let g = Grammar::choice(&["sí", "no", "no sé"]).unwrap();
+        assert!(["sí", "no", "no sé"].iter().all(|text| matches(&g, text)));
+        assert!(["", "s", "no s", "sí "].iter().all(|text| !matches(&g, text)));
+        assert!(Grammar::choice(&[]).is_err());
+    }
+
+    #[test]
     fn recursion_that_reads_nothing_or_much() {
         let g = Grammar::gbnf(r#"root ::= ("a"?)* "b""#).unwrap();
         assert!(matches(&g, "b") && matches(&g, "aaab") && !matches(&g, "aa"));
@@ -1276,6 +1703,133 @@ mod tests {
         assert!(matches(&g, &format!(r#"{{"{long}": ["{long}", "{long}"]}}"#)));
         assert!(matches(&g, &format!(r#"{{"a": [{}1]}}"#, "1, ".repeat(5000))));
         assert!(matches(&g, &format!(r#"{{"a": {}1{}}}"#, "[".repeat(30), "]".repeat(30))));
+    }
+
+    #[test]
+    fn left_recursion_is_refused() {
+        for (src, name) in [
+            (r#"root ::= root "a" | "b""#, "root"),
+            ("root ::= \"x\" list\nlist ::= list \",\" [0-9] | [0-9]", "list"),
+            // Through others, a group, what may be empty and a repetition.
+            ("root ::= y \"z\"\ny ::= root | \"b\"", "root"),
+            (r#"root ::= (root "a" | "b")"#, "root"),
+            (r#"root ::= "c"? root "a" | "b""#, "root"),
+            (r#"root ::= (root "a")* "b""#, "root"),
+            // One more turn could read more, although it can also read nothing.
+            (r#"root ::= root "a"? | "b""#, "root"),
+        ] {
+            let why = Grammar::gbnf(src).unwrap_err().to_string();
+            assert!(why.contains(&format!("{name:?} can start with itself")), "{src}: {why}");
+        }
+        for (src, text) in [
+            // Recursion elsewhere, turns that add nothing, and a rule that nobody uses.
+            (r#"root ::= "a" root | "b""#, "aab"),
+            (r#"root ::= "(" root ")" root | "" "#, "(())()"),
+            (r#"root ::= root | "b""#, "b"),
+            (r#"root ::= (("a"?)* "c"?)* "b""#, "aacab"),
+            ("root ::= \"b\"\nother ::= other \"a\" | \"b\"", "b"),
+        ] {
+            assert!(matches(&Grammar::gbnf(src).unwrap(), text), "{src}");
+        }
+        // A long chain takes no time and no stack.
+        let mut chain: String = (0..50_000).map(|i| format!("r{i} ::= r{} \"a\"? | \"b\"\n", i + 1)).collect();
+        chain += "r50000 ::= \"c\"\n";
+        assert!(Grammar::gbnf(&format!("root ::= \"x\" r0\n{chain}")).is_ok());
+        assert!(Grammar::gbnf(&format!("root ::= \"x\" r0\n{}", chain.replace("\"c\"", "r0 \"c\""))).is_err());
+    }
+
+    /// Whatever grammar is taken, it takes the texts that its rules make, and no others.
+    #[test]
+    fn small_grammars_take_all_their_texts() {
+        const LONG: usize = 6;
+        let texts: Vec<String> = (0..=LONG).flat_map(|n| (0..1 << n).map(move |k| (0..n).map(|i| if k >> i & 1 == 0 { 'a' } else { 'b' }).collect())).collect();
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) % n
+        };
+        let (mut taken, mut refused) = (0, 0);
+        for _ in 0..3000 {
+            let mut src = String::new();
+            for name in ["root", "x", "y"] {
+                let alts: Vec<String> = (0..1 + random(3)).map(|_| {
+                    let items = random(4);
+                    let item = |_| format!("{}{}", ["\"a\"", "\"b\"", "root", "x", "y"][random(5) as usize], ["", "", "", "?", "*"][random(5) as usize]);
+                    (0..items).map(item).collect::<Vec<_>>().join(" ")
+                }).collect();
+                src += &format!("{name} ::= {}\n", alts.join(" | "));
+            }
+            let g = match Grammar::gbnf(&src) {
+                Ok(g) => g,
+                Err(e) => {
+                    refused += usize::from(e.to_string().contains("itself"));
+                    continue;
+                }
+            };
+            taken += 1;
+            // The texts of each rule, from those of the others until nothing is new.
+            let mut made = vec![HashSet::<String>::new(); g.shape.rules.len()];
+            loop {
+                let before: usize = made.iter().map(HashSet::len).sum();
+                for (id, rule) in g.shape.rules.iter().enumerate() {
+                    for alt in rule {
+                        let mut all = HashSet::from([String::new()]);
+                        for elem in alt {
+                            let next: HashSet<String> = match elem {
+                                Elem::Byte(set) => ["a", "b"].iter().filter(|c| set.contains(c.as_bytes()[0])).map(|c| c.to_string()).collect(),
+                                Elem::Rule(target) => made[*target].clone(),
+                            };
+                            all = all.iter().flat_map(|a| next.iter().map(move |b| format!("{a}{b}"))).filter(|t| t.len() <= LONG).collect();
+                        }
+                        made[id].extend(all);
+                    }
+                }
+                if made.iter().map(HashSet::len).sum::<usize>() == before {
+                    break;
+                }
+            }
+            for text in &texts {
+                assert_eq!(matches(&g, text), made[0].contains(text), "{text:?} in\n{src}");
+            }
+            // The same when it forgets what it had at each byte.
+            for text in texts.iter().filter(|text| text.len() == LONG) {
+                let mut st = g.state();
+                for i in 0..LONG {
+                    st.kept = MAX_KEPT;
+                    st.advance(&text.as_bytes()[i..=i]);
+                    assert_eq!(st.can_finish(), made[0].contains(&text[..=i]), "{text:?} in\n{src}");
+                }
+            }
+        }
+        assert!(taken > 500 && refused > 500, "{taken} taken, {refused} refused");
+    }
+
+    #[test]
+    fn ambiguous_grammars() {
+        // Each text can be read in more ways than there could be one by one.
+        for src in [
+            "root ::= y? \"a\" | \"b\" \"b\" | y\nx ::= y? y* root |\ny ::= \"a\" \"a\"* | \"a\" root? x?",
+            r#"root ::= "a" root root | "a" root | "a""#,
+            r#"root ::= ("a"* "a"*)* "b"?"#,
+        ] {
+            let g = Grammar::gbnf(src).unwrap();
+            assert!(matches(&g, &"a".repeat(300)), "{src}");
+            assert!(!matches(&g, &format!("{}c", "a".repeat(300))), "{src}");
+        }
+        // Past the limit it says so, and does not end the text as if it were complete.
+        let mut st = Grammar::gbnf(r#"root ::= "a" root root | "a" root | "a""#).unwrap().state();
+        st.advance("a".repeat(900).as_bytes());
+        assert!(st.can_finish());
+        st.advance("a".repeat(200).as_bytes());
+        assert!(!st.can_finish());
+        assert_eq!(st.allowed_tokens(&[b"a".to_vec(), Vec::new()], |id| id == 1), [false, false]);
+        assert_eq!(st.stuck(), TOO_AMBIGUOUS);
+        // Before any text, without running out of stack.
+        let chain: String = (0..50_000).map(|i| format!("r{i} ::= r{} \"a\" | r{} | \"b\"\n", i + 1, i + 1)).collect();
+        let why = Grammar::gbnf(&format!("root ::= r0\n{chain}r50000 ::= \"c\"\n")).unwrap_err().to_string();
+        assert!(why.contains(TOO_AMBIGUOUS), "{why}");
     }
 
     #[test]

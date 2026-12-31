@@ -580,7 +580,32 @@ fn constrained_json_schema_and_grammar() {
     assert_eq!(tail.len(), 2, "{out:?}");
     assert!(tail.bytes().all(|b| b.is_ascii_digit()), "{out:?}");
 
-    // 4. The only token that the grammar takes is forbidden: an error, not another token.
+    // 4. vLLM's option, in each path.
+    let ask = |path: &str, mut body: Json, wanted: Json| {
+        body["structured_outputs"] = wanted;
+        body["temperature"] = 0.into();
+        let answer = post(address, path, body);
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        answer.json()
+    };
+    for (wanted, fits) in [
+        (json!({"choice": ["sí", "no"], "disable_any_whitespace": false}), &(|t: &str| ["sí", "no"].contains(&t)) as &dyn Fn(&str) -> bool),
+        (json!({"regex": r"^\d{3}-[á-ú]$", "json": null}), &|t| t.len() == 6 && t[..3].parse::<u16>().is_ok() && t[3..].starts_with('-')),
+        (json!({"grammar": "root ::= \"x\" [0-9]"}), &|t| t.len() == 2 && t.starts_with('x')),
+        (json!({"json": {"enum": ["a", 1]}}), &|t| ["\"a\"", "1"].contains(&t)),
+        (json!({"json": "{\"const\": null}"}), &|t| t == "null"),
+    ] {
+        let user = json!([{"role": "user", "content": "hi"}]);
+        let texts = [
+            ask("/v1/completions", json!({"prompt": "hi", "max_tokens": 16}), wanted.clone())["choices"][0]["text"].clone(),
+            ask("/v1/chat/completions", json!({"messages": user}), wanted.clone())["choices"][0]["message"]["content"].clone(),
+            ask("/v1/responses", json!({"input": "hi"}), wanted.clone())["output"][0]["content"][0]["text"].clone(),
+            ask("/completion", json!({"prompt": "hi", "n_predict": 16}), wanted.clone())["content"].clone(),
+        ];
+        assert!(texts.iter().all(|t| t.as_str().is_some_and(fits)), "{wanted}: {texts:?}");
+    }
+
+    // 5. The only token that the grammar takes is forbidden: an error, not another token.
     let stuck = json!({"prompt": "a", "n_predict": 4, "grammar": "root ::= \"yz\"", "logit_bias": [[122, false]]});
     let stuck = post(address, "/completion", stuck);
     assert_eq!(stuck.status, 500, "{}", stuck.body);
@@ -1096,6 +1121,15 @@ fn completions_of_llama() {
         json!({"prompt": [259]}),
         json!({"prompt": {"prompt_string": "a", "multimodal_data": ["x"]}}),
         json!({"grammar": "root ::= \"a\"", "json_schema": {}}),
+        json!({"json_schema": {}, "structured_outputs": {"choice": ["a"]}}),
+        json!({"structured_outputs": {"choice": ["a"], "regex": "a"}}),
+        json!({"structured_outputs": {}}),
+        json!({"structured_outputs": {"choice": []}}),
+        json!({"structured_outputs": {"choice": [1]}}),
+        json!({"structured_outputs": {"regex": "(a"}}),
+        json!({"structured_outputs": {"regex": 1}}),
+        json!({"structured_outputs": {"structural_tag": "{}"}}),
+        json!({"guided_choice": ["a"]}),
         json!({"logit_bias": [[9999, 1]]}),
     ] {
         let answer = ask(wrong.clone());

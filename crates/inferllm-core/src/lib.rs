@@ -73,7 +73,7 @@ pub fn generate_with(
             let mask = state.as_mut().map(|s| s.allowed_tokens(&vocab, |id| tokenizer.is_end(id)));
             let id = sampler.sample_with(&logits.to_vec(), &tokens, text.len(), mask).0;
             if mask.is_some_and(|mask| !mask[id as usize]) {
-                return Err(forja::Error::Format(grammar::NO_TOKEN.into()));
+                return Err(forja::Error::Format(state.as_ref().expect("it gave the mask").stuck().into()));
             }
             if tokenizer.is_end(id) {
                 break;

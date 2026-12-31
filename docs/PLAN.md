@@ -97,9 +97,8 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 | Estados recurrentes: punto de control también al acabar el sistema y las herramientas | | Los que hay están al final del último mensaje y cada 4096 tokens: otra conversación con el mismo sistema lo relee si es más corto. `/completion` solo tiene los de cada 4096 |
 | Reutilizar un trozo del medio del prompt | llama.cpp (`n_cache_reuse`) | No sirve con estados recurrentes |
 | `t_max_predict_ms`, `n_indent`, `post_sampling_probs`, `grammar_lazy`, `echo`, `suffix` | llama.cpp | Hoy son un error |
-| Rechazar gramáticas con recursión por la izquierda | llama.cpp | Hoy se ignoran las alternativas que la usan |
-| Expresiones regulares y listas de opciones como formato de salida | vLLM | Se traducen a la gramática que ya hay |
-| `-hf`, variables `LLAMA_ARG_*`, plantillas por nombre, `--reverse-prompt` | llama.cpp | |
+| GBNF: tokens (`<[10]>`, `<think>`, `!<...>`) | llama.cpp | Hoy son un error |
+| `-hft`, `-hfd`, variables `LLAMA_ARG_*`, plantillas por nombre, `--reverse-prompt` | llama.cpp | |
 | Beam search, embeddings como prompt | vLLM | Al final: poco uso |
 | Embeddings, rerank y clasificación | llama.cpp, vLLM | Fase 6 |
 | `/v1/audio/*`, `/v1/realtime`, `/tts`, `/v1/images/generations` | según el motor | Fase 9 |

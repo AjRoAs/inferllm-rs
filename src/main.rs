@@ -60,6 +60,8 @@
 //! `-m` takes a GGUF file or a directory of Hugging Face. All the others take forja's options, `--device`,
 //! `--dtype`, `--quant` and `--imatrix`: see [`forja::Setup`].
 //!
+//! `-hf OWNER/NAME[:QUANTIZATION]` in place of `-m` downloads a GGUF file from Hugging Face the first time.
+//!
 //! `--lora FILE,...` and `--lora-scaled FILE:STRENGTH,...` add LoRA adapters: GGUF files for a GGUF model, and
 //! directories of PEFT for one of Hugging Face. `convert` writes the model with them inside.
 //!
@@ -366,7 +368,7 @@ fn serve(
             let draft = args.get("--draft").map(Into::into);
             Some(Wish { path: path.into(), name, loops, template, loras, draft, ..Wish::default() })
         }
-        (None, _) if models.is_none() => return Err("missing -m MODEL, or --models-dir DIR to choose one later".into()),
+        (None, _) if models.is_none() => return Err("missing -m MODEL or -hf OWNER/NAME, or --models-dir DIR to choose one later".into()),
         (None, Some(name)) => return Err(format!("{name} is for the model of -m").into()),
         (None, None) => None,
     };
@@ -438,16 +440,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{USAGE}\n\n{}\ndocs/CLI.md has every option, and the names that llama.cpp gives them.", Setup::HELP);
         return Ok(());
     }
-    let args = Args::parse(all)?;
-    let command = args.command.as_str();
-    if !COMMANDS.contains(&command) {
+    let mut args = Args::parse(all)?;
+    if !COMMANDS.contains(&args.command.as_str()) {
         return Err(USAGE.into());
+    }
+    let from_hub = args.get("-hf").map(str::to_string);
+    if from_hub.is_some() && args.has("-m") {
+        return Err("-m and -hf cannot go together".into());
+    }
+    if from_hub.is_none() && (args.has("-hff") || args.has("--offline")) {
+        return Err("-hff and --offline are for the model of -hf".into());
     }
     if let Some(threads) = args.number::<i64>("-t")?.filter(|&n| n > 0) {
         // SAFETY: nothing has started another thread yet. The pool of forja reads it when it starts.
         unsafe { std::env::set_var("RAYON_NUM_THREADS", threads.to_string()) };
     }
     let mut setup = Setup::from_args(&mut args.setup(|| forja::Device::best().id())?)?;
+    if let Some(name) = from_hub {
+        let path = server::from_hub(&name, args.get("-hff"), args.has("--offline"))?;
+        args.set_model(path.into_os_string().into_string().map_err(|path| format!("{path:?} is not UTF-8"))?);
+    }
+    let command = args.command.as_str();
     let flag = |name: &str| args.get(name).map(str::to_string);
     let has = |name: &str| args.has(name);
     let vars = match flag("--vars") {
@@ -483,7 +496,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if command == "serve" {
         return serve(&args, cache, vars, own, loops);
     }
-    let path = flag("-m").ok_or("missing -m MODEL, a GGUF file or a directory of Hugging Face")?;
+    let path = flag("-m").ok_or("missing -m MODEL, a GGUF file or a directory of Hugging Face, or -hf OWNER/NAME")?;
     let num = |name: &str, default: f64| -> Result<f64, Box<dyn std::error::Error>> {
         Ok(args.number(name)?.unwrap_or(default))
     };

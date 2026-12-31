@@ -19,7 +19,7 @@ mod metrics;
 mod parts;
 mod responses;
 
-pub use manage::{Loaded, Wish};
+pub use manage::{Loaded, Wish, from_hub};
 
 use crate::batch::{self, Batch, Event, Request as Text, Working};
 use crate::grammar::Grammar;
@@ -1496,12 +1496,48 @@ fn parse_grammar(body: &Map<String, Json>) -> Result<Option<Grammar>, Refusal> {
         },
         Some(_) => return bad("response_format must be an object"),
     };
-    let mut all = [gbnf, schema, fmt].into_iter().flatten();
+    let mut all = [gbnf, schema, fmt, parse_structured(body)?].into_iter().flatten();
     let one = all.next();
     match all.next() {
-        Some(_) => bad("grammar, json_schema and response_format cannot go together"),
+        Some(_) => bad("grammar, json_schema, response_format and structured_outputs cannot go together"),
         None => Ok(one),
     }
+}
+
+/// vLLM's option: `structured_outputs` with one of `choice`, `regex`, `json`, `grammar` and `json_object`.
+fn parse_structured(body: &Map<String, Json>) -> Result<Option<Grammar>, Refusal> {
+    // Those before vLLM 0.12. To leave them out without a word would give a free text.
+    for old in ["guided_choice", "guided_regex", "guided_json", "guided_grammar"] {
+        if body.get(old).is_some_and(|v| !v.is_null()) {
+            return bad(format!("{old} is not supported: use structured_outputs with {:?}", &old["guided_".len()..]));
+        }
+    }
+    let wanted = match body.get("structured_outputs") {
+        None | Some(Json::Null) => return Ok(None),
+        Some(Json::Object(wanted)) => wanted,
+        Some(_) => return bad("structured_outputs must be an object"),
+    };
+    let mut wanted = wanted.iter().filter(|(_, v)| !v.is_null() && **v != false);
+    let (Some((kind, value)), None) = (wanted.next(), wanted.next()) else {
+        return bad("structured_outputs must have one of choice, regex, json, grammar and json_object, and no other option");
+    };
+    let grammar = match (kind.as_str(), value) {
+        ("choice", Json::Array(all)) => match all.iter().map(Json::as_str).collect::<Option<Vec<_>>>() {
+            Some(all) => Grammar::choice(&all),
+            None => return bad("structured_outputs.choice must be a list of texts"),
+        },
+        ("regex", Json::String(src)) => Grammar::regex(src),
+        ("grammar", Json::String(src)) => Grammar::gbnf(src),
+        ("json", Json::String(src)) => match serde_json::from_str(src) {
+            Ok(schema) => Grammar::json_schema(&schema),
+            Err(e) => return bad(format!("structured_outputs.json: {e}")),
+        },
+        ("json", schema) => Grammar::json_schema(schema),
+        ("json_object", Json::Bool(true)) => Ok(Grammar::json_object()),
+        ("choice" | "regex" | "grammar" | "json_object", _) => return bad(format!("structured_outputs.{kind} has a value of another type")),
+        _ => return bad(format!("structured_outputs.{kind} is not supported")),
+    };
+    grammar.map(Some).map_err(|e| Refusal(400, e.to_string(), None))
 }
 
 fn parse_tools(body: &Map<String, Json>) -> Result<(Vec<Json>, Vec<ToolDef>, ToolChoice), Refusal> {
