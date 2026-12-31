@@ -367,6 +367,14 @@ fn serve(
         page: !args.has("--no-webui"),
         // llama.cpp writes "choose for me" as -1.
         parallel: args.number::<i64>("--parallel")?.filter(|&n| n != -1).unwrap_or(4).max(1) as usize,
+        // In MiB, and -1 is without limit.
+        park: match args.number::<i64>("--cache-ram")? {
+            Some(mib) => usize::try_from(mib).map_or(usize::MAX, |mib| mib.saturating_mul(1 << 20)),
+            None => {
+                let ram = forja::Device::cpu().free_memory().map_or(u64::MAX, |m| m.total);
+                (ram / 4).min(8 << 30) as usize
+            }
+        },
         context: match args.number::<usize>("-c")? {
             None if !args.llama => Some(8192),
             given => given.filter(|&n| n > 0),

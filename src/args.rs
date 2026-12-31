@@ -110,6 +110,7 @@ const OPTIONS: &[Opt] = &[
     with(&["--models-dir"], &["serve"]),
     flag(&["--no-webui"], &["serve"]),
     with(&["--parallel", "-np"], &["serve", "bench"]),
+    with(&["--cache-ram", "-cram"], &["serve"]),
     // One text.
     flag(&["--no-display-prompt"], &["generate"]),
     flag(&["--ids"], &["generate"]),

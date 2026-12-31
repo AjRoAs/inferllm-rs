@@ -295,6 +295,14 @@ Qwen3.5, Dory 2.0 y Mamba resumen lo leído en un estado y no pueden volver a cu
 
 Hay 8 por hueco como mucho: se quedan la primera y las últimas. Están en la memoria del dispositivo. En Qwen3.5, cada una ocupa 1,07 MiB por capa de atención lineal con 16 cabezas de 128 × 128: unos 19 MiB con 18 de esas capas (calculado, no medido). La lectura se corta en esas posiciones, y eso cuesta un paso más por petición.
 
+## Conversaciones que pierden su hueco
+
+Hay `--parallel` huecos, y cada uno recuerda lo último que leyó. Cuando otra petición ocupa el de una conversación, lo leído se copia a la RAM, y si la conversación vuelve sigue desde ahí en vez de leerse entera. Vale para cualquier petición que empiece igual y con los mismos adaptadores.
+
+- **Límite:** el de [`--cache-ram`](CLI.md#servidor). Al llenarse salen las usadas hace más tiempo. Una que no cabe sola no se guarda.
+- **Tamaño:** el de sus claves y valores, sin el sitio reservado para crecer. En los modelos recurrentes se guardan también las copias del estado.
+- **Se pierden** al cambiar de modelo y al apagar el servidor. Si se acaba la memoria del dispositivo, lo que haya en los huecos se pierde; lo que ya estaba en la RAM, no.
+
 ## Métricas
 
 `/metrics` está siempre, sin `--metrics`, y pide la clave si hay una. Los totales son desde que arrancó el servidor, aunque cambie el modelo. Todos los nombres llevan delante `llamacpp:`.

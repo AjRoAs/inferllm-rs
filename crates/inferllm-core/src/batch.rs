@@ -5,7 +5,8 @@
 //! the prompts that are waiting to be read, so a long prompt does not stop the others. Those that
 //! write have their caches in a [`KvPool`], where a step of all takes as many operations as a step
 //! of one. The caches stay after a text ends: a prompt that starts like something already read
-//! continues from there.
+//! continues from there. What another text takes the place of can wait in the memory of the host: see
+//! [`Batch::park`].
 //!
 //! Texts with other strengths for the LoRA adapters of the model go through it in a pass of their own.
 
@@ -13,7 +14,7 @@ use crate::grammar::{Grammar, GrammarState, NO_TOKEN};
 use crate::model::{BATCH, Next, Part};
 use crate::{Model, Sampler, Session, TokenLogprob, Tokenizer};
 use forja::nn::KvPool;
-use forja::{DType, Error, Result};
+use forja::{DType, Device, Error, Result};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -120,12 +121,29 @@ impl Slot {
         self.job.as_ref().map_or(0, |j| j.tokens.len() - self.seen.len())
     }
 
+    /// Whether its cache can go back to `len` positions, of those it has.
+    fn reaches(&self, len: usize) -> bool {
+        match &self.cache {
+            Cache::Own(session) => session.reachable(len) == len,
+            Cache::Pooled(_) => true,
+        }
+    }
+
     /// Notes that `take` tokens of the job have been through the model.
     fn advance(&mut self, take: usize) {
         if let Some(job) = &self.job {
             self.seen.extend_from_slice(&job.tokens[self.seen.len()..][..take]);
         }
     }
+}
+
+/// What a slot had when another text took it, on the host.
+struct Parked {
+    session: Session,
+    seen: Vec<u32>,
+    strengths: Vec<f32>,
+    used: u64,
+    bytes: usize,
 }
 
 /// How many tokens two texts have in common from the start.
@@ -152,6 +170,9 @@ pub struct Batch<'a> {
     /// How many slots may work: fewer than there are after running out of memory.
     allowed: usize,
     waiting: VecDeque<Job>,
+    parked: Vec<Parked>,
+    /// Bytes that `parked` may take.
+    shelf: usize,
     context: usize,
     clock: u64,
     last: Pass,
@@ -179,10 +200,19 @@ impl<'a> Batch<'a> {
             empty,
             allowed: slots,
             waiting: VecDeque::new(),
+            parked: Vec::new(),
+            shelf: 0,
             context: context.min(model.config.context),
             clock: 0,
             last: Pass::default(),
         }
+    }
+
+    /// Lets what was read for the texts that lose their slot wait in up to `bytes` of the memory of the host, to go on
+    /// from there if they come back. The ones used longest ago leave first. Without it nothing waits.
+    pub fn park(mut self, bytes: usize) -> Batch<'a> {
+        self.shelf = bytes;
+        self
     }
 
     /// Tokens that a text can have, with its prompt.
@@ -289,6 +319,13 @@ impl<'a> Batch<'a> {
             let (source, kept) = (self.slots.iter().map(have).enumerate())
                 .max_by_key(|&(i, n)| (n, self.slots[i].job.is_none(), std::cmp::Reverse(i)))
                 .expect("there are slots");
+            let have = |p: &Parked| match common(&p.seen, usable) {
+                n if p.strengths == *strengths => p.session.reachable(n),
+                _ => 0,
+            };
+            let parked = self.parked.iter().map(have).enumerate().max_by_key(|&(_, n)| n);
+            let parked = parked.filter(|&(_, n)| n > kept && n >= WORTH);
+            let kept = parked.map_or(kept, |(_, n)| n);
             // Another text is reading the same beginning: wait for it instead of reading it twice.
             let reading = self.slots.iter().filter(|s| s.left() > 1);
             let alike = reading.filter_map(|s| s.job.as_ref()).filter(|j| j.strengths == *strengths);
@@ -302,14 +339,23 @@ impl<'a> Batch<'a> {
             }
             let from = &self.slots[source];
             // Going on in the same slot forgets the rest of what it holds: not for a short beginning.
-            let target = if from.job.is_none() && 2 * kept >= from.seen.len() {
+            let goes_on = parked.is_none() && from.job.is_none() && 2 * kept >= from.seen.len();
+            let target = if goes_on {
                 source
             } else {
                 let idle = (0..self.slots.len()).filter(|&i| self.slots[i].job.is_none());
                 idle.min_by_key(|&i| self.slots[i].used).expect("fewer work than there are")
             };
             let mut job = self.waiting.remove(next).expect("in the queue");
-            let kept = self.begin(source, target, kept);
+            let parked = parked.map(|(i, _)| {
+                self.clock += 1;
+                self.parked[i].used = self.clock;
+                self.parked[i].session.clone()
+            });
+            if !goes_on {
+                self.leave(target);
+            }
+            let kept = self.begin(source, target, kept, parked);
             let slot = &mut self.slots[target];
             slot.seen.extend_from_slice(&job.tokens[..kept]);
             slot.strengths.clone_from(&job.strengths);
@@ -321,18 +367,63 @@ impl<'a> Batch<'a> {
         }
     }
 
-    /// Leaves in slot `target` a cache with the first `kept` positions of `source`, and no tokens
-    /// noted. Returns how many there are: none if they are too few to copy or do not fit in memory.
-    fn begin(&mut self, source: usize, target: usize, kept: usize) -> usize {
-        let kept = if source == target || kept >= WORTH { kept } else { 0 };
-        let copy = || match &self.slots[source].cache {
+    /// Parks what slot `at` has, if it fits and there is nothing else with all of it.
+    fn leave(&mut self, at: usize) {
+        let slot = &self.slots[at];
+        let len = slot.seen.len();
+        if self.shelf == 0 || len < WORTH {
+            return;
+        }
+        let whole = |s: &Slot| s.strengths == slot.strengths && s.seen.starts_with(&slot.seen) && s.reaches(len);
+        if self.slots.iter().enumerate().any(|(i, s)| i != at && whole(s)) {
+            return;
+        }
+        let alike = |p: &Parked| p.strengths == slot.strengths;
+        let whole = |p: &&mut Parked| alike(p) && p.seen.starts_with(&slot.seen) && p.session.reachable(len) == len;
+        if let Some(same) = self.parked.iter_mut().find(whole) {
+            same.used = same.used.max(slot.used);
+            return;
+        }
+        let bytes = match &slot.cache {
+            Cache::Own(session) => session.bytes(),
+            Cache::Pooled(id) => self.pool.bytes(*id),
+        };
+        if bytes > self.shelf {
+            return;
+        }
+        // Of no use beside this one.
+        self.parked.retain(|p| !(alike(p) && slot.seen.starts_with(&p.seen) && slot.reaches(p.seen.len())));
+        while self.parked.iter().map(|p| p.bytes).sum::<usize>() > self.shelf - bytes {
+            let oldest = (0..self.parked.len()).min_by_key(|&i| self.parked[i].used).expect("they take memory");
+            self.parked.swap_remove(oldest);
+        }
+        let host = Device::cpu();
+        let copy = forja::attempt(|| match &slot.cache {
+            Cache::Own(session) => session.to_devices(|_| &host),
+            Cache::Pooled(id) => Session::of(self.pool.get_on(*id, len, &host)),
+        });
+        if let Ok(session) = copy {
+            let (seen, strengths) = (slot.seen.clone(), slot.strengths.clone());
+            self.parked.push(Parked { session, seen, strengths, used: slot.used, bytes });
+        }
+    }
+
+    /// Leaves in slot `target` a cache with the first `kept` positions of `source`, or of `parked` if there is one, and
+    /// no tokens noted. Returns how many there are: none if they are too few to copy or do not fit in memory.
+    fn begin(&mut self, source: usize, target: usize, kept: usize, parked: Option<Session>) -> usize {
+        let kept = if parked.is_some() || source == target || kept >= WORTH { kept } else { 0 };
+        let copy = || match (&self.slots[source].cache, parked) {
             _ if kept == 0 => self.empty.clone(),
-            Cache::Own(session) => {
+            (_, Some(mut session)) => {
+                session.truncate(kept);
+                self.model.take_in(&session)
+            }
+            (Cache::Own(session), None) => {
                 let mut session = session.clone();
                 session.truncate(kept);
                 session
             }
-            Cache::Pooled(id) => Session::of(self.pool.get(*id, kept)),
+            (Cache::Pooled(id), None) => Session::of(self.pool.get(*id, kept)),
         };
         let copy = forja::attempt(copy);
         let kept = if copy.is_ok() { kept } else { 0 };

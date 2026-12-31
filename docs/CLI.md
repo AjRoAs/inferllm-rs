@@ -139,6 +139,7 @@ Solo en `generate` y `chat`:
 |---|---|---|
 | `--host`, `--port` | `127.0.0.1`, 8080 | Dónde escucha |
 | `--parallel` (`-np`) | 4 | Textos a la vez; el resto espera. En `bench`, cuántos medir |
+| `--cache-ram` (`-cram`) | 8192, o un cuarto de la RAM si es menos | MiB de RAM para las [conversaciones que pierden su hueco](API.md#conversaciones-que-pierden-su-hueco); 0 no guarda ninguna y -1 no pone límite |
 | `--api-key`, `--api-key-file` | | Una sola clave. Mejor en `INFERLLM_API_KEY` o `LLAMA_API_KEY`: la línea de comandos la ven otros usuarios de la máquina |
 | `--alias` (`-a`) | nombre del archivo | Nombre del modelo en las respuestas |
 | `--models-dir` | | Carpeta con los modelos que se pueden cargar, descargar y borrar desde la página o la [API](API.md#modelos). Con ella `-m` no hace falta: arranca sin modelo |

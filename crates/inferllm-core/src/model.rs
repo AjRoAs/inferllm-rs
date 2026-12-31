@@ -971,6 +971,26 @@ impl Session {
         self.pos = len;
         len
     }
+    /// A copy on other devices, by the number of the layer, without the room for more positions.
+    pub(crate) fn to_devices<'d>(&self, device: impl Fn(usize) -> &'d Device) -> Session {
+        let caches = self.caches.iter().enumerate().map(|(i, c)| c.to_device(device(i))).collect();
+        let mut new = Session { caches, places: HashMap::new(), ..self.clone() };
+        new.states().for_each(|(i, t)| *t = t.to_device(device(i)));
+        new
+    }
+    /// What such a copy takes.
+    pub(crate) fn bytes(&self) -> usize {
+        let states: usize = self.clone().states().map(|(_, t)| t.dtype().bytes(t.len())).sum();
+        states + self.caches.iter().map(KvCache::bytes).sum::<usize>()
+    }
+    /// The tensors of the layers with linear attention or Mamba, now and at each point, with the number of the layer.
+    fn states(&mut self) -> impl Iterator<Item = (usize, &mut Tensor)> {
+        let points = self.points.iter_mut().map(|p| (&mut p.deltas, &mut p.mambas));
+        points.chain([(&mut self.deltas, &mut self.mambas)]).flat_map(|(deltas, mambas)| {
+            let deltas = deltas.iter_mut().enumerate().flat_map(|(i, s)| s.tensors().map(move |t| (i, t)));
+            deltas.chain(mambas.iter_mut().enumerate().flat_map(|(i, s)| s.tensors().map(move |t| (i, t))))
+        })
+    }
 }
 
 /// Tokens of one sequence that go through the layers together with those of others: see
@@ -1406,6 +1426,11 @@ impl Model {
     /// Number of tokens the model knows.
     pub fn vocabulary(&self) -> usize {
         self.embd.shape()[0]
+    }
+
+    /// Brings back a session that was on the host.
+    pub(crate) fn take_in(&self, session: &Session) -> Session {
+        session.to_devices(|i| self.layers.get(i).map_or(self.norm.device(), Layer::device))
     }
 
     /// An empty sequence. `cache` is the type keys and values are stored in.

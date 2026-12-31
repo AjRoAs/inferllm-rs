@@ -65,6 +65,8 @@ pub struct Options {
     pub page: bool,
     /// Texts generated at once; the others wait.
     pub parallel: usize,
+    /// Bytes of the memory of the host for the conversations that lose their place: see [`Batch::park`].
+    pub park: usize,
     /// Tokens of a text, prompt included. Without it, all that the model takes.
     pub context: Option<usize>,
     /// How keys and values are stored.
@@ -466,7 +468,7 @@ impl Host<'_> {
                 None => inbox.recv().ok(),
                 Some(Loaded { model, face, setup }) => {
                     let (parallel, cache) = (self.options.parallel, self.options.cache);
-                    let batch = || Batch::new(&model, &face.tokenizer, parallel, face.context, cache);
+                    let batch = || Batch::new(&model, &face.tokenizer, parallel, face.context, cache).park(self.options.park);
                     let order = setup.run(|| forja::no_grad(|| run(batch(), inbox, &face, &self.metrics)));
                     self.state().current = None;
                     drop(model);
