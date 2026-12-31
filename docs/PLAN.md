@@ -100,7 +100,6 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 |---|---|---|
 | Estados recurrentes: punto de control también al acabar el sistema y las herramientas | | Los que hay están al final del último mensaje y cada 4096 tokens: otra conversación con el mismo sistema lo relee si es más corto. `/completion` solo tiene los de cada 4096 |
 | Argumentos de una llamada según se escriben | llama.cpp, vLLM | Hoy cada llamada sale entera al final. Y una marca citada como texto detiene el stream hasta el final: solo debería contar si el modelo generó su token especial (bloomery) |
-| Empezar a escribir sin la caché dos veces en memoria | | Al acabar de leer, las claves y valores pasan enteros de la caché propia al sitio común. Un texto que cabe justo falla ahí; capa a capa bastaría con una de más |
 | [Guardar y recuperar huecos en disco](#huecos-en-disco) | llama.cpp, Strata, inferrax | El archivo es entrada no fiable: versión, huella del modelo y tamaños comprobados |
 | Reutilizar un trozo del medio del prompt | llama.cpp (`n_cache_reuse`) | No sirve con estados recurrentes |
 | `t_max_predict_ms`, `n_indent`, `post_sampling_probs`, `grammar_lazy`, `echo`, `suffix` | llama.cpp | Hoy son un error |
