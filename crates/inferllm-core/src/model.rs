@@ -955,21 +955,36 @@ impl Session {
     pub fn truncate(&mut self, len: usize) -> usize {
         let len = self.reachable(len);
         if len < self.len() {
-            self.points.retain(|p| p.len <= len);
-            match self.points.last() {
-                Some(point) if len > 0 => {
-                    self.deltas.clone_from(&point.deltas);
-                    self.mambas.clone_from(&point.mambas);
-                }
-                _ => {
-                    self.deltas.fill(DeltaState::default());
-                    self.mambas.fill(MambaState::default());
-                }
+            self.back_to(len);
+        }
+        len
+    }
+    /// [`Session::truncate`] after a [`Model::forward`] that did not get to its end, when some layers may have read
+    /// the tokens and others not. `len` is not more than there were before it.
+    pub(crate) fn undo(&mut self, len: usize) -> usize {
+        let len = match self.can_rewind() {
+            true => len,
+            // A state half read is of no use.
+            false => self.points.iter().map(|p| p.len).rfind(|&at| at <= len).unwrap_or(0),
+        };
+        self.back_to(len);
+        len
+    }
+    /// To a position that has a point, if the model needs them.
+    fn back_to(&mut self, len: usize) {
+        self.points.retain(|p| p.len <= len);
+        match self.points.last() {
+            Some(point) if len > 0 => {
+                self.deltas.clone_from(&point.deltas);
+                self.mambas.clone_from(&point.mambas);
+            }
+            _ => {
+                self.deltas.fill(DeltaState::default());
+                self.mambas.fill(MambaState::default());
             }
         }
         self.caches.iter_mut().for_each(|c| c.truncate(len));
         self.pos = len;
-        len
     }
     /// A copy on other devices, by the number of the layer, without the room for more positions.
     pub(crate) fn to_devices<'d>(&self, device: impl Fn(usize) -> &'d Device) -> Session {

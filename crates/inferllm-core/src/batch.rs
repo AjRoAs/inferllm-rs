@@ -20,6 +20,8 @@ use std::sync::Arc;
 
 /// Fewer common tokens than this are read again instead of copying a cache.
 const WORTH: usize = 16;
+/// A text that has no memory to read this many tokens at once fails.
+const FEW: usize = 16;
 /// Positions that a text gets in the pool from the start, if its limit is not lower.
 const RESERVED: usize = 512;
 
@@ -91,6 +93,8 @@ struct Job {
     mark: Option<usize>,
     grammar: Option<GrammarState>,
     started: bool,
+    /// How many tokens it had when it was read again with nothing else on the device.
+    alone: usize,
     strengths: Vec<f32>,
     /// The model with those strengths, if they are not the ones of the batch.
     model: Option<Arc<Model>>,
@@ -169,6 +173,8 @@ pub struct Batch<'a> {
     slots: Vec<Slot>,
     /// How many slots may work: fewer than there are after running out of memory.
     allowed: usize,
+    /// Rows of a step at most: fewer than [`BATCH`] after running out of memory.
+    rows: usize,
     waiting: VecDeque<Job>,
     parked: Vec<Parked>,
     /// Bytes that `parked` may take.
@@ -199,6 +205,7 @@ impl<'a> Batch<'a> {
             slots: (0..slots).map(slot).collect(),
             empty,
             allowed: slots,
+            rows: BATCH,
             waiting: VecDeque::new(),
             parked: Vec::new(),
             shelf: 0,
@@ -278,6 +285,7 @@ impl<'a> Batch<'a> {
             mark: r.mark,
             grammar: r.grammar.map(|g| g.state()),
             started: false,
+            alone: 0,
             strengths,
             model,
         });
@@ -362,6 +370,11 @@ impl<'a> Batch<'a> {
             if !job.started {
                 job.started = true;
                 events.push((job.id, Event::Start { cached: kept }));
+            }
+            if let Cache::Own(session) = &mut slot.cache {
+                // Without it the room for a long prompt doubles as it is read. Then it writes in the pool, if it can.
+                let more = if linear { RESERVED.min(job.limit - job.tokens.len()) } else { 0 };
+                session.reserve(job.tokens.len() + more);
             }
             slot.job = Some(job);
         }
@@ -452,7 +465,7 @@ impl<'a> Batch<'a> {
             let slot = &self.slots[i];
             (slot.left() > 1, slot.job.as_ref().map(|j| j.id))
         });
-        let mut room = BATCH.max(self.slots.len());
+        let mut room = self.rows.max(self.slots.len());
         let mut takes = vec![0; self.slots.len()];
         for i in order {
             let slot = &self.slots[i];
@@ -476,7 +489,7 @@ impl<'a> Batch<'a> {
                 done
             }
             Err(e) => {
-                self.recover(e, &mut events);
+                self.recover(e, &takes, &mut events);
                 return events;
             }
         };
@@ -533,6 +546,7 @@ impl<'a> Batch<'a> {
                 slot.used = self.clock;
                 // Somebody left: the others may fit again.
                 self.allowed = self.slots.len();
+                self.rows = BATCH;
             }
         }
         events
@@ -601,32 +615,142 @@ impl<'a> Batch<'a> {
         (ready, logits)
     }
 
-    /// After a step cut short, which leaves the caches half written: every text reads its tokens
-    /// again. Without memory, the caches that nobody uses go first, and then the newest text goes
-    /// back to the queue until another one ends. A text that does not fit alone fails, and so do all
-    /// of them if the device has another problem.
-    fn recover(&mut self, e: Error, events: &mut Vec<(u64, Event)>) {
-        let full = matches!(e, Error::OutOfMemory { .. });
-        let unused = self.slots.iter().any(|s| s.job.is_none() && !s.seen.is_empty());
+    /// After a step of `takes` cut short, which leaves caches half written. Without memory, those that nobody uses go
+    /// first, and then the newest text goes back to the queue until another one ends; what they had waits on the host,
+    /// if it may: see [`Batch::park`]. The others go on from where they were. A text that does not fit alone, not even
+    /// with nothing else on the device, fails, and so do all of them if the device has another problem.
+    fn recover(&mut self, e: Error, takes: &[usize], events: &mut Vec<(u64, Event)>) {
+        let working: Vec<usize> = (0..self.slots.len()).filter(|&i| self.slots[i].job.is_some()).collect();
+        if !matches!(e, Error::OutOfMemory { .. }) {
+            self.wipe();
+            return self.fail(e, events);
+        }
+        for (slot, _) in self.slots.iter_mut().zip(takes).filter(|(_, take)| **take > 0) {
+            // Of a text that was in a pass before the one cut short, the logits have been lost.
+            let most = slot.job.as_ref().map_or(0, |j| j.tokens.len() - 1);
+            let len = slot.seen.len().min(most);
+            let len = match &mut slot.cache {
+                Cache::Own(session) => session.undo(len),
+                Cache::Pooled(id) => {
+                    self.pool.truncate(*id, len);
+                    len
+                }
+            };
+            slot.seen.truncate(len);
+        }
+        let idle = |i: &usize| self.slots[*i].job.is_none() && !self.slots[*i].seen.is_empty();
+        let mut leaving: Vec<usize> = (0..self.slots.len()).filter(idle).collect();
+        if leaving.is_empty() {
+            if working.len() == 1 {
+                let (job, take) = (self.slots[working[0]].job.as_mut().expect("it works"), takes[working[0]]);
+                let len = job.tokens.len();
+                if take > FEW {
+                    // The fewer it reads at once, the less it takes.
+                    self.rows = take / 2;
+                } else if len > job.alone + job.alone / 4 {
+                    // Its cache and the pool can have more room than they need.
+                    job.alone = len;
+                    self.wipe();
+                } else {
+                    self.wipe();
+                    self.fail(e, events);
+                }
+                return;
+            }
+            self.allowed = working.len() - 1;
+            leaving.extend(working.into_iter().max_by_key(|&i| self.slots[i].job.as_ref().map(|j| j.id)));
+        }
+        for i in leaving {
+            if let Some(job) = self.slots[i].job.take() {
+                self.waiting.push_back(job);
+                self.clock += 1;
+                self.slots[i].used = self.clock;
+            }
+            self.leave(i);
+            self.slots[i].seen.clear();
+            if let Cache::Pooled(id) = std::mem::replace(&mut self.slots[i].cache, Cache::Own(self.empty.clone())) {
+                self.pool.remove(id);
+            }
+        }
+        // The queue is in order of arrival.
+        self.waiting.make_contiguous().sort_by_key(|j| j.id);
+        // If there is no memory for the copies either, it stays as it is.
+        let _ = forja::attempt(|| self.pool.trim());
+    }
+
+    /// Forgets what the slots have read, and gives the memory back.
+    fn wipe(&mut self) {
         self.pool.clear();
         for slot in &mut self.slots {
             slot.cache = Cache::Own(self.empty.clone());
             slot.seen.clear();
         }
-        if full && unused {
-            return;
-        }
-        let mut working: Vec<&mut Slot> = self.slots.iter_mut().filter(|s| s.job.is_some()).collect();
-        if full && working.len() > 1 {
-            self.allowed = working.len() - 1;
-            let newest = working.iter_mut().max_by_key(|s| s.job.as_ref().map(|j| j.id));
-            self.waiting.extend(newest.and_then(|s| s.job.take()));
-            // The queue is in order of arrival.
-            self.waiting.make_contiguous().sort_by_key(|j| j.id);
-            return;
-        }
-        for job in working.into_iter().filter_map(|s| s.job.take()) {
-            events.push((job.id, Event::Failed(e.to_string())));
+    }
+
+    /// Ends all the texts that have a slot.
+    fn fail(&mut self, e: Error, events: &mut Vec<(u64, Event)>) {
+        let jobs = self.slots.iter_mut().filter_map(|s| s.job.take());
+        events.extend(jobs.map(|job| (job.id, Event::Failed(e.to_string()))));
+        self.allowed = self.slots.len();
+        self.rows = BATCH;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Source;
+
+    /// The memory ends every few steps, when the caches already have the tokens of the step: the texts are the same, and
+    /// with room on the host only those of the step are read again, or those since a point if the state is linear.
+    #[test]
+    fn texts_go_on_after_a_step_cut_short() {
+        for name in ["small-qwen3moe", "small-qwen35", "small-mamba"] {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data").join(name);
+            let source = Source::open(dir, &forja::Setup::from_args(&mut vec!["--device=cpu".to_string()]).unwrap()).unwrap();
+            let (model, tokenizer) = (source.load().unwrap(), source.tokenizer().unwrap());
+            let text = |i: usize| (0..60 + i).map(|t| ((t * t * 7 + t * i + i) % model.vocabulary()) as u32).collect();
+            let run = |shelf: usize, every: usize| {
+                let mut batch = Batch::new(&model, &tokenizer, 3, 4096, None).park(shelf);
+                let (mut texts, mut read, mut steps, mut again) = (vec![Vec::new(); 5], 0, 0, 0);
+                for i in 0..5 {
+                    let sampler = Sampler::greedy();
+                    let ask = Request { prompt: text(i), max: 12, sampler, ignore_end: true, grammar: None, strengths: None, mark: Some(50) };
+                    assert_eq!(batch.submit(ask).unwrap(), i as u64 + 1);
+                }
+                while !batch.is_idle() {
+                    let events = forja::no_grad(|| batch.step());
+                    read += batch.last().read;
+                    for (id, event) in events {
+                        match event {
+                            Event::Token(token) => texts[id as usize - 1].push(token),
+                            Event::Failed(why) => panic!("{name}: {why}"),
+                            _ => {}
+                        }
+                    }
+                    steps += 1;
+                    assert!(steps < 500, "{name}: it does not end");
+                    if every > 0 && steps % every == 0 && batch.slots.iter().filter(|s| s.job.is_some()).count() > 1 {
+                        let before: usize = batch.slots.iter().filter(|s| s.job.is_some()).map(|s| s.seen.len()).sum();
+                        let takes: Vec<usize> = batch.slots.iter().map(|s| s.left().min(1)).collect();
+                        forja::no_grad(|| batch.run(&takes));
+                        batch.recover(Error::OutOfMemory("a test".into()), &takes, &mut Vec::new());
+                        let have = batch.slots.iter().map(|s| s.seen.len()).chain(batch.parked.iter().map(|p| p.seen.len()));
+                        again += before.saturating_sub(have.sum());
+                    }
+                }
+                (texts, read, again)
+            };
+            let (want, total, _) = run(0, 0);
+            assert!(want.iter().all(|t| t.len() == 12), "{name}");
+            for every in [3, 4, 7] {
+                let [(lost, more, _), (kept, less, again)] = [0, usize::MAX].map(|shelf| run(shelf, every));
+                assert!(lost == want && kept == want, "{name}, every {every} steps");
+                assert!(more > total && less < more, "{name}, every {every} steps: {total}, {more}, {less}");
+                if model.session(None).can_rewind() {
+                    assert_eq!((less, again), (total, 0), "{name}, every {every} steps");
+                }
+            }
         }
     }
 }

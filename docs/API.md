@@ -301,7 +301,18 @@ Hay `--parallel` huecos, y cada uno recuerda lo último que leyó. Cuando otra p
 
 - **Límite:** el de [`--cache-ram`](CLI.md#servidor). Al llenarse salen las usadas hace más tiempo. Una que no cabe sola no se guarda.
 - **Tamaño:** el de sus claves y valores, sin el sitio reservado para crecer. En los modelos recurrentes se guardan también las copias del estado.
-- **Se pierden** al cambiar de modelo y al apagar el servidor. Si se acaba la memoria del dispositivo, lo que haya en los huecos se pierde; lo que ya estaba en la RAM, no.
+- **Se pierden** al cambiar de modelo y al apagar el servidor.
+
+## Cuando se acaba la memoria del dispositivo
+
+No se para el servidor ni se pierde lo leído. Por este orden:
+
+1. **Salen las conversaciones que nadie usa,** a la RAM si caben en `--cache-ram`.
+2. **La petición más nueva vuelve a la cola** hasta que acabe otra. Con sitio en la RAM sigue desde donde estaba; sin él, relee.
+3. **La que queda sola lee en trozos cada vez menores,** que necesitan menos memoria.
+4. **Si ni así cabe, falla ella sola** y se sigue con las demás.
+
+En los modelos recurrentes, las peticiones del paso que se cortó vuelven a la última copia del estado.
 
 ## Métricas
 
