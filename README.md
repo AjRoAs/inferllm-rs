@@ -4,6 +4,8 @@
 
 Generación de texto con modelos GGUF y de Hugging Face sobre [forja-rs](https://github.com/AjRoAs/forja-rs): el modelo, el tokenizador, las plantillas de chat y el muestreo. forja-rs pone lo genérico (lectura de pesos, tablas RoPE, caché KV, atención con GQA, productos con pesos cuantizados); aquí va solo lo que es propio de un modelo de lenguaje.
 
+`forja-rs` es una dependencia por ruta: hay que clonarla junto a este repositorio.
+
 ```sh
 cargo run --release -- generate -m Qwen3-0.6B-Q8_0.gguf -p "The capital of France is" -n 64
 cargo run --release -- generate -m Qwen3-0.6B-GPTQ-Int4/ -p "..."          # directorio de Hugging Face
