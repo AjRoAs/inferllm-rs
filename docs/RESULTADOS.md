@@ -451,9 +451,11 @@ Los logits tras 109 tokens se separan de los de llama.cpp en 0,0002 como mucho, 
 | Falcon3 1B `Q4_K_M` | 155 | 96 | 26,8 | 21,5 |
 | SmolLM2 135M `Q8_0` | 730 | 453 | 110 | 107 |
 | SmolLM2 135M `Q4_K_M` | 798 | 440 | 109 | 104 |
-| Mamba 130M `f16` | 560 | 282 | 61 | **86** |
+| Mamba 130M `f16` | 410 | 243 | 60,5 | **68** |
 
 Antes de los productos nuevos de forja, escribir iba de 0,5 a 0,8 veces llama.cpp en todos. Las dos filas de SmolLM2 al escribir están dentro del ruido.
+
+Mamba se midió en otra tanda, tras quitar copias alrededor de sus productos: al escribir pasó de 0,71 a 0,89 veces llama.cpp. Es el único caso en que se pierde. Unos dos tercios de cada token son leer los pesos, a unos 23 GB/s, cerca del límite de esta memoria.
 
 ### Un modelo que no cabe en la RAM
 
