@@ -7,9 +7,9 @@
 //! depend on the number of passes and not on the text, so they are computed once, on loading.
 
 use crate::delta::{DeltaState, convolve, taps};
-use crate::model::{Attention, Config, Linear, Session, observed};
+use crate::model::{Attention, Config, Linear, Reader, Session, observed};
 use crate::source::Metadata;
-use forja::io::{Weight, Weights};
+use forja::io::Weight;
 use forja::io::gguf::Value;
 use forja::nn::{AttentionOptions, Projected};
 use forja::{DType, Error, Result, Tensor};
@@ -165,7 +165,7 @@ impl ProductShape {
 }
 
 impl Product {
-    fn load(w: &Weights, i: usize, c: &ProductShape) -> Result<Product> {
+    fn load(w: &Reader, i: usize, c: &ProductShape) -> Result<Product> {
         let linear = |s: &str| Linear::load(w, i, s);
         let values = c.heads * c.value;
         let norm = vector(w, &format!("blk.{i}.ssm_norm.weight"), values)?;
@@ -273,7 +273,7 @@ impl Product {
     }
 }
 
-fn vector(w: &Weights, name: &str, len: usize) -> Result<Tensor> {
+fn vector(w: &Reader, name: &str, len: usize) -> Result<Tensor> {
     let t = w.tensor(name)?.to_dtype(DType::F32);
     match t.shape() == [len] {
         true => Ok(t),
@@ -335,7 +335,7 @@ pub(crate) struct Looped {
 type Own<'a, 'b> = &'a mut [(usize, &'b mut Session)];
 
 impl Looped {
-    pub fn load(w: &Weights, c: &Config, shape: &LoopShape) -> Result<Looped> {
+    pub fn load(w: &Reader, c: &Config, shape: &LoopShape) -> Result<Looped> {
         // Not quantized, whatever the user chose for the matrices: this is done once.
         let apply = |name: &str, x: &Tensor| -> Result<Tensor> {
             let [m, b] = ["weight", "bias"].map(|end| w.tensor(&format!("{name}.{end}")));
@@ -373,6 +373,12 @@ impl Looped {
             Ok(Pass { entry: (k > 0).then(entry).transpose()?, exit: if k == 0 { &exit + 1.0 } else { exit } })
         });
         let passes = passes.collect::<Result<Vec<_>>>()?;
+        if shape.loops == 1 {
+            // They are for the passes after the first.
+            for name in ["loop_entry_gamma", "loop_entry_beta"].iter().chain(shape.mixing.then_some(&"loop_input_mix")) {
+                ["weight", "bias"].iter().for_each(|end| w.skip(&format!("{name}.{end}")));
+            }
+        }
         let block = |i: usize| -> Result<Block> {
             let linear = |s: &str| Linear::load(w, i, s);
             let p = |s: &str| format!("blk.{i}.{s}");

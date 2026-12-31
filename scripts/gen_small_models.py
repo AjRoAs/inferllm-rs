@@ -1,45 +1,34 @@
-"""Writes tests/data/small-{qwen35,hunyuan}: tiny models with random weights, stored like the
-published ones, and the logits that transformers gives with them in f64: in f32 it is off by 1.4e-4.
+"""Writes tests/data/small-*: a tiny model with random weights for each architecture of crates/inferllm-core/src/arch,
+stored like the published ones, and the logits that transformers gives with it in f64: in f32 it is off by 1.4e-4.
+That of Dory 2.0 is of gen_small_dory.py.
 
-Usage: python scripts/gen_small_models.py INDEX_TRANSLATE_DIR HY_MT2_DIR   (needs transformers 5.27)
+Usage: python scripts/gen_small_models.py [--out DIR] [NAME...]   (needs torch and transformers 5.27)
 
-Only the pre-tokenizer of those directories is used.
+To add one, write its line in MODELS. Its weights depend only on it, so the others stay as they are.
 """
 
+import argparse
 import json
 import pathlib
-import sys
 
 import torch
+import transformers as t
 from safetensors.torch import save_file
-from transformers import AutoModelForCausalLM, HunYuanDenseV1Config
-from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 
-root = pathlib.Path(__file__).parent.parent / "tests/data"
 VOCABULARY = 320
-IDS = [(7 * i * i + 3 * i + 5) % 256 for i in range(40)]
 
 
-def byte_chars():
-    plain = [*range(0x21, 0x7F), *range(0xA1, 0xAD), *range(0xAE, 0x100)]
-    rest = [b for b in range(256) if b not in plain]
-    chars = {b: chr(b) for b in plain} | {b: chr(256 + i) for i, b in enumerate(rest)}
-    return [chars[b] for b in range(256)]
+def usual(**more):
+    """The sizes of most of them."""
+    sizes = dict(
+        vocab_size=VOCABULARY, hidden_size=48, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
+        num_key_value_heads=2, max_position_embeddings=512, rms_norm_eps=1e-6, tie_word_embeddings=False,
+        eos_token_id=300, bos_token_id=301, pad_token_id=302,
+    )
+    return sizes | more
 
 
-def exact(model):
-    """The logits in f64, also where the model converts to f32 inside."""
-    real_float, real_to = torch.Tensor.float, torch.Tensor.to
-    wide = lambda a: torch.float64 if a is torch.float32 else a
-    torch.Tensor.float = torch.Tensor.double
-    torch.Tensor.to = lambda t, *a, **k: real_to(t, *map(wide, a), **{n: wide(x) for n, x in k.items()})
-    try:
-        return model(torch.tensor([IDS])).logits[0]
-    finally:
-        torch.Tensor.float, torch.Tensor.to = real_float, real_to
-
-
-qwen = Qwen3_5TextConfig(
+QWEN35 = dict(
     vocab_size=VOCABULARY, hidden_size=48, intermediate_size=64, num_hidden_layers=4, num_attention_heads=2,
     num_key_value_heads=1, head_dim=32, linear_conv_kernel_dim=4, linear_key_head_dim=12, linear_value_head_dim=20,
     linear_num_key_heads=3, linear_num_value_heads=3, max_position_embeddings=512, rms_norm_eps=1e-6,
@@ -49,55 +38,196 @@ qwen = Qwen3_5TextConfig(
         mrope_interleaved=True,
     ),
 )
-hunyuan = HunYuanDenseV1Config(
+HUNYUAN = dict(
     vocab_size=VOCABULARY, hidden_size=48, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
     num_key_value_heads=2, head_dim=16, max_position_embeddings=512, rms_norm_eps=1e-5, tie_word_embeddings=True,
     eos_token_id=300, bos_token_id=301, pad_token_id=302,
     rope_parameters=dict(rope_type="dynamic", rope_theta=10000.0, alpha=1000.0, factor=1.0),
 )
-for name, config, source in [("small-qwen35", qwen, sys.argv[1]), ("small-hunyuan", hunyuan, sys.argv[2])]:
-    torch.manual_seed(3)
-    model = AutoModelForCausalLM.from_config(config, dtype=torch.float32).eval()
-    with torch.no_grad():
-        for key, p in model.named_parameters():
-            if key.endswith("A_log"):
-                p.copy_(torch.log(torch.linspace(0.05, 6.0, p.numel())))
-            elif key.endswith("dt_bias"):
-                p.copy_(torch.linspace(-3.0, 0.5, p.numel()))
-            elif "norm" in key:
-                # Away from 0 and from 1, in the way that each kind of norm stores them.
-                around = 0.0 if name == "small-qwen35" and "linear_attn.norm" not in key else 1.0
-                p.copy_(around + 0.3 * torch.randn_like(p))
-            else:
-                p.normal_(0.0, 0.5 if "conv1d" in key else 0.15 if "embed" not in key else 1.0)
-        tensors = {k: v.clone().contiguous() for k, v in model.state_dict().items() if k != "lm_head.weight"}
-        logits = exact(model.double())
-    target = root / name
-    target.mkdir(parents=True, exist_ok=True)
-    written = config.to_dict()
-    if name == "small-qwen35":
-        # As a model that also reads images: with parts that a text does not use.
-        tensors = {k.replace("model.", "model.language_model.", 1): v for k, v in tensors.items()}
-        tensors["model.visual.patch_embed.proj.weight"] = torch.zeros(2, 2)
-        tensors["mtp.norm.weight"] = torch.zeros(2)
-        written = dict(model_type="qwen3_5", text_config=written, tie_word_embeddings=True, vision_config={})
+MIXTRAL = dict(
+    vocab_size=VOCABULARY, hidden_size=48, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
+    num_key_value_heads=2, head_dim=12, num_local_experts=4, num_experts_per_tok=2, max_position_embeddings=512,
+    rms_norm_eps=1e-5, rope_theta=10000.0, tie_word_embeddings=True, eos_token_id=300,
+)
+MAMBA = dict(
+    vocab_size=VOCABULARY, hidden_size=48, state_size=8, num_hidden_layers=2, conv_kernel=4, expand=2,
+    intermediate_size=96, time_step_rank=4, use_bias=False, use_conv_bias=True, layer_norm_epsilon=1e-5,
+    tie_word_embeddings=True, eos_token_id=300,
+)
+# As those published: only Qwen3-MoE scales the weights of the chosen experts to add up to 1.
+QWEN_MOE = dict(
+    vocab_size=VOCABULARY, hidden_size=48, intermediate_size=64, moe_intermediate_size=32, num_hidden_layers=2,
+    num_attention_heads=4, num_key_value_heads=2, num_experts=6, num_experts_per_tok=3, max_position_embeddings=512,
+    rms_norm_eps=1e-6, tie_word_embeddings=False, eos_token_id=300,
+)
+# With a window shorter than the text, and layers with it and without it.
+GEMMA = dict(head_dim=16, tie_word_embeddings=True, sliding_window=9, query_pre_attn_scalar=16)
+
+MODELS = {
+    "llama": (t.LlamaForCausalLM, lambda: t.LlamaConfig(**usual(rope_parameters=dict(
+        rope_type="llama3", rope_theta=10000.0, factor=8.0, low_freq_factor=1.0, high_freq_factor=4.0,
+        original_max_position_embeddings=32)))),
+    # The text passes the positions that it was trained with, so its queries grow.
+    "mistral3": (t.Ministral3ForCausalLM, lambda: t.Ministral3Config(**usual(head_dim=16, rope_parameters=dict(
+        rope_type="yarn", rope_theta=1000000.0, factor=16.0, original_max_position_embeddings=16, beta_fast=32.0,
+        beta_slow=1.0, mscale=1.0, mscale_all_dim=1.0, llama_4_scaling_beta=0.1)))),
+    "qwen2": (t.Qwen2ForCausalLM, lambda: t.Qwen2Config(**usual())),
+    "qwen3": (t.Qwen3ForCausalLM, lambda: t.Qwen3Config(**usual(head_dim=16))),
+    "qwen2moe": (t.Qwen2MoeForCausalLM, lambda: t.Qwen2MoeConfig(
+        **QWEN_MOE, shared_expert_intermediate_size=40, norm_topk_prob=False)),
+    "qwen3moe": (t.Qwen3MoeForCausalLM, lambda: t.Qwen3MoeConfig(**QWEN_MOE, head_dim=16, norm_topk_prob=True)),
+    "qwen35": (t.Qwen3_5ForCausalLM, lambda: t.Qwen3_5TextConfig(**QWEN35)),
+    "gemma": (t.GemmaForCausalLM, lambda: t.GemmaConfig(**usual(head_dim=16, tie_word_embeddings=True))),
+    "gemma2": (t.Gemma2ForCausalLM, lambda: t.Gemma2Config(**usual(
+        **GEMMA, num_hidden_layers=3, attn_logit_softcapping=5.0, final_logit_softcapping=3.0))),
+    "gemma3": (t.Gemma3ForCausalLM, lambda: t.Gemma3TextConfig(**usual(
+        **GEMMA, num_hidden_layers=7, rope_parameters=dict(
+            full_attention=dict(rope_type="linear", rope_theta=1000000.0, factor=2.0),
+            sliding_attention=dict(rope_type="default", rope_theta=10000.0))))),
+    "hunyuan": (t.HunYuanDenseV1ForCausalLM, lambda: t.HunYuanDenseV1Config(**HUNYUAN)),
+    "mixtral": (t.MixtralForCausalLM, lambda: t.MixtralConfig(**MIXTRAL)),
+    "mamba": (t.MambaForCausalLM, lambda: t.MambaConfig(**MAMBA)),
+}
+# Those whose text is a part of a model that also reads images, with the parts that a text does not use.
+OUTER = {"qwen35": "qwen3_5", "gemma3": "gemma3", "mistral3": "mistral3"}
+# The first two that there were have a longer text, other weights and one more token.
+FIRST = ["qwen35", "hunyuan"]
+
+QWEN = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+"
+    r"|\s+(?!\S)|\s+"
+)
+SPLITS = {
+    "hunyuan": [
+        r"\p{N}{1,3}",
+        "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
+        "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+"
+        "| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+",
+    ]
+}
+
+
+def byte_chars():
+    plain = [*range(0x21, 0x7F), *range(0xA1, 0xAD), *range(0xAE, 0x100)]
+    rest = [b for b in range(256) if b not in plain]
+    chars = {b: chr(b) for b in plain} | {b: chr(256 + i) for i, b in enumerate(rest)}
+    return [chars[b] for b in range(256)]
+
+
+def exact(model, ids):
+    """The logits in f64, also where the model converts to f32 inside."""
+    real_float, real_to = torch.Tensor.float, torch.Tensor.to
+    wide = lambda a: torch.float64 if a is torch.float32 else a
+    torch.Tensor.float = torch.Tensor.double
+    torch.Tensor.to = lambda t, *a, **k: real_to(t, *map(wide, a), **{n: wide(x) for n, x in k.items()})
+    try:
+        return model(torch.tensor([ids])).logits[0]
+    finally:
+        torch.Tensor.float, torch.Tensor.to = real_float, real_to
+
+
+def fill(name, key, p):
+    """Random weights, with norms away from 0 and from 1 in the way that each one stores them."""
+    first = name in FIRST
+    if key.endswith("A_log"):
+        first_, last = (0.05, 6.0) if first else (0.5, 4.0)
+        p.copy_(torch.log(torch.linspace(first_, last, p.numel())).reshape_as(p))
+    elif key.endswith("dt_bias"):
+        p.copy_(torch.linspace(-3.0, 0.5, p.numel()))
+    elif key.endswith("dt_proj.bias"):
+        p.copy_(torch.linspace(-2.0, 0.2, p.numel()))
+    elif key.endswith(".D"):
+        p.copy_(1.0 + 0.2 * torch.randn_like(p))
+    elif "norm" in key:
+        zero = name.startswith("gemma") or name == "qwen35" and "linear_attn.norm" not in key
+        p.copy_((0.0 if zero else 1.0) + (0.3 if first else 0.2) * torch.randn_like(p))
+    elif "gate" in key and name == "mixtral" or key.endswith("mlp.gate.weight"):
+        # Well-separated router weights so top-k never ties between f32 and f64.
+        p.normal_(0.0, 0.8)
     else:
-        written["rope_scaling"] = dict(type="dynamic", alpha=1000.0, factor=1.0)
-        written["rope_theta"] = 10000.0
-        del written["rope_parameters"]
-    save_file(tensors, target / "model.safetensors", metadata={"format": "pt"})
-    (target / "config.json").write_text(json.dumps(written, indent=1) + "\n")
-    pre = json.load(open(pathlib.Path(source) / "tokenizer.json"))["pre_tokenizer"]
+        convolution = 0.5 if first else 0.4
+        p.normal_(0.0, convolution if "conv1d" in key else 0.15 if "embed" not in key else 1.0)
+
+
+def by_expert(tensors):
+    """Those of each expert apart, as in the files of Qwen, and not stacked as transformers has them."""
+    out = {}
+    for key, t in tensors.items():
+        start, stacked, which = key.partition(".experts.")
+        if not stacked:
+            out[key] = t
+            continue
+        for e, one in enumerate(t):
+            parts = zip(("gate_proj", "up_proj"), one.chunk(2)) if which == "gate_up_proj" else [(which, one)]
+            for proj, part in parts:
+                out[f"{start}.experts.{e}.{proj}.weight"] = part.clone()
+    return out
+
+
+def write_tokenizer(name, target):
+    steps = [
+        dict(type="Split", pattern=dict(Regex=regex), behavior="Isolated", invert=False)
+        for regex in SPLITS.get(name, [QWEN])
+    ]
+    steps.append(dict(type="ByteLevel", add_prefix_space=False, trim_offsets=name in SPLITS, use_regex=False))
     tokenizer = dict(
         added_tokens=[dict(id=300, content="<|end|>", special=True)],
-        pre_tokenizer=pre,
+        pre_tokenizer=dict(type="Sequence", pretokenizers=steps),
         post_processor=None,
         model=dict(type="BPE", vocab={c: i for i, c in enumerate(byte_chars())}, merges=[]),
     )
-    (target / "tokenizer.json").write_text(json.dumps(tokenizer, ensure_ascii=False))
-    # A token that only this file has, as in Index-Translate.
-    decoder = {"303": dict(content="<think>", special=False)}
-    (target / "tokenizer_config.json").write_text(json.dumps(dict(eos_token="<|end|>", added_tokens_decoder=decoder)))
+    (target / "tokenizer.json").write_text(json.dumps(tokenizer, ensure_ascii=False), encoding="utf-8")
+    about = dict(eos_token="<|end|>")
+    if name in FIRST:
+        # A token that only this file has, as in Index-Translate.
+        about["added_tokens_decoder"] = {"303": dict(content="<think>", special=False)}
+    (target / "tokenizer_config.json").write_text(json.dumps(about))
+
+
+def write(name, out):
+    cls, config = MODELS[name][0], MODELS[name][1]()
+    # The other ways to calculate attention have no limit on its scores.
+    config._attn_implementation = "eager"
+    config._experts_implementation = "eager"
+    ids = [(7 * i * i + 3 * i + 5) % 256 for i in range(40 if name in FIRST else 32)]
+    torch.manual_seed(3 if name in FIRST else 7)
+    model = cls(config).to(torch.float32).eval()
+    with torch.no_grad():
+        for key, p in model.named_parameters():
+            fill(name, key, p)
+        tensors = {
+            k: v.clone().contiguous()
+            for k, v in model.state_dict().items()
+            if k != "lm_head.weight" or not config.tie_word_embeddings
+        }
+        logits = exact(model.double(), ids)
+
+    target = out / f"small-{name}"
+    target.mkdir(parents=True, exist_ok=True)
+    written = config.to_dict()
+    if name in ("qwen2moe", "qwen3moe"):
+        tensors = by_expert(tensors)
+    if name in OUTER:
+        tensors = {k.replace("model.", "model.language_model.", 1): v for k, v in tensors.items()}
+        tensors["model.visual.patch_embed.proj.weight"] = torch.zeros(2, 2)
+        tensors["mtp.norm.weight"] = torch.zeros(2)
+        tied = config.tie_word_embeddings
+        written = dict(model_type=OUTER[name], text_config=written, tie_word_embeddings=tied, vision_config={})
+    if name == "hunyuan":
+        written |= dict(rope_scaling=dict(type="dynamic", alpha=1000.0, factor=1.0), rope_theta=10000.0)
+        del written["rope_parameters"]
+    save_file(tensors, target / "model.safetensors", metadata={"format": "pt"})
+    (target / "config.json").write_text(json.dumps(written, indent=1) + "\n")
+    write_tokenizer(name, target)
     rows = [[round(x, 5) for x in row] for row in logits.tolist()]
-    (target / "logits.json").write_text(json.dumps(dict(ids=IDS, logits=rows)))
-    print(name, logits.shape, float(logits.std()), sum(f.stat().st_size for f in target.iterdir()))
+    (target / "logits.json").write_text(json.dumps(dict(ids=ids, logits=rows)))
+    print(name, tuple(logits.shape), float(logits.std()), sum(f.stat().st_size for f in target.iterdir()))
+
+
+if __name__ == "__main__":
+    args = argparse.ArgumentParser()
+    args.add_argument("--out", type=pathlib.Path, default=pathlib.Path(__file__).parent.parent / "tests/data")
+    args.add_argument("names", nargs="*", metavar="NAME")
+    args = args.parse_args()
+    for name in args.names or MODELS:
+        write(name, args.out)

@@ -111,7 +111,7 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 - **Gramáticas GBNF con recursión por la izquierda** (`root ::= root "a" | "b"`): se ignoran las alternativas que la usan. Solo es un error si no queda ninguna.
 - **NTK** solo está comprobado contra las frecuencias de transformers: llama.cpp no lo tiene.
 - **Jinja:** faltan `include`, `call`, herencia y bucles recursivos. `| safe` no escapa el texto que se le suma, como sí hace Jinja2.
-- De Hugging Face, lo que no se reconoce es un error al abrir, no un texto malo: otros tipos de modelo o de RoPE, ventanas de atención, otro pre-tokenizador, bitsandbytes de 8 bits o tensores de más.
+- Lo que no se reconoce es un error al cargar, no un texto malo. De Hugging Face: otros tipos de modelo o de RoPE, ventanas de atención, otro pre-tokenizador, bitsandbytes de 8 bits o tensores de más. De GGUF: otra arquitectura, otro pre-tokenizador o un tensor que el modelo no usa. Una clave de GGUF que no se conozca se ignora sin avisar.
 - De los modelos que cuantizan también las activaciones o la caché (NVFP4, MXFP8) solo se usan los pesos: lo demás sigue en `f32`.
 - El texto no se normaliza a NFC, como en llama.cpp. El `tokenizer.json` de Qwen lo pide, así que un acento escrito como carácter aparte da otros tokens que en transformers.
 - Si `model.safetensors.index.json` nombra un tensor que el archivo no tiene (pasa en shuyuej/Llama-3.2-1B-Instruct-GPTQ), abre el archivo directamente: `-m DIR/model.safetensors`.

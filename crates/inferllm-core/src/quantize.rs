@@ -260,8 +260,8 @@ fn awq_layer(
         let arch = &model.config.arch;
         let name = hugging_face_name(arch, &format!("{prefix}{name}.weight")).unwrap();
         let norm = norm.to_device(&forja::Device::cpu());
-        // Gemma's files have what is added to 1.
-        out.insert(name, if arch.starts_with("gemma") { &norm - 1.0 } else { norm });
+        let offset = crate::arch::named(arch).map_or(0.0, |a| a.norm_offset);
+        out.insert(name, if offset != 0.0 { &norm - offset } else { norm });
     }
 
     let factors = [Some(&query), output.as_ref(), Some(&feed), Some(&down)];

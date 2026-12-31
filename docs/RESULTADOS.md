@@ -423,7 +423,7 @@ Qwen2.5-0.5B-Instruct, 4 bits, grupos de 128; GPTQ simétrico con amortiguación
 
 29 de diciembre de 2026 (rama `stage5-pesos-llm`).
 
-- **Arquitecturas (`tests/small_models.rs`, `tests/batch.rs`, `scripts/gen_stage5_models.py`):** modelos pequeños con pesos aleatorios de Mixtral (`mixtral`, 4 expertos, `top_k = 2`, GQA 4/2) y Mamba (`mamba`, `d_model = 48`, `d_state = 8`, `d_conv = 4`) comparados contra `transformers` 5.x en `f64` (pasada entera, sesión por tramos, `truncate`, conversión a GGUF y `Batch`). Diferencia máxima `< 1e-4` en CPU y `< 2e-4` en CUDA en ambos.
+- **Arquitecturas (`tests/small_models.rs`, `tests/batch.rs`, `scripts/gen_small_models.py`):** modelos pequeños con pesos aleatorios de Mixtral (`mixtral`, 4 expertos, `top_k = 2`, GQA 4/2) y Mamba (`mamba`, `d_model = 48`, `d_state = 8`, `d_conv = 4`) comparados contra `transformers` 5.x en `f64` (pasada entera, sesión por tramos, `truncate`, conversión a GGUF y `Batch`). Diferencia máxima `< 1e-4` en CPU y `< 2e-4` en CUDA en ambos.
 - **Servidor (`tests/server.rs`, `crates/inferllm-core/src/grammar.rs`):** `logprobs` y `top_logprobs` (en `/v1/completions` y `/v1/chat/completions`, con y sin streaming), `presence_penalty`, `frequency_penalty`, `logit_bias`, salida restringida byte a byte (GBNF, `response_format: json_object` y `json_schema`) y `tools` / `tool_choice` (`none`, `auto`, `required`, función concreta, `role: "tool"` y `finish_reason: "tool_calls"`). 10 de 10 pruebas HTTP reales pasan.
 - **Decodificación especulativa (`tests/speculate.rs`, `generate` y `serve` con `--draft MODELO`):** el mismo texto, token a token, que sin borrador, en CPU y en Vulkan por software, con cualquier muestreo, penalización y gramática. Tanto si el borrador es el propio modelo como si es uno de 1 capa que falla casi siempre. Rechaza los modelos cuyo estado no puede volver atrás (Mamba, DeltaNet).
 
@@ -450,6 +450,25 @@ Qwen2.5-0.5B-Instruct, 4 bits, grupos de 128; GPTQ simétrico con amortiguación
 - **Velocidad:** las salidas de los expertos se juntan de una vez. Con 64 expertos del tamaño de los de Qwen3-30B-A3B en `Q8_0`, 2 capas y 512 tokens de prompt, de 2109 y 2329 tokens/s a 2662 y 2575 (dos pasadas alternas). Al generar de uno en uno no cambia: la diferencia es menor que el ruido.
 
 Sin probar: GPU y modelos reales.
+
+## Un archivo por arquitectura
+
+31-12-2026. El cambio de la [fase 1](PLAN.md#fase-1-un-archivo-por-arquitectura) no cambia ningún resultado:
+
+- **Antes contra después, bit a bit, en CPU y en CUDA:** los mismos logits en modelos al azar de las 13 arquitecturas, desde el directorio de Hugging Face y desde su copia en GGUF, de una vez y por partes. También los mismos metadatos, ajustes y mensajes de error con unas 60 variantes de `config.json` en 20 tipos de modelo y 30 de las claves de GGUF en 16 nombres. La única diferencia: un archivo de Dory con dos fallos a la vez avisa antes del otro.
+- **Contra transformers 5.27.1 en `f64`:** `llama`, `mistral3`, `qwen2`, `qwen3`, `gemma`, `gemma2` y `gemma3` tienen ahora modelo pequeño (`scripts/gen_small_models.py`), como las demás. Diferencia máxima `< 1e-4` en CPU, CUDA, OpenCL y Vulkan. El de `gemma2` tiene ventana y topes; el de `gemma3`, dos juegos de posiciones; el de `mistral3`, YaRN y consultas que crecen.
+- **Tensores que nadie lee:** cinco modelos reales en GGUF (tres Qwen2, S1-mini y Dory 2.0 4B) se abren sin falsas alarmas.
+
+Velocidad con Qwen2.5-0.5B-Instruct `Q8_0`, alternando los dos programas, en tokens/s:
+
+| | Antes | Después |
+|---|---:|---:|
+| CUDA (RTX 5070 Laptop), leer 512, media de 15 | 23.439 | 23.815 |
+| CUDA, escribir 128, media de 15 | 245,7 | 247,6 |
+| CPU, leer 128, media de 4 | 555 | 590 |
+| CPU, escribir 32, media de 4 | 50,9 | 52,1 |
+
+Las diferencias son menores que las que hay entre dos rondas del mismo programa.
 
 ## Dory 2.0 (`dory2`)
 

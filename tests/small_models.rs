@@ -1,10 +1,27 @@
-//! Tiny models with random weights against transformers: scripts/gen_small_models.py and gen_stage5_models.py
-//! write them, and scripts/gen_small_lora.py their adapters. Real models are in docs/RESULTADOS.md.
+//! Tiny models with random weights against transformers: scripts/gen_small_models.py writes them, and
+//! scripts/gen_small_lora.py their adapters. Real models are in docs/RESULTADOS.md.
 
 use forja::io::{Adapter, Recipe, gguf};
 use forja::{Device, Setup, Tensor};
 use inferllm_rs::{Lora, Source, gguf_names};
 use std::path::PathBuf;
+
+/// One of each architecture at least, and Dory 2.0 apart.
+const MODELS: [&str; 13] = [
+    "small-llama",
+    "small-mixtral",
+    "small-mistral3",
+    "small-qwen2",
+    "small-qwen3",
+    "small-qwen2moe",
+    "small-qwen3moe",
+    "small-qwen35",
+    "small-gemma",
+    "small-gemma2",
+    "small-gemma3",
+    "small-hunyuan",
+    "small-mamba",
+];
 
 fn setup() -> Setup {
     let id = std::env::var("FORJA_TEST_DEVICE").unwrap_or_else(|_| "cpu".into());
@@ -48,8 +65,52 @@ fn close(got: &[f32], want: &[f32], what: &str) {
 }
 
 #[test]
+fn every_architecture_has_a_small_model() {
+    let of = |path: PathBuf| {
+        let source = Source::open(path, &Setup::default()).unwrap();
+        source.metadata["general.architecture"].as_str().unwrap().to_string()
+    };
+    let mut have: Vec<String> = MODELS.iter().map(|name| of(dir(name))).collect();
+    have.push(of(dir("small-dory").join("model.gguf")));
+    for arch in inferllm_rs::architectures() {
+        assert!(have.iter().any(|a| a == arch), "{arch} has no small model: see scripts/gen_small_models.py");
+    }
+}
+
+/// A tensor that the model does not use would give other text without a word.
+#[test]
+fn tensors_that_nobody_reads_are_errors() {
+    let temp = |what: &str| std::env::temp_dir().join(format!("inferllm-{what}-{}.gguf", std::process::id()));
+    let (plain, path) = (temp("read"), temp("unread"));
+    Source::open(dir("small-qwen3"), &Setup::default()).unwrap().save(&plain).unwrap();
+    let source = Source::open(&plain, &Setup::default()).unwrap();
+    let mut metadata = source.metadata.clone();
+    let names: Vec<String> = source.weights.names().map(String::from).collect();
+    let mut tensors: std::collections::BTreeMap<_, _> =
+        names.into_iter().map(|n| (n.clone(), source.weights.tensor(&n).unwrap())).collect();
+    drop(source);
+    let mut load = |name: &str, layers: u32, guessing: u32| {
+        metadata.insert("qwen3.block_count".into(), gguf::Value::U32(layers));
+        metadata.insert("qwen3.nextn_predict_layers".into(), gguf::Value::U32(guessing));
+        tensors.insert(name.into(), Tensor::zeros(&[48], &Device::cpu()));
+        gguf::save(&path, &metadata, &tensors).unwrap();
+        tensors.remove(name);
+        Source::open(&path, &setup()).unwrap().load().map(|_| ()).map_err(|e| e.to_string())
+    };
+    let why = load("blk.1.ffn_norm.bias", 2, 0).unwrap_err();
+    assert!(why.contains("blk.1.ffn_norm.bias"), "{why}");
+    assert!(load("blk.2.attn_norm.weight", 2, 0).is_err());
+    // Those of the layers that guess several tokens at once.
+    load("blk.2.attn_norm.weight", 3, 1).unwrap();
+    // The tensors are still in their file.
+    drop(tensors);
+    std::fs::remove_file(plain).unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn logits_are_those_of_transformers() {
-    for name in ["small-qwen35", "small-hunyuan", "small-mixtral", "small-qwen2moe", "small-qwen3moe", "small-mamba"] {
+    for name in MODELS {
         let source = Source::open(dir(name), &setup()).unwrap();
         let model = source.load().unwrap();
         let (ids, want) = case(name);
@@ -134,7 +195,7 @@ fn layers_that_repeat() {
 /// A GGUF file made from the directory gives the same.
 #[test]
 fn converted_models_are_the_same() {
-    for name in ["small-qwen35", "small-hunyuan", "small-mixtral", "small-qwen2moe", "small-qwen3moe", "small-mamba"] {
+    for name in MODELS {
         let path =
             std::env::temp_dir().join(format!("inferllm-{name}-{}.gguf", std::process::id()));
         Source::open(dir(name), &Setup::default())

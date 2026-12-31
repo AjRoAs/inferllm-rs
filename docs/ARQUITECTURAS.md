@@ -1,6 +1,6 @@
 # Arquitecturas: un archivo cada una
 
-Es el diseño de la fase 1 del [plan](PLAN.md). **Todavía no está hecho.** Hoy el nombre de la arquitectura se consulta en seis archivos de `src/`, en unas 80 líneas: la mitad, en `crates/inferllm-core/src/source/config.rs`.
+Es la fase 1 del [plan](PLAN.md). **Hecho:** el registro, un archivo para cada una de las 13 de hoy, y el error por tensores que nadie lee. **Sin hacer:** el archivo externo (fase 1b) y las piezas que ninguna de esas 13 usa.
 
 ## ¿Se puede?
 
@@ -17,23 +17,22 @@ Un archivo de llama.cpp tiene una mediana de 200 líneas porque repite el grafo 
 ## Diseño
 
 ```text
-crates/inferllm-core/src/arch.rs        el descriptor y el registro
-crates/inferllm-core/src/arch/olmo2.rs  una arquitectura
+crates/inferllm-core/src/arch.rs         el descriptor y la lista de todas
+crates/inferllm-core/src/arch/gemma2.rs  una arquitectura
 ```
 
-Un descriptor dice:
+El resto del motor no pregunta nunca de qué arquitectura es un modelo: lee los campos del descriptor, o lo que este puso en `Config`. Un descriptor (`Arch`) dice en qué se aparta de LLaMA:
 
-| Parte | Contenido |
+| Parte | Campos |
 |---|---|
-| Nombres | El de GGUF y los `model_type` de Hugging Face |
-| Claves | Valores por defecto, traducción de `config.json` y lo que se rechaza |
-| Tensores | Solo los nombres que se salen de la tabla común, y sus transformaciones (el `+ 1` de Gemma) |
-| Entrada | Escala, posiciones aprendidas, norma |
-| Capas | Una lista: cada capa dice su esquema, su mezclador, su FFN y su norma |
-| Salida | Norma, bias, escala, tope |
-| Texto | `pre` por defecto y lector de herramientas, si es propio |
+| Nombres | `name`, el de GGUF; `hugging_face`, los `model_type`; `outer`, el del modelo que además lee imágenes |
+| Desde GGUF | `build` hace el `Config`, casi siempre a partir de `Config::usual`; `interleaved`, cómo giran las posiciones |
+| Desde `config.json` | `defaults`, `activations`, `local_rope`, `partial_rope`, `query_growth`, `rope_base`, `windows` y `extra`; o `translate`, si no se parece a las demás |
+| Tensores | `root`, `layer`, `alone` y `outside`, los nombres; `norm_offset` y `remap`, lo que GGUF guarda de otra forma |
 
-Las capas son una lista, no un ajuste global, porque los híbridos (Jamba, Granite 4, Qwen3.5) cambian de una a otra.
+`Config` es el plan del modelo: lo que cambia de una capa a otra (la ventana, la atención lineal) ya es una lista con un valor por capa.
+
+**Las piezas que faltan** se escriben con la primera arquitectura que las pida, en las fases 3, 6 y 7. Hoy hay esquema en serie, RMSNorm, FFN con compuerta (SiLU o GELU), expertos con softmax, atención GQA, delta, Mamba 1 y el grafo de Dory. Esta es la lista completa a la que se quiere llegar:
 
 | Pieza | Variantes |
 |---|---|
@@ -57,27 +56,23 @@ Estas seis caben sin campos especiales. Las tres últimas se leyeron en el grafo
 | `command-r` | Paralelo, una norma | GQA | Compuerta SiLU | LayerNorm sin bias, escala de salida |
 | `starcoder2` | Serie, norma antes | GQA | GELU sin compuerta | LayerNorm con bias |
 
-### Cómo sería un archivo
+### Cómo es un archivo
 
-Los nombres son orientativos; se fijan al escribirlo.
+Este es el de Qwen2-MoE entero. El de Qwen2 es una línea, y el más largo, Qwen3.5, tiene unas 90.
 
 ```rust
-//! Command-R: attention and feed-forward side by side, on one norm.
+//! Qwen2-MoE and Qwen1.5-MoE: experts, and one more with a gate that every token goes through.
 
 pub(super) const ARCH: Arch = Arch {
-    gguf: &["command-r"],
-    hugging_face: &["cohere"],
+    name: "qwen2moe",
+    hugging_face: &["qwen2_moe"],
     build: |k| {
-        let layer = LayerPlan {
-            flow: Flow::Parallel,
-            norm: Norm::Layer { bias: false },
-            mixer: Mixer::Attention(Attention::from_keys(k)?),
-            feed: Feed::Gated(Activation::Silu),
-        };
-        Ok(Plan {
-            logit_scale: k.float("logit_scale")?,
-            ..Plan::uniform(k, layer)?
-        })
+        let mut c = Config::usual(k)?;
+        // The files for llama.cpp do not say it: it has a fixed value for each architecture.
+        if let Some(moe) = c.moe.as_mut().filter(|_| k.get("expert_weights_norm").is_none()) {
+            moe.normalize = false;
+        }
+        Ok(c)
     },
     ..Arch::USUAL
 };
@@ -92,9 +87,9 @@ Para lo demás está el archivo externo.
 
 ### Lo que evita textos malos
 
-- Un tensor del archivo que nadie leyó es un error: caza un descriptor incompleto. Desde Hugging Face ya es así; falta en GGUF.
-- Una clave `{arch}.*` que nadie leyó también, salvo una lista corta de las que solo informan.
-- Un test recorre el registro y falla si una arquitectura no tiene modelo pequeño.
+- **Hecho:** un tensor del archivo que nadie leyó es un error, en GGUF y en Hugging Face. Se exceptúan las capas de `nextn_predict_layers`, que adivinan varios tokens y no se usan. `Model::with_config`, para quien trae sus propios pesos, no lo comprueba.
+- **Hecho:** un test recorre la lista y falla si una arquitectura no tiene modelo pequeño.
+- **Falta:** que una clave `{arch}.*` que nadie leyó también lo sea, salvo una lista corta de las que solo informan.
 
 ## Arquitectura externa, sin tocar el código
 
@@ -150,8 +145,8 @@ Un archivo externo puede cargar bien y dar textos malos: por ejemplo, si normali
 ## Añadir una de serie
 
 1. Leer su grafo en transformers y en llama.cpp. Si pide una pieza que no hay, primero la pieza: el núcleo en forja, y aquí su variante.
-2. Escribir `crates/inferllm-core/src/arch/NOMBRE.rs` y su línea en el registro.
-3. Añadir su configuración al generador de modelos pequeños y ejecutarlo.
+2. Escribir `crates/inferllm-core/src/arch/NOMBRE.rs` y su línea en `ALL`, en `arch.rs`.
+3. Añadir su configuración a `MODELS`, en `scripts/gen_small_models.py`, ejecutarlo con su nombre y apuntarla en `tests/small_models.rs`.
 4. Compararla: logits de la referencia en `f64`, la caché contra el texto de una vez y varios textos a la vez.
 5. Comprobar su `pre` y su plantilla de chat.
 6. Si cabe un modelo real, compararlo y apuntarlo en [RESULTADOS.md](RESULTADOS.md). Si no, su nivel es `pequeño`.

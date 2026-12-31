@@ -3,8 +3,7 @@
 //! State size is fixed per layer regardless of sequence length, so like [`crate::delta::DeltaNet`]
 //! a sequence cannot rewind to an earlier position without starting over.
 
-use crate::model::Linear;
-use forja::io::Weights;
+use crate::model::{Linear, Reader};
 use forja::{DType, Error, Result, Tensor};
 
 /// Sizes shared by all Mamba layers of a model.
@@ -46,7 +45,7 @@ impl MambaState {
 }
 
 impl MambaLayer {
-    pub fn load(w: &Weights, i: usize, c: &MambaShape) -> Result<MambaLayer> {
+    pub fn load(w: &Reader, i: usize, c: &MambaShape) -> Result<MambaLayer> {
         let linear = |s: &str| Linear::load(w, i, s);
         let p = |s: &str| format!("blk.{i}.{s}");
         let conv_name = p("ssm_conv1d.weight");

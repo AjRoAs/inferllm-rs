@@ -3,6 +3,7 @@
 //! forja provides the generic parts (reading weights, rotary tables, key/value cache, grouped-query
 //! attention); this crate adds what only language models need.
 
+mod arch;
 pub mod batch;
 pub mod chat;
 mod delta;
@@ -19,6 +20,7 @@ pub mod template;
 pub mod text;
 pub mod tokenizer;
 
+pub use arch::architectures;
 pub use batch::Batch;
 pub use chat::Chat;
 pub use grammar::Grammar;

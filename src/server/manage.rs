@@ -429,7 +429,7 @@ impl Search {
             let files: Vec<String> = whole_files(names).into_iter().map(|(first, _)| first).collect();
             Some(json!({"repo": repo, "files": files, "downloads": m["downloads"], "likes": m["likes"], "modified": m["lastModified"],
                 "parameters": m["gguf"]["total"], "context": m["gguf"]["context_length"], "architecture": arch,
-                "supported": arch.map(|a| !self.adapters && crate::model::kind(a).is_some())}))
+                "supported": arch.map(|a| !self.adapters && crate::architectures().any(|known| known == a))}))
         };
         let models: Vec<Json> = all.iter().filter_map(one).collect();
         Ok(json!({"models": models, "next": next_page(&String::from_utf8_lossy(headers))}))

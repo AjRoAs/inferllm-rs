@@ -1,6 +1,5 @@
-//! Decoder-only transformers read from GGUF: `llama` (LLaMA and Mistral), `mistral3`, `qwen2`,
-//! `qwen3`, `qwen35`, `gemma`, `gemma2`, `gemma3`, `hunyuan-dense`, `mamba` and `dory2`, whose graph is
-//! in [`crate::dory`].
+//! Decoder-only transformers with the names and settings of GGUF. What each architecture has of its own is in
+//! [`crate::arch`], and the graph of Dory 2.0 in [`crate::dory`].
 //!
 //! The graph is llama.cpp's: RMSNorm before attention and before a gated feed-forward layer, rotary
 //! positions and grouped-query attention with a cache. What changes from one family to another is
@@ -11,6 +10,7 @@
 //! Each layer computes where its weights are, so they may be on several devices: see
 //! [`crate::Source::place`].
 
+use crate::arch::{self, Keys};
 use crate::delta::{DeltaNet, DeltaShape, DeltaState};
 use crate::dory::{LoopShape, Looped};
 use crate::mamba::{MambaLayer, MambaShape, MambaState};
@@ -20,7 +20,7 @@ use forja::io::{LowRank, Weight, Weights};
 use forja::nn::{AttentionOptions, KvCache, KvPool, PoolStep, Projected, Rope, Yarn, route};
 use forja::{DType, Device, Error, Result, Tensor};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 /// How a model reads more positions than it was trained with.
@@ -96,6 +96,8 @@ pub struct Config {
     /// For models that see images: how many pairs of each head turn with each axis of a position
     /// (time, row and column). They add up to half of the head.
     pub axes: Option<[usize; 3]>,
+    /// Layers that the file has after these and that are not used: they guess several tokens at once.
+    guessing: usize,
     /// The factor of [`RopeScaling::Dynamic`].
     dynamic: Option<f32>,
     /// The file's YaRN settings and the weight that corrects their magnitude, if any.
@@ -105,19 +107,6 @@ pub struct Config {
 
 pub(crate) const TABLE: &str = "token_embd.weight";
 pub(crate) const HEAD: &str = "output.weight";
-
-/// Whether the rotary positions of an architecture are interleaved, and whether it is one of Gemma.
-/// `None` if it is not supported.
-pub fn kind(arch: &str) -> Option<(bool, bool)> {
-    match arch {
-        "llama" | "mistral3" => Some((true, false)),
-        "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" | "qwen35" | "hunyuan-dense" | "mamba" | "dory2" => {
-            Some((false, false))
-        }
-        "gemma" | "gemma2" | "gemma3" => Some((false, true)),
-        _ => None,
-    }
-}
 
 impl Config {
     /// Bytes that each token of a text takes in a cache stored as `cache`, `None` if they do not fit in a
@@ -138,64 +127,49 @@ impl Config {
 
     /// From the metadata of a GGUF file, or what [`crate::Source`] makes like it.
     pub fn from_metadata(g: &Metadata) -> Result<Config> {
-        let arch = g
-            .get("general.architecture")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        // Interleaved is ggml's normal mode: the converter reorders the query and key rows for it.
-        let (interleaved, gemma) = kind(&arch)
-            .ok_or_else(|| Error::Format(format!("architecture {arch:?} is not supported")))?;
-        let key = |k: &str| format!("{arch}.{k}");
-        let num = |k: &str| g.get(&key(k)).and_then(Value::as_f64);
-        let int = |k: &str| {
-            num(k)
-                .map(|v| v as usize)
-                .ok_or_else(|| Error::Format(format!("missing {}", key(k))))
-        };
-        if arch == "mamba" {
-            let embd = int("embedding_length")?;
-            let layers = int("block_count")?;
-            let inner = num("ssm.inner_size").map_or(embd * 2, |v| v as usize);
-            let state = num("ssm.state_size").map_or(16, |v| v as usize);
-            let conv = num("ssm.conv_kernel").map_or(4, |v| v as usize);
-            let dt_rank = num("ssm.time_step_rank").map_or(embd.div_ceil(16), |v| v as usize);
-            let context = int("context_length").unwrap_or(4096);
-            let eps = num("attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32;
-            return Ok(Config {
-                arch,
-                layers,
-                embd,
-                heads: 0,
-                kv_heads: 0,
-                head_dim: 0,
-                eps,
-                rope: Rope::new(0, 10000.0),
-                local_rope: None,
-                windows: vec![None; layers],
-                score_scale: None,
-                score_cap: None,
-                logit_cap: None,
-                embd_scale: None,
-                gelu: false,
-                query_growth: None,
-                rotate_first: false,
-                delta: None,
-                mamba: Some(MambaShape {
-                    inner,
-                    state,
-                    conv,
-                    dt_rank,
-                }),
-                moe: None,
-                looped: None,
-                context,
-                axes: None,
-                dynamic: None,
-                yarn: Yarn::new(context, 1.0),
-                yarn_weight: 0.0,
-            });
+        let name = g.get("general.architecture").and_then(Value::as_str).unwrap_or("");
+        let arch = arch::named(name)
+            .ok_or_else(|| Error::Format(format!("architecture {name:?} is not supported")))?;
+        (arch.build)(&Keys { arch, all: g })
+    }
+
+    /// Without heads: for those that have no attention, and to start from.
+    pub(crate) fn plain(arch: &str, layers: usize, embd: usize, context: usize) -> Config {
+        Config {
+            arch: arch.into(),
+            layers,
+            embd,
+            heads: 0,
+            kv_heads: 0,
+            head_dim: 0,
+            eps: 1e-5,
+            rope: Rope::new(0, 10000.0),
+            local_rope: None,
+            windows: vec![None; layers],
+            score_scale: None,
+            score_cap: None,
+            logit_cap: None,
+            embd_scale: None,
+            gelu: false,
+            query_growth: None,
+            rotate_first: false,
+            delta: None,
+            mamba: None,
+            moe: None,
+            looped: None,
+            context,
+            axes: None,
+            guessing: 0,
+            dynamic: None,
+            yarn: Yarn::new(context, 1.0),
+            yarn_weight: 0.0,
         }
+    }
+
+    /// What the keys that most architectures share say.
+    pub(crate) fn usual(k: &Keys) -> Result<Config> {
+        let num = |key: &str| k.num(key);
+        let int = |key: &str| k.int(key);
         let moe = match num("expert_count").map(|n| n as usize) {
             Some(experts) if experts > 0 => {
                 let top_k = num("expert_used_count").map_or(2, |n| n as usize);
@@ -204,11 +178,7 @@ impl Config {
                         "expert_used_count {top_k} out of range for {experts} experts"
                     )));
                 }
-                let normalize = g
-                    .get(&key("expert_weights_norm"))
-                    .and_then(Value::as_bool)
-                    // The files for llama.cpp do not say it: it has a fixed value for each architecture.
-                    .unwrap_or(arch != "qwen2moe");
+                let normalize = k.get("expert_weights_norm").and_then(Value::as_bool).unwrap_or(true);
                 // Zero is llama.cpp's way to say that there is none.
                 if let Some(scale) = num("expert_weights_scale").filter(|&s| s != 0.0 && s != 1.0) {
                     return Err(Error::Format(format!("expert_weights_scale {scale} is not supported")));
@@ -222,17 +192,17 @@ impl Config {
             _ => None,
         };
         // Better no text than a wrong one.
-        let exact = g.get(&key("rope.scaling.yarn_truncate")).and_then(Value::as_bool);
+        let exact = k.get("rope.scaling.yarn_truncate").and_then(Value::as_bool);
         if exact == Some(false) || num("rope.scaling.attn_factor").is_some_and(|f| f != 1.0) {
             return Err(Error::Format(
                 "rope.scaling.attn_factor and yarn_truncate = false are not supported".into(),
             ));
         }
+        let guessing = num("nextn_predict_layers").map_or(0, |n| n as usize);
         let (embd, heads, layers) = (
             int("embedding_length")?,
             int("attention.head_count")?,
-            // Those that guess several tokens at once come last and are not used.
-            int("block_count")?.saturating_sub(num("nextn_predict_layers").map_or(0, |n| n as usize)),
+            int("block_count")?.saturating_sub(guessing),
         );
         let head_dim = num("attention.key_length").map_or(embd / heads, |v| v as usize);
         let context = int("context_length").unwrap_or(4096);
@@ -240,8 +210,8 @@ impl Config {
             num("rope.dimension_count").map_or(head_dim, |v| v as usize),
             num("rope.freq_base").unwrap_or(10000.0) as f32,
         );
-        rope.interleaved = interleaved;
-        if let Some(factors) = g.get(ROPE_FACTORS).and_then(Value::as_array) {
+        rope.interleaved = k.arch.interleaved;
+        if let Some(factors) = k.all.get(ROPE_FACTORS).and_then(Value::as_array) {
             let factors = factors.iter().filter_map(Value::as_f64);
             rope.factors = Some(factors.map(|v| v as f32).collect());
         }
@@ -253,96 +223,23 @@ impl Config {
             magnitude: num("rope.scaling.yarn_attn_factor").unwrap_or(1.0) as f32,
         };
 
-        let window = num("attention.sliding_window").map(|w| w as usize);
-        let mut windows = vec![None; layers];
-        if arch == "gemma2" || arch == "gemma3" {
-            let window = window.or((arch == "gemma2").then_some(4096));
-            let window = window.filter(|&w| w > 0);
-            match g.get(&key("attention.sliding_window_pattern")) {
-                Some(Value::Array(each)) => {
-                    for (w, on) in windows.iter_mut().zip(each) {
-                        *w = window.filter(|_| on.as_bool() == Some(true));
-                    }
-                }
-                every => {
-                    // The last layer of every group sees everything.
-                    let default = if arch == "gemma2" { 2 } else { 6 };
-                    let n = every.and_then(Value::as_u64).unwrap_or(default) as usize;
-                    for (i, w) in windows.iter_mut().enumerate() {
-                        *w = window.filter(|_| n == 0 || i % n < n - 1);
-                    }
-                }
-            }
-        }
-        if let (true, Some(window)) = (interleaved, window.filter(|&w| w > 0)) {
-            // The first Mistral. llama.cpp reads all the text instead.
-            windows.fill(Some(window));
-        }
-        // The 27B models divide by the size of a head as if they filled the embedding.
-        let wide = matches!((arch.as_str(), layers), ("gemma2", 46) | ("gemma3", 62));
         let growth = num("attention.temperature_scale").filter(|&b| b != 0.0);
-        let delta = match arch.as_str() {
-            "qwen35" => {
-                let shape = DeltaShape {
-                    heads: int("ssm.time_step_rank")?,
-                    key: int("ssm.state_size")?,
-                    value: int("ssm.inner_size")? / int("ssm.time_step_rank")?.max(1),
-                    kernel: int("ssm.conv_kernel")?,
-                };
-                if shape.heads != int("ssm.group_count")? || shape.heads * shape.kernel == 0 {
-                    return Err(Error::Format(
-                        "linear attention with several values for each key is not supported".into(),
-                    ));
-                }
-                let every = num("full_attention_interval").map_or(4, |n| n as usize).max(1);
-                let linear = match g.get(&key("attention.recurrent_layers")) {
-                    Some(Value::Array(each)) if each.len() >= layers => {
-                        each.iter().take(layers).map(|on| on.as_bool() == Some(true)).collect()
-                    }
-                    _ => (1..=layers).map(|i| i % every != 0).collect(),
-                };
-                Some((shape, linear))
-            }
-            _ => None,
-        };
         let mut config = Config {
-            local_rope: (arch == "gemma3" && window.is_some_and(|w| w > 0)).then(|| Rope {
-                base: num("rope.freq_base_swa").unwrap_or(10000.0) as f32,
-                ..rope.clone()
-            }),
-            windows,
-            score_scale: wide.then(|| 1.0 / ((embd / heads) as f32).sqrt()),
-            score_cap: (arch == "gemma2")
-                .then(|| num("attn_logit_softcapping").unwrap_or(50.0) as f32),
-            logit_cap: num("final_logit_softcapping")
-                .or((arch == "gemma2").then_some(30.0))
-                .filter(|&cap| gemma && cap != 0.0)
-                .map(|cap| cap as f32),
-            embd_scale: gemma.then(|| (embd as f32).sqrt()),
-            gelu: gemma,
-            query_growth: growth.map(|b| (b as f32, yarn.trained)),
-            rotate_first: arch == "hunyuan-dense",
-            delta,
-            mamba: None,
-            moe,
-            looped: (arch == "dory2").then(|| LoopShape::from_metadata(g, &arch, layers)).transpose()?,
-            layers,
-            embd,
             heads,
             kv_heads: num("attention.head_count_kv").map_or(heads, |v| v as usize),
             head_dim,
             eps: num("attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32,
             rope,
-            context,
-            axes: None,
-            dynamic: None,
+            query_growth: growth.map(|b| (b as f32, yarn.trained)),
+            moe,
+            guessing,
             yarn,
             yarn_weight: num("rope.scaling.yarn_log_multiplier").unwrap_or(0.0) as f32,
-            arch: arch.clone(),
+            ..Config::plain(k.arch.name, layers, embd, context)
         };
         let factor = num("rope.scaling.factor").or_else(|| num("rope.scale_linear"));
         let factor = factor.filter(|&f| f != 0.0).unwrap_or(1.0) as f32;
-        let scaling = match g.get(&key("rope.scaling.type")).and_then(Value::as_str) {
+        let scaling = match k.get("rope.scaling.type").and_then(Value::as_str) {
             Some("none") => RopeScaling::None,
             None | Some("linear") => RopeScaling::Linear(factor),
             Some("yarn") => RopeScaling::Yarn {
@@ -436,6 +333,60 @@ fn seen(name: &str, x: &Tensor) {
     });
 }
 
+/// The weights of a model, and which ones it has asked for.
+pub(crate) struct Reader<'a> {
+    weights: &'a Weights,
+    read: RefCell<BTreeSet<String>>,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(weights: &'a Weights) -> Reader<'a> {
+        Reader { weights, read: RefCell::default() }
+    }
+    pub fn contains(&self, name: &str) -> bool {
+        self.weights.contains(name)
+    }
+    fn asked(&self, name: &str) -> &'a Weights {
+        self.read.borrow_mut().insert(name.into());
+        self.weights
+    }
+    pub fn weight(&self, name: &str) -> Result<Weight> {
+        self.asked(name).weight(name)
+    }
+    pub fn weight_on(&self, name: &str, device: &Device) -> Result<Weight> {
+        self.asked(name).weight_on(name, device)
+    }
+    pub fn tensor(&self, name: &str) -> Result<Tensor> {
+        self.asked(name).tensor(name)
+    }
+    pub fn tensor_on(&self, name: &str, device: &Device) -> Result<Tensor> {
+        self.asked(name).tensor_on(name, device)
+    }
+    pub fn find(&self, name: &str) -> Result<Option<Tensor>> {
+        self.asked(name).find(name)
+    }
+    /// Notes that a tensor is known, though these settings have no use for it.
+    pub fn skip(&self, name: &str) {
+        self.asked(name);
+    }
+    /// Fails if there is a tensor that nobody asked for: the model would be another one without it.
+    fn finish(&self, c: &Config) -> Result<()> {
+        let read = self.read.borrow();
+        let guesses = |name: &str| {
+            let layer = name.strip_prefix("blk.").and_then(|n| n.split('.').next()?.parse::<usize>().ok());
+            layer.is_some_and(|i| (c.layers..c.layers + c.guessing).contains(&i))
+        };
+        let left: Vec<&str> = self.weights.names().filter(|&n| !read.contains(n) && !guesses(n)).collect();
+        match left[..] {
+            [] => Ok(()),
+            [first, ..] => {
+                let why = format!("{} does not use {} tensors of the file, such as {first}", c.arch, left.len());
+                Err(Error::Format(why))
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Linear {
     pub name: String,
@@ -445,7 +396,7 @@ pub(crate) struct Linear {
 
 impl Linear {
     /// The matrix `name` of layer `i`, and its bias if there is one.
-    pub fn load(w: &Weights, i: usize, name: &str) -> Result<Linear> {
+    pub fn load(w: &Reader, i: usize, name: &str) -> Result<Linear> {
         let weight = format!("blk.{i}.{name}.weight");
         Ok(Linear {
             weight: w.weight(&weight)?,
@@ -504,7 +455,7 @@ pub(crate) struct MoeLayer {
 }
 
 impl MoeLayer {
-    fn load(w: &Weights, i: usize, c: MoeConfig) -> Result<MoeLayer> {
+    fn load(w: &Reader, i: usize, c: MoeConfig) -> Result<MoeLayer> {
         let p = |s: &str| format!("blk.{i}.{s}");
         let gate = Linear::load(w, i, "ffn_gate_inp")?;
         let mk = |name: String, t: Tensor| Linear {
@@ -689,7 +640,7 @@ pub(crate) struct Places {
 
 impl Layer {
     /// Reads layer `i`, which is of the kind of layer `like` of `c`.
-    pub fn load(w: &Weights, i: usize, c: &Config, like: usize) -> Result<Layer> {
+    pub fn load(w: &Reader, i: usize, c: &Config, like: usize) -> Result<Layer> {
         let p = |s: &str| format!("blk.{i}.{s}");
         // Files in half precision keep these in it too, and only F32 is normalized in one pass.
         let find = |s: &str| w.find(&p(s)).map(|t| t.map(|t| t.to_dtype(DType::F32)));
@@ -1384,11 +1335,23 @@ impl Model {
     /// other formats too.
     pub fn load(w: &Weights) -> Result<Model> {
         let g = w.gguf().ok_or_else(|| Error::Format("the model is not a GGUF file".into()))?;
-        Model::with_config(w, Config::from_gguf(g)?)
+        Model::whole(w, Config::from_gguf(g)?)
+    }
+
+    /// [`Model::with_config`] of weights that are all of the model: it fails if some are not read.
+    pub(crate) fn whole(w: &Weights, config: Config) -> Result<Model> {
+        let w = Reader::new(w);
+        let model = Model::read(&w, config)?;
+        w.finish(&model.config)?;
+        Ok(model)
     }
 
     /// Reads weights with the names of GGUF.
-    pub fn with_config(w: &Weights, mut config: Config) -> Result<Model> {
+    pub fn with_config(w: &Weights, config: Config) -> Result<Model> {
+        Model::read(&Reader::new(w), config)
+    }
+
+    fn read(w: &Reader, mut config: Config) -> Result<Model> {
         if w.contains("rope_freqs.weight") {
             // LLaMA 3.1 and later: divisors of the rotary frequencies.
             config.rope.factors = Some(w.tensor("rope_freqs.weight")?.to_vec());

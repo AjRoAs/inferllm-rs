@@ -2,8 +2,7 @@
 //! position, each head keeps a matrix that every token corrects ([`Tensor::gated_delta`]). What it
 //! costs does not grow with the text, but a sequence cannot go back to an earlier position.
 
-use crate::model::Linear;
-use forja::io::Weights;
+use crate::model::{Linear, Reader};
 use forja::{DType, Error, Result, Tensor};
 
 /// Sizes that all the layers share.
@@ -52,7 +51,7 @@ impl DeltaState {
 
 /// The convolution of layer `i`, which sees each channel alone: the weights `[1, channels]` of each
 /// token, the oldest first.
-pub(crate) fn taps(w: &Weights, i: usize, channels: usize, kernel: usize) -> Result<Vec<Tensor>> {
+pub(crate) fn taps(w: &Reader, i: usize, channels: usize, kernel: usize) -> Result<Vec<Tensor>> {
     let name = format!("blk.{i}.ssm_conv1d.weight");
     let conv = w.tensor(&name)?.to_dtype(DType::F32);
     if conv.shape() != [channels, kernel] {
@@ -69,7 +68,7 @@ pub(crate) fn convolve(conv: &[Tensor], seen: &Tensor, t: usize) -> Tensor {
 }
 
 impl DeltaNet {
-    pub fn load(w: &Weights, i: usize, c: &DeltaShape) -> Result<DeltaNet> {
+    pub fn load(w: &Reader, i: usize, c: &DeltaShape) -> Result<DeltaNet> {
         let linear = |s: &str| Linear::load(w, i, s);
         let vector = |s: &str, len: usize| -> Result<Tensor> {
             let name = format!("blk.{i}.{s}");

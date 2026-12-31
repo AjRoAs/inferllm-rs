@@ -2,19 +2,17 @@
 //! transformers is an error.
 
 use super::{Metadata, ROPE_FACTORS, bad};
+use crate::arch::{self, Arch};
 use crate::model::DYNAMIC_FACTOR;
 use forja::Result;
 use forja::io::gguf::Value;
-use serde_json::{Value as Json, json};
+use serde_json::Value as Json;
 
 /// The settings of the text of a model that also reads images.
 pub(super) fn text_config(mut config: Json) -> Json {
     let outer = config["model_type"].as_str().unwrap_or_default().to_string();
-    let inner = match outer.as_str() {
-        "qwen3_5" => "qwen3_5_text",
-        "gemma3" => "gemma3_text",
-        "mistral3" => "mistral",
-        _ => return config,
+    let Some((_, inner)) = arch::around(&outer).and_then(|a| a.outer) else {
+        return config;
     };
     if !config["text_config"].is_object() {
         return config;
@@ -41,147 +39,119 @@ pub(super) fn text_config(mut config: Json) -> Json {
 /// Where [`text_config`] leaves the type of the whole model.
 const WITHIN: &str = "within_model_type";
 
-/// What the classes of transformers take for a key that is not in the file, and that files leave
-/// out: `config.json` of Gemma 3 4B has five of these.
-fn defaults(kind: &str) -> Json {
-    match kind {
-        "mistral" => json!({"num_key_value_heads": 8, "max_position_embeddings": 131072,
-            "rms_norm_eps": 1e-6, "sliding_window": 4096}),
-        "ministral3" => json!({"num_key_value_heads": 8, "head_dim": 128,
-            "max_position_embeddings": 262144, "rms_norm_eps": 1e-5,
-            "rope_parameters": {"rope_type": "yarn", "rope_theta": 1e6, "factor": 16.0,
-                "original_max_position_embeddings": 16384, "beta_fast": 32.0, "beta_slow": 1.0,
-                "mscale_all_dim": 1.0, "mscale": 1.0, "llama_4_scaling_beta": 0.1}}),
-        "gemma" => json!({"hidden_size": 3072, "intermediate_size": 24576, "num_hidden_layers": 28,
-            "num_attention_heads": 16, "num_key_value_heads": 16, "head_dim": 256,
-            "max_position_embeddings": 8192, "rms_norm_eps": 1e-6, "vocab_size": 256000}),
-        "gemma2" => json!({"hidden_size": 2304, "intermediate_size": 9216, "num_hidden_layers": 26,
-            "num_attention_heads": 8, "num_key_value_heads": 4, "head_dim": 256,
-            "max_position_embeddings": 8192, "rms_norm_eps": 1e-6, "vocab_size": 256000,
-            "query_pre_attn_scalar": 256, "sliding_window": 4096,
-            "final_logit_softcapping": 30.0, "attn_logit_softcapping": 50.0}),
-        "gemma3_text" => json!({"hidden_size": 2304, "intermediate_size": 9216,
-            "num_hidden_layers": 26, "num_attention_heads": 8, "num_key_value_heads": 4,
-            "head_dim": 256, "max_position_embeddings": 131072, "rms_norm_eps": 1e-6,
-            "vocab_size": 262208, "query_pre_attn_scalar": 256, "sliding_window": 4096,
-            "rope_theta": 1e6, "rope_local_base_freq": 1e4}),
-        _ => json!({}),
+/// The architecture of a configuration.
+fn arch_of(config: &Json) -> Option<&'static Arch> {
+    arch::of_hugging_face(config["model_type"].as_str().unwrap_or_default(), config[WITHIN].as_str())
+}
+
+/// Adds the keys that are not in the file. Files leave out what the classes of transformers take without them:
+/// `config.json` of Gemma 3 4B has five.
+pub(crate) fn fill(config: &mut Json, missing: Json) {
+    if let (Json::Object(all), Json::Object(missing)) = (config, missing) {
+        for (key, value) in missing {
+            all.entry(key).or_insert(value);
+        }
     }
 }
 
 /// With what the file leaves out.
 pub(super) fn complete(config: &Json) -> Json {
     let mut out = config.clone();
-    if let (Json::Object(all), Json::Object(missing)) =
-        (&mut out, defaults(config["model_type"].as_str().unwrap_or_default()))
-    {
-        for (key, value) in missing {
-            all.entry(key).or_insert(value);
-        }
+    if let Some(arch) = arch_of(config) {
+        (arch.defaults)(&mut out);
     }
     out
 }
 
-fn refuse<T>(what: &str) -> Result<T> {
+pub(crate) fn refuse<T>(what: &str) -> Result<T> {
     Err(bad(format!("config.json: {what} is not supported")))
+}
+
+/// A number that `config.json` may have.
+pub(crate) fn int(config: &Json, key: &str) -> Option<u32> {
+    config[key].as_u64().and_then(|v| u32::try_from(v).ok())
+}
+
+pub(crate) fn need(config: &Json, key: &str) -> Result<u32> {
+    int(config, key).ok_or_else(|| bad(format!("config.json: no {key}")))
+}
+
+/// `config.json` and what was read of it already, for what an architecture has of its own.
+pub(crate) struct Settings<'a> {
+    pub config: &'a Json,
+    /// The positions, and those of the layers with a window if they are apart.
+    pub rope: &'a Json,
+    pub local: &'a Json,
+    pub layers: u32,
+    pub embd: u32,
+    pub heads: u32,
+    /// The size of a head.
+    pub head: u32,
+}
+
+impl Settings<'_> {
+    pub fn need(&self, key: &str) -> Result<u32> {
+        need(self.config, key)
+    }
+    fn rope(&self, key: &str) -> Option<f64> {
+        self.rope[key].as_f64().or(self.config[key].as_f64())
+    }
+    /// The base of the positions.
+    pub fn theta(&self) -> f64 {
+        self.rope("rope_theta").unwrap_or(10000.0)
+    }
 }
 
 /// `config.json` in the keys of GGUF.
 pub(super) fn model_metadata(config: &Json) -> Result<Metadata> {
-    let config = &complete(config);
-    let arch = match config["model_type"].as_str().unwrap_or_default() {
-        arch @ ("llama" | "qwen2" | "qwen3" | "gemma" | "gemma2" | "mamba") => arch,
-        "mistral" if config[WITHIN] == "mistral3" => "mistral3",
-        "mistral" | "mixtral" => "llama",
-        "qwen2_moe" => "qwen2moe",
-        "qwen3_moe" => "qwen3moe",
-        "ministral3" => "mistral3",
-        "gemma3_text" => "gemma3",
-        "qwen3_5_text" => "qwen35",
-        "hunyuan_v1_dense" => "hunyuan-dense",
-        other => return refuse(&format!("model type {other:?}")),
+    let Some(arch) = arch_of(config) else {
+        return refuse(&format!("model type {:?}", config["model_type"].as_str().unwrap_or_default()));
     };
-    if arch == "mamba" {
-        let int = |key: &str| config[key].as_u64().and_then(|v| u32::try_from(v).ok());
-        let need = |key: &str| int(key).ok_or_else(|| bad(format!("config.json: no {key}")));
-        let embd = need("hidden_size")?;
-        let layers = need("num_hidden_layers")?;
-        let expand = int("expand").unwrap_or(2);
-        let inner = int("intermediate_size").unwrap_or(embd * expand);
-        let state = int("state_size").unwrap_or(16);
-        let conv = int("conv_kernel").unwrap_or(4);
-        let dt_rank = int("time_step_rank").unwrap_or_else(|| embd.div_ceil(16));
-        let context = int("max_position_embeddings").unwrap_or(4096);
-        let eps = config["layer_norm_epsilon"].as_f64().unwrap_or(1e-5);
-        let mut out = Metadata::new();
-        out.insert("general.architecture".into(), Value::String("mamba".into()));
-        let mut put = |key: &str, v: Value| out.insert(format!("mamba.{key}"), v);
-        for (key, v) in [
-            ("block_count", layers),
-            ("embedding_length", embd),
-            ("context_length", context),
-            ("ssm.inner_size", inner),
-            ("ssm.state_size", state),
-            ("ssm.conv_kernel", conv),
-            ("ssm.time_step_rank", dt_rank),
-        ] {
-            put(key, Value::U32(v));
-        }
-        put("attention.layer_norm_rms_epsilon", Value::F32(eps as f32));
-        return Ok(out);
-    }
+    (arch.translate)(arch, &complete(config))
+}
+
+/// That of the architectures with attention.
+pub(crate) fn usual(arch: &Arch, config: &Json) -> Result<Metadata> {
     // Better no text than a wrong one.
-    let gemma = arch.starts_with("gemma");
-    for key in ["hidden_act", "hidden_activation"] {
-        // Gemma 2 and 3 do not read it.
-        let ignored = gemma && arch != "gemma" && key == "hidden_act";
-        let known = match config[key].as_str() {
-            None => true,
-            // Gemma 1 says `gelu` and means the approximation too.
-            Some("gelu") => arch == "gemma",
-            Some("gelu_pytorch_tanh") => gemma,
-            Some("silu") => !gemma,
-            Some(_) => false,
-        };
-        let known = known || ignored;
-        if !known {
+    for (key, known) in arch.activations {
+        if config[key].as_str().is_some_and(|a| !known.contains(&a)) {
             return refuse(&format!("activation {}", config[key]));
         }
     }
     if config["use_bidirectional_attention"] == true || config["is_causal"] == false {
         return refuse("attention to the tokens after");
     }
-    let int = |key: &str| config[key].as_u64().and_then(|v| u32::try_from(v).ok());
-    let need = |key: &str| int(key).ok_or_else(|| bad(format!("config.json: no {key}")));
+    let int = |key: &str| int(config, key);
+    let need = |key: &str| need(config, key);
     let (embd, heads, layers) =
         (need("hidden_size")?, need("num_attention_heads")?, need("num_hidden_layers")?);
     if heads == 0 || int("num_key_value_heads") == Some(0) {
         return refuse("a model without attention heads");
     }
-    let head = int("head_dim").unwrap_or(if arch == "qwen3" { 128 } else { embd / heads });
+    let head = int("head_dim").unwrap_or(embd / heads);
 
     // transformers 5 puts the base and the scaling together, and those of each kind of layer apart.
     let rope = [&config["rope_parameters"], &config["rope_scaling"]];
     let rope = rope.into_iter().find(|r| r.is_object()).unwrap_or(&Json::Null);
     let nested = rope["full_attention"].is_object() || rope["sliding_attention"].is_object();
-    if nested && arch != "gemma3" {
+    if nested && !arch.local_rope {
         return refuse("positions that depend on the kind of layer");
     }
     let (rope, local) = match nested {
         true => (&rope["full_attention"], &rope["sliding_attention"]),
         false => (rope, &Json::Null),
     };
-    let of = |key: &str| rope[key].as_f64().or(config[key].as_f64());
-    let part = of("partial_rotary_factor").unwrap_or(1.0);
-    if part != 1.0 && arch != "qwen35" {
+    let settings = Settings { config, rope, local, layers, embd, heads, head };
+    let part = settings.rope("partial_rotary_factor").unwrap_or(1.0);
+    if part != 1.0 && !arch.partial_rope {
         return refuse("partial_rotary_factor");
     }
     let rotated = (head as f64 * part) as u32;
     let context = int("max_position_embeddings").unwrap_or(4096);
 
     let mut out = Metadata::new();
-    out.insert("general.architecture".into(), Value::String(arch.into()));
-    let mut put = |key: &str, v: Value| out.insert(format!("{arch}.{key}"), v);
+    out.insert("general.architecture".into(), Value::String(arch.name.into()));
+    let mut put = |key: &str, v: Value| out.insert(format!("{}.{key}", arch.name), v);
     let inter = int("moe_intermediate_size").or_else(|| int("intermediate_size"));
     let inter = inter.ok_or_else(|| bad("config.json: no intermediate_size"))?;
     for (key, v) in [
@@ -202,8 +172,7 @@ pub(super) fn model_metadata(config: &Json) -> Result<Metadata> {
     {
         put("expert_count", Value::U32(experts));
         put("expert_used_count", Value::U32(int("num_experts_per_tok").unwrap_or(2)));
-        // Mixtral always does, and those of Qwen only if they say so.
-        let norm = config["norm_topk_prob"].as_bool().unwrap_or(arch == "llama");
+        let norm = config["norm_topk_prob"] == true;
         let mixed = config["mlp_only_layers"].as_array().is_some_and(|l| !l.is_empty());
         if mixed || int("decoder_sparse_step").is_some_and(|n| n != 1) {
             return refuse("a model with experts in only some of its layers");
@@ -213,62 +182,20 @@ pub(super) fn model_metadata(config: &Json) -> Result<Metadata> {
     let eps = config["rms_norm_eps"].as_f64().unwrap_or(1e-6);
     put("attention.layer_norm_rms_epsilon", Value::F32(eps as f32));
 
-    if arch == "qwen35" {
-        for (key, v) in linear_attention(config, need)? {
-            put(key, v);
-        }
-        if let Some(kinds) = config["layer_types"].as_array() {
-            let linear = kinds.iter().map(|kind| Value::Bool(kind == "linear_attention"));
-            put("attention.recurrent_layers", Value::Array(linear.collect()));
-        }
-        let sections = rope["mrope_section"].as_array();
-        let sections = sections.map(|s| s.iter().filter_map(Json::as_i64).collect());
-        let sections: Vec<i64> = sections.unwrap_or(vec![11, 11, 10]);
-        let sections = sections.into_iter().chain([0]).map(|n| Value::I32(n as i32));
-        put("rope.dimension_sections", Value::Array(sections.collect()));
+    for (key, v) in (arch.extra)(&settings)? {
+        put(key, v);
     }
-    if matches!(arch, "gemma2" | "gemma3") {
-        // GGUF has no place for it: `Config` and llama.cpp take this one.
-        let wide = matches!((arch, layers), ("gemma2", 46) | ("gemma3", 62));
-        let scalar = if wide { embd / heads } else { head };
-        if config["query_pre_attn_scalar"].as_f64() != Some(scalar.into()) {
-            let scalar = &config["query_pre_attn_scalar"];
-            return refuse(&format!("query_pre_attn_scalar {scalar}"));
-        }
-        for key in ["attn_logit_softcapping", "final_logit_softcapping"] {
-            match config[key].as_f64() {
-                Some(cap) if cap > 0.0 && (arch == "gemma2" || key.starts_with("final")) => {
-                    put(key, Value::F32(cap as f32));
-                }
-                None if arch == "gemma3" => {}
-                _ => return refuse(&format!("{key} {}", config[key])),
-            }
-        }
-    }
-    if let Some((window, each)) = windows(config, arch, layers as usize)? {
+    if let Some((window, each)) = (arch.windows)(config, layers as usize)? {
         put("attention.sliding_window", Value::U32(window));
         if let Some(each) = each {
             let each = each.into_iter().map(Value::Bool).collect();
             put("attention.sliding_window_pattern", Value::Array(each));
         }
     }
-    if arch == "gemma3" {
-        if !matches!(rope_kind(local), None | Some("default")) {
-            return refuse("scaling of the positions of the layers with a window");
-        }
-        let base = local["rope_theta"].as_f64().or(config["rope_local_base_freq"].as_f64());
-        put("rope.freq_base_swa", Value::F32(base.unwrap_or(1e4) as f32));
-    }
 
-    let mut theta = of("rope_theta").unwrap_or(10000.0);
-    let mut kind = rope_kind(rope);
-    if let (Some("dynamic"), "hunyuan-dense", Some(alpha)) = (kind, arch, rope["alpha"].as_f64()) {
-        // Not dynamic: a base for the longest context, whatever the length of the text is.
-        if rope["factor"].as_f64().is_some_and(|f| f != 1.0) || head <= 2 {
-            return refuse("rope scaling with alpha and a factor");
-        }
-        theta *= alpha.powf(head as f64 / (head as f64 - 2.0));
-        kind = None;
+    let (mut theta, mut kind) = (settings.theta(), rope_kind(rope));
+    if let Some(base) = (arch.rope_base)(&settings)? {
+        (theta, kind) = (base, None);
     }
     put("rope.freq_base", Value::F32(theta as f32));
     let factor = || {
@@ -276,7 +203,7 @@ pub(super) fn model_metadata(config: &Json) -> Result<Metadata> {
         factor.ok_or_else(|| bad("config.json: rope scaling without a factor of 1 or more"))
     };
     if rope["llama_4_scaling_beta"].as_f64().is_some_and(|b| b != 0.0)
-        && (arch, kind) != ("mistral3", Some("yarn"))
+        && !(arch.query_growth && kind == Some("yarn"))
     {
         return refuse("llama_4_scaling_beta without YaRN");
     }
@@ -305,78 +232,66 @@ pub(super) fn model_metadata(config: &Json) -> Result<Metadata> {
     Ok(out)
 }
 
-/// Those of Qwen3.5.
-fn linear_attention(
-    config: &Json,
-    need: impl Fn(&str) -> Result<u32>,
-) -> Result<Vec<(&'static str, Value)>> {
-    if config["attn_output_gate"] == false {
-        return refuse("attention without a gate");
-    }
-    let heads = need("linear_num_value_heads")?;
-    let every = config["full_attention_interval"].as_u64().unwrap_or(4) as u32;
-    let all = [
-        ("ssm.conv_kernel", need("linear_conv_kernel_dim")?),
-        ("ssm.state_size", need("linear_key_head_dim")?),
-        ("ssm.group_count", need("linear_num_key_heads")?),
-        ("ssm.time_step_rank", heads),
-        ("ssm.inner_size", need("linear_value_head_dim")?.saturating_mul(heads)),
-        ("full_attention_interval", every),
-    ];
-    Ok(all.map(|(key, v)| (key, Value::U32(v))).into())
+/// Keys of GGUF, without the name of the architecture, and their values.
+pub(crate) type Pairs = Vec<(&'static str, Value)>;
+
+/// How many tokens a layer with a window sees, and which layers have it if they are not those that the architecture
+/// takes by default. `None` if there is no window.
+pub(crate) type Windows = Option<(u32, Option<Vec<bool>>)>;
+
+/// Whether `layer_types` has something that is not in `known`.
+fn other_layers(config: &Json, known: &[&str]) -> bool {
+    let known = |k: &Json| k.as_str().is_some_and(|k| known.contains(&k));
+    config["layer_types"].as_array().is_some_and(|k| !k.iter().all(known))
 }
 
-/// How many tokens a layer with a window sees, and which layers have it if they are not those that
-/// the architecture takes by default.
-fn windows(config: &Json, arch: &str, layers: usize) -> Result<Option<(u32, Option<Vec<bool>>)>> {
-    let kinds = config["layer_types"].as_array();
-    let is = |kind: &str| kinds.is_some_and(|k| k.iter().any(|x| x == kind));
-    let other = |known: &[&str]| {
-        let known = |k: &Json| k.as_str().is_some_and(|k| known.contains(&k));
-        kinds.is_some_and(|k| !k.iter().all(known))
-    };
-    let window = || match config["sliding_window"].as_u64() {
+fn window(config: &Json) -> Result<u32> {
+    match config["sliding_window"].as_u64() {
         Some(w @ 1..=0xffff_ffff) => Ok(w as u32),
         _ => refuse(&format!("a window of {}", config["sliding_window"])),
-    };
-    let every = match arch {
-        "gemma2" => 2,
-        "gemma3" => 6,
-        "llama" | "mistral3" if config["model_type"] != "llama" => {
-            // Mistral has it in every layer or in none, whatever the kinds say.
-            if other(&["full_attention", "sliding_attention"])
-                || (is("full_attention") && is("sliding_attention"))
-            {
-                return refuse("attention with a window in some layers");
-            }
-            let none = config["sliding_window"].is_null();
-            return if none { Ok(None) } else { Ok(Some((window()?, None))) };
-        }
-        _ => {
-            let linear = if arch == "qwen35" { "linear_attention" } else { "full_attention" };
-            if config["use_sliding_window"] == true || other(&["full_attention", linear]) {
-                return refuse("attention with a window");
-            }
-            return Ok(None);
-        }
-    };
-    if other(&["full_attention", "sliding_attention"]) || kinds.is_some_and(|k| k.len() != layers) {
+    }
+}
+
+/// Every layer sees all the text, or is of the kind `other`, which sees it in another way.
+pub(crate) fn no_window(config: &Json, other: &str) -> Result<Windows> {
+    if config["use_sliding_window"] == true || other_layers(config, &["full_attention", other]) {
+        return refuse("attention with a window");
+    }
+    Ok(None)
+}
+
+/// Mistral has it in every layer or in none, whatever the kinds say.
+pub(crate) fn window_everywhere(config: &Json) -> Result<Windows> {
+    let is = |kind: &str| config["layer_types"].as_array().is_some_and(|k| k.iter().any(|x| x == kind));
+    if other_layers(config, &["full_attention", "sliding_attention"])
+        || (is("full_attention") && is("sliding_attention"))
+    {
+        return refuse("attention with a window in some layers");
+    }
+    if config["sliding_window"].is_null() { Ok(None) } else { Ok(Some((window(config)?, None))) }
+}
+
+/// All the layers but the last of each group of `every` have it, or those that `layer_types` says. If it is `free`, the
+/// file can also have groups of another size, or no window at all.
+pub(crate) fn window_in_groups(config: &Json, layers: usize, every: usize, free: bool) -> Result<Windows> {
+    let kinds = config["layer_types"].as_array();
+    if other_layers(config, &["full_attention", "sliding_attention"]) || kinds.is_some_and(|k| k.len() != layers) {
         return refuse(&format!("layer_types {}", config["layer_types"]));
     }
     let usual = |every: usize| (1..=layers).map(|i| i % every != 0).collect::<Vec<_>>();
     let each: Vec<bool> = match (kinds, config["sliding_window_pattern"].as_u64()) {
         (Some(kinds), _) => kinds.iter().map(|k| k == "sliding_attention").collect(),
         (None, Some(0)) => return refuse("sliding_window_pattern 0"),
-        (None, Some(n)) if arch == "gemma3" => usual(n as usize),
+        (None, Some(n)) if free => usual(n as usize),
         _ => usual(every),
     };
-    if arch == "gemma3" && !each.contains(&true) {
+    if free && !each.contains(&true) {
         return Ok(None);
     }
-    Ok(Some((window()?, (each != usual(every)).then_some(each))))
+    Ok(Some((window(config)?, (each != usual(every)).then_some(each))))
 }
 
-fn rope_kind(rope: &Json) -> Option<&str> {
+pub(crate) fn rope_kind(rope: &Json) -> Option<&str> {
     rope["rope_type"].as_str().or(rope["type"].as_str())
 }
 
@@ -402,7 +317,7 @@ fn only_known(rope: &Json, known: &[&str]) -> Result<()> {
 }
 
 /// YaRN in the keys of GGUF.
-fn yarn(rope: &Json, factor: f64, context: u32) -> Result<Vec<(&'static str, Value)>> {
+fn yarn(rope: &Json, factor: f64, context: u32) -> Result<Pairs> {
     only_known(
         rope,
         &[
@@ -486,6 +401,7 @@ fn llama3_factors(rope: &Json, theta: f32, head: usize) -> Result<Vec<f32>> {
 mod tests {
     use super::*;
     use crate::Config;
+    use serde_json::json;
 
     pub fn small_config(kind: &str) -> Json {
         json!({"model_type": kind, "hidden_size": 16, "num_attention_heads": 2,

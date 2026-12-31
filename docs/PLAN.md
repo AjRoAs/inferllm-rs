@@ -21,8 +21,8 @@ Igual se leyeron, sin ejecutarlos, los que dicen ser más rápidos: [RustingStra
 | Fase | Qué | Depende de | Hecha cuando |
 |---|---|---|---|
 | 0 | Hecha: `qwen2moe` y `qwen3moe` en GGUF ([resultado](RESULTADOS.md#qwen2-moe-y-qwen3-moe)) | — | Los dos tienen modelo pequeño y dan los logits de la referencia |
-| 0b | Separar el motor y absorber `translate-rs` | — | Los tests de aquí y los de `speak-rs`, `view-rs` y `translate-rs` pasan sin cambiar una tolerancia |
-| 1 | Un archivo por arquitectura | 0, 0b | Las de hoy pasan sus tests sin cambiar una tolerancia, y no son más lentas |
+| 0b | Hecha: separar el motor y absorber `translate-rs` | — | Los tests de aquí y los de `speak-rs`, `view-rs` y `translate-rs` pasan sin cambiar una tolerancia |
+| 1 | Hecha: un archivo por arquitectura ([resultado](RESULTADOS.md#un-archivo-por-arquitectura)) | 0, 0b | Las de hoy pasan sus tests sin cambiar una tolerancia, y no son más lentas |
 | 1b | Arquitectura externa con `--arch ARCHIVO.json` | 1 | `llama`, `gemma2` y `qwen35` escritas en JSON dan los mismos logits, bit a bit, que las de serie |
 | 2 | Tokenizadores y plantillas | — | Cada `pre` conocido da los tokens de la referencia |
 | 3 | Oleadas 1, 2 y 3: denso, LayerNorm y MoE | 1, 2 | Cada una, en `pequeño` como mínimo |
@@ -49,22 +49,22 @@ Las fases 2 y 4 no dependen de la 1. La 3 y la 4 son las que más modelos y más
 
 **Hecho (30-12-2026):** `inferllm-core`, que `speak-rs` y `view-rs` usan sin el servidor, y `translate-rs` entero, con su historia: es la orden `inferllm-rs translate`. `TRANSLATE_RS_MODELS` y la carpeta de modelos no cambian.
 
-**Falta** archivar el repo `translate-rs`. Sus tareas pendientes están en [TAREAS.md](../crates/inferllm-translate/docs/TAREAS.md).
+El repo `translate-rs` está archivado. Sus tareas pendientes están en [TAREAS.md](../crates/inferllm-translate/docs/TAREAS.md).
 
 **Lo que se gana con translate-rs dentro:** los lotes de Index-Translate y Hy-MT2 (`batch` ya existe aquí), una ruta de traducción en el servidor y el Unigram que pide la fase 2. Son trabajo aparte, después de mover. Marian y T5 siguen con su propio transformer hasta que la oleada 4 traiga la atención cruzada.
 
 ## Fase 1: un archivo por arquitectura
 
-El diseño está en [ARQUITECTURAS.md](ARQUITECTURAS.md#diseño). Pasos, cada uno con los tests en verde:
+**Hecha (31-12-2026).** El diseño está en [ARQUITECTURAS.md](ARQUITECTURAS.md#diseño), y lo medido, en [RESULTADOS.md](RESULTADOS.md#un-archivo-por-arquitectura). Fueron estos pasos:
 
-1. Descriptor y registro, con `qwen2moe` y `qwen3moe` como primeros usuarios.
+1. Descriptor y registro.
 2. Pasar las de hoy, de una en una, y borrar sus `if arch ==`.
 3. Generador único de modelos pequeños y un test que recorre el registro: una arquitectura sin modelo pequeño lo hace fallar.
 4. Error si el archivo trae tensores que nadie leyó, también en GGUF.
 
-**Lo que no se puede romper:**
+**Lo que no se puede romper** al seguir:
 
-- `speak-rs`, `view-rs` e `inferllm-translate` dependen del motor: usan `Config::from_hugging_face`, `Model::with_config`, `gguf_names`, `advance`, `advance_at`, `output`, `Session`, `Sampler`, `Source`, `Template` y `Tokenizer`, y los tests de `inferllm-translate` leen `tests/data`. Se compilan los tres antes de dar la fase por hecha.
+- `speak-rs`, `view-rs` e `inferllm-translate` dependen del motor: usan `Config::from_hugging_face`, `Model::with_config`, `gguf_names`, `advance`, `advance_at`, `output`, `Session`, `Sampler`, `Source`, `Template` y `Tokenizer`, y los tests de `inferllm-translate` leen `tests/data`. Hay que compilar los tres.
 - El camino rápido, `attention_of` y `Weight::swiglu` en una pasada. Se mide con `--release` antes y después.
 - Dory sigue con su grafo propio en `crates/inferllm-core/src/dory.rs`. El registro solo lo nombra.
 
