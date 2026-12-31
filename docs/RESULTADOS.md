@@ -431,12 +431,40 @@ Qwen2.5-0.5B-Instruct, 4 bits, grupos de 128; GPTQ simétrico con amortiguación
 
 31 de diciembre de 2026. `mamba-130m-hf` en `f16`, Xeon a 2,8 GHz con 4 hilos, perfil `release`. Entre paréntesis, la memoria máxima. El recorrido selectivo de forja se componía con unas nueve pasadas sobre tensores de `[tokens, 1536, 16]`; ahora es una.
 
-| Tokens por segundo | Antes | Ahora | llama.cpp (llama-cpp-python 0.3.38) |
-|---|---|---|---|
-| Leer 512 | 21,6 (1068 MiB) | 445 (312 MiB) | 227 |
-| Escribir 32 | 33,5 | 43 | 59 |
+| Tokens por segundo | Antes | Con el kernel |
+|---|---|---|
+| Leer 512 | 21,6 (1068 MiB) | 445 (312 MiB) |
+| Escribir 32 | 33,5 | 43 |
+
+La comparación con llama.cpp está en [CPU con AVX-512 sin VBMI](#cpu-con-avx-512-sin-vbmi). La que había aquí era con el paquete de Python, compilado sin AVX-512, y no era justa.
 
 Los logits tras 109 tokens se separan de los de llama.cpp en 0,0002 como mucho, de 44,8. Al escribir, más de la mitad del tiempo son los productos con una sola fila. En GPU sigue compuesto, sin medir.
+
+### CPU con AVX-512 sin VBMI
+
+31 de diciembre de 2026. Xeon Cascade Lake a 2,8 GHz, 4 hilos, 256 tokens de prompt y 24 escritos. llama.cpp compilado en la misma máquina (`-march=native`), `llama-bench`. Medianas de 3 a 6 pasadas, alternando los dos programas; la máquina es virtual y con ruido (hasta un 20 % entre pasadas).
+
+| Tokens por segundo | Leer: inferllm-rs | Leer: llama.cpp | Escribir: inferllm-rs | Escribir: llama.cpp |
+|---|---:|---:|---:|---:|
+| Qwen3 0.6B `Q8_0` | 257 | 123 | 41,3 | 33,4 |
+| DeepSeek Coder 1.3B `Q8_0` | 144 | 51 | 22,8 | 17,1 |
+| Falcon3 1B `Q4_K_M` | 155 | 96 | 26,8 | 21,5 |
+| SmolLM2 135M `Q8_0` | 730 | 453 | 110 | 107 |
+| SmolLM2 135M `Q4_K_M` | 798 | 440 | 109 | 104 |
+| Mamba 130M `f16` | 560 | 282 | 61 | **86** |
+
+Antes de los productos nuevos de forja, escribir iba de 0,5 a 0,8 veces llama.cpp en todos. Las dos filas de SmolLM2 al escribir están dentro del ruido.
+
+### Un modelo que no cabe en la RAM
+
+31 de diciembre de 2026. DeepSeek Coder 1.3B `Q8_0` (1,33 GiB) con la memoria limitada por un `cgroup`, disco de unos 0,5 GB/s, archivo fuera de la caché al empezar. Una pasada de cada uno.
+
+| Límite | inferllm-rs antes | Ahora | llama.cpp |
+|---|---:|---:|---:|
+| 1100 MiB | 0,3 | 0,6 | 0,1 |
+| 800 MiB | | 0,4 | 0,4 |
+
+Tokens por segundo al escribir. El texto es el mismo que con memoria de sobra. Con 1100 MiB se releen 13 de 24 capas por token (0,7 GiB), y manda el disco. Una sola medida corta, así que las diferencias pequeñas no significan nada.
 
 ### Salida con formato: máscara por estado
 

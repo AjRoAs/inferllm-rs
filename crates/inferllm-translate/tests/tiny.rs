@@ -154,7 +154,10 @@ fn glossary() -> Glossary {
 /// A tiny language model of the tests of inferllm-rs, with a chat template and room for long prompts.
 fn language_model(name: &str) -> Translator {
     let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/data").join(name);
-    let dir = std::env::temp_dir().join(format!("translate-rs-{name}-{}", std::process::id()));
+    // Tests run at the same time in one process, and several open the same model.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("translate-rs-{name}-{}-{next}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for f in ["model.safetensors", "tokenizer.json", "tokenizer_config.json"] {
         std::fs::copy(from.join(f), dir.join(f)).unwrap();

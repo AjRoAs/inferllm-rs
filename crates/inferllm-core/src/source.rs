@@ -47,7 +47,12 @@ pub struct Source {
     part: bool,
     /// Those that are beside the weights.
     adapters: Vec<Attached>,
+    /// The bytes that the caches will take in all.
+    state: usize,
 }
+
+/// The memory that computing takes besides the weights and the caches.
+const WORK: usize = 256 << 20;
 
 /// The names that GPTQModel 7.15 writes instead of those of Hugging Face, to the latter.
 const GPTQMODEL: [(&str, &str); 4] = [
@@ -318,6 +323,7 @@ impl Source {
                 tied: false,
                 part: false,
                 adapters: attached(&Remap::new()),
+                state: 0,
             });
         }
         let dir = if path.is_dir() {
@@ -356,6 +362,7 @@ impl Source {
             tied,
             part,
             adapters: attached(&names(tied, arch, moe)?),
+            state: 0,
         })
     }
 
@@ -375,19 +382,21 @@ impl Source {
 
     /// Decides which device holds each layer, when `--device` gives several, for sequences of up to
     /// `context` tokens with a cache stored as `cache`. [`Source::load`] then reads them there.
-    pub fn place(self, setup: &Setup, context: usize, cache: Option<DType>) -> Result<Source> {
+    pub fn place(mut self, setup: &Setup, context: usize, cache: Option<DType>) -> Result<Source> {
         setup.check_parts(&[])?;
+        let config = self.config()?;
+        let entries = config.kv_heads * config.head_dim * context.max(64);
+        let each = cache.unwrap_or(DType::F32).bytes(entries);
+        self.state = 2 * each * config.layers;
         if !setup.devices.is_split() {
             return Ok(self);
         }
-        let config = self.config()?;
         if config.looped.is_some() {
             return Err(bad(format!("{} cannot be shared out among devices: choose one", config.arch)));
         }
-        let entries = config.kv_heads * config.head_dim * context.max(64);
         let mut blocks = Blocks::new("blk.")
             .output(["output.", "output_norm."])
-            .state([cache.unwrap_or(DType::F32).bytes(entries); 2]);
+            .state([each; 2]);
         if !self.weights.contains(HEAD) {
             blocks = blocks.tied(TABLE);
         }
@@ -443,6 +452,16 @@ impl Source {
     pub fn load(&self) -> Result<Model> {
         let mut model = Model::whole(&self.weights, self.config()?)?;
         model.attach(&self.adapters);
+        if let Some(memory) = Device::cpu().free_memory() {
+            let room = (memory.free as usize).saturating_sub(self.state + WORK);
+            if let Some((layers, bytes)) = model.page(room) {
+                let gib = |bytes: usize| bytes as f64 / (1u64 << 30) as f64;
+                eprintln!(
+                    "the memory does not hold the model: {layers} of its layers, {:.1} GiB, are read from the file in every step",
+                    gib(bytes)
+                );
+            }
+        }
         Ok(model)
     }
 

@@ -16,7 +16,7 @@ use crate::dory::{LoopShape, Looped};
 use crate::mamba::{MambaLayer, MambaShape, MambaState};
 use crate::source::{Metadata, ROPE_FACTORS};
 use forja::io::gguf::{Gguf, Value};
-use forja::io::{LowRank, Weight, Weights};
+use forja::io::{LowRank, Pager, Weight, Weights};
 use forja::nn::{AttentionOptions, KvCache, KvPool, PoolStep, Projected, Rope, Yarn, route};
 use forja::{DType, Device, Error, Result, Tensor};
 use std::cell::RefCell;
@@ -786,6 +786,8 @@ pub struct Model {
     pub(crate) layers: Vec<Layer>,
     looped: Option<Looped>,
     adapters: Vec<Attached>,
+    /// With layers on the CPU that do not fit in memory.
+    pager: Option<Arc<Pager>>,
 }
 
 /// A LoRA adapter that a model was loaded with.
@@ -1402,7 +1404,32 @@ impl Model {
             looped,
             config,
             adapters: Vec::new(),
+            pager: None,
         })
+    }
+
+    /// Reads in every step, from their file, the layers of the CPU that do not fit in `room` bytes with the rest. Says how
+    /// many they are, and their bytes. The system does better by itself with layers of experts, of which a step uses a few.
+    pub(crate) fn page(&mut self, room: usize) -> Option<(usize, usize)> {
+        let experts = self.layers.iter().any(|l| matches!(l.feed, Feed::Moe(_)));
+        if experts || self.looped.is_some() {
+            return None;
+        }
+        fn stored(l: &Linear) -> Option<&Tensor> {
+            match &l.weight {
+                Weight::Lora(w) => match w.base() {
+                    Weight::Tensor(t) => Some(t),
+                    _ => None,
+                },
+                Weight::Tensor(t) => Some(t),
+                _ => None,
+            }
+        }
+        let blocks: Vec<Vec<&Tensor>> = self.layers.iter().map(|l| l.linears().into_iter().filter_map(stored).collect()).collect();
+        // Every step reads the whole matrix of the output.
+        let output = stored(&self.output).filter(|t| t.is_mapped()).map_or(0, |t| t.dtype().bytes(t.len()));
+        self.pager = Pager::new(&blocks, room.saturating_sub(output)).map(Arc::new);
+        self.pager.as_ref().map(|p| (p.blocks(), p.bytes()))
     }
 
     /// Notes which adapters the weights came with, in the order they were added.
@@ -1465,6 +1492,7 @@ impl Model {
             layers,
             looped: None,
             adapters: Vec::new(),
+            pager: self.pager.clone(),
         })
     }
 
@@ -1720,6 +1748,9 @@ impl Model {
         let mut places = None;
         for (i, layer) in self.layers.iter().enumerate() {
             let device = layer.device();
+            if let Some(pager) = &self.pager {
+                pager.enter(i);
+            }
             if places.is_none() || x.device() != device {
                 x = x.to_device(device);
                 let make = || Arc::new(self.config.places_in(&positions, &lengths, device));
