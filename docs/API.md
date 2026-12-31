@@ -154,7 +154,7 @@ Además de las comunes:
 | `add_generation_prompt` | `true` por defecto |
 | `stream_options` | `{"include_usage": true}` |
 
-La respuesta es la de OpenAI: `choices[].message.content`, o `tool_calls` con `finish_reason: "tool_calls"`; `finish_reason` `stop` o `length`; y `usage`, con los tokens que ya estaban en la caché en `prompt_tokens_details.cached_tokens`. En streaming el texto sale según se escribe, también con herramientas; cada llamada, entera al final. Lo que hay entre `<think>` y `</think>` sale dentro de `content`, y una llamada escrita ahí es texto.
+La respuesta es la de OpenAI: `choices[].message.content`, o `tool_calls` con `finish_reason: "tool_calls"`; `finish_reason` `stop` o `length`; y `usage`, con los tokens que ya estaban en la caché en `prompt_tokens_details.cached_tokens`. En streaming, el texto y los [argumentos de las llamadas](#llamadas-en-streaming) salen según se escriben. Lo que hay entre `<think>` y `</think>` sale dentro de `content`, y una llamada escrita ahí es texto.
 
 Si el modelo no trae plantilla, estas peticiones dan 400: usa `--template ARCHIVO` al arrancar.
 
@@ -176,7 +176,7 @@ El servidor no guarda nada: cada petición lleva la conversación entera, y los 
 | `text.format` | `text`, `json_object` o `json_schema` |
 | `reasoning.effort` | Da `enable_thinking` a la plantilla: `false` con `none` y `true` con los demás |
 
-La respuesta es la de OpenAI. Lo que el modelo escribe entre `<think>` y `</think>` sale en un elemento `reasoning`. `status` es `incomplete` si se acaban los tokens o el contexto. En streaming el texto sale según se escribe, también con herramientas; cada llamada, entera al final.
+La respuesta es la de OpenAI. Lo que el modelo escribe entre `<think>` y `</think>` sale en un elemento `reasoning`. `status` es `incomplete` si se acaban los tokens o el contexto. En streaming, el texto y los [argumentos de las llamadas](#llamadas-en-streaming) salen según se escriben.
 
 Se ignoran `model`, `store`, `truncation` (lo que no cabe es un error), `strict`, `text.verbosity`, `context_management` y el razonamiento cifrado. Son un error `previous_response_id`, `conversation`, `prompt`, `background`, `moderation`, los logprobs y las herramientas que no son funciones, como `web_search`.
 
@@ -199,7 +199,7 @@ El cliente oficial funciona con `base_url="http://127.0.0.1:8080"` y la clave de
 | `output_config.format` | `{"type": "json_schema", "schema": ...}` |
 | `thinking` | Da `enable_thinking` a la plantilla: `false` con `disabled` y `true` con los demás. El presupuesto no se aplica |
 
-La respuesta es la de Anthropic, con `stop_reason` `end_turn`, `max_tokens`, `stop_sequence`, `tool_use` o `model_context_window_exceeded`. Lo que el modelo escribe entre `<think>` y `</think>` sale en un bloque `thinking`, con la firma vacía. En streaming el texto sale según se escribe, también con herramientas; cada llamada, entera al final.
+La respuesta es la de Anthropic, con `stop_reason` `end_turn`, `max_tokens`, `stop_sequence`, `tool_use` o `model_context_window_exceeded`. Lo que el modelo escribe entre `<think>` y `</think>` sale en un bloque `thinking`, con la firma vacía. En streaming, el texto y los [argumentos de las llamadas](#llamadas-en-streaming) salen según se escriben.
 
 Se ignoran `model`, `metadata`, `cache_control` (la caché es automática), `output_config.effort`, `strict` y `defer_loading` de las herramientas, `is_error` de los resultados y los bloques `redacted_thinking`. Son un error `mcp_servers`, `container` y las herramientas que ejecuta Anthropic.
 
@@ -302,6 +302,14 @@ Hay `--parallel` huecos, y cada uno recuerda lo último que leyó. Cuando otra p
 - **Límite:** el de [`--cache-ram`](CLI.md#servidor). Al llenarse salen las usadas hace más tiempo. Una que no cabe sola no se guarda.
 - **Tamaño:** el de sus claves y valores, sin el sitio reservado para crecer. En los modelos recurrentes se guardan también las copias del estado.
 - **Se pierden** al cambiar de modelo y al apagar el servidor, salvo con [`--cache-disk`](#conversaciones-en-disco).
+
+## Llamadas en streaming
+
+Con herramientas, el nombre de la función sale en cuanto empiezan sus argumentos, y estos según se escriben, sin los blancos de alrededor. Vale igual para `/v1/chat/completions`, `/v1/responses` y `/v1/messages`.
+
+- **Una llamada puede quedar a medias:** si se acaban los tokens o el modelo escribe un JSON roto, el cliente ya ha recibido el principio. El final no es entonces `tool_calls` ni `tool_use`, sino `length`, `stop` o el que toque, y en `/v1/responses` el elemento queda `incomplete`. No la ejecutes. Sin streaming, eso sale como texto.
+- **Salen enteras de una vez** las llamadas que ponen los argumentos antes del nombre o como un texto, y las que no llevan `<tool_call>` ni `[TOOL_CALLS]` cuando `tool_choice` es `auto`: hasta el final no se sabe si son una llamada.
+- **Una marca citada como texto** (`usa <tool_call> para...`) no detiene lo que sigue.
 
 ## Conversaciones en disco
 

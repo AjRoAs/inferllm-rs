@@ -2,7 +2,7 @@
 //! `/v1/chat/completions`, and takes the same other options. Nothing is stored: each request brings the whole
 //! conversation.
 
-use super::parts::{Parts, Tools, line};
+use super::parts::{Parts, Piece, line};
 use super::*;
 
 const PATH: &str = "/v1/responses";
@@ -166,6 +166,8 @@ struct Written {
     output: Vec<Json>,
     /// Whether the one that is open is thinking, and its text.
     open: Option<(bool, String)>,
+    /// The call that is open, with its arguments so far.
+    call: Option<(Json, String)>,
 }
 
 fn part(thinking: bool, text: &str) -> Json {
@@ -227,6 +229,11 @@ impl Written {
     }
 
     fn close(&mut self, status: &str) {
+        if let Some((mut item, input)) = self.call.take() {
+            // It has no end.
+            (item["arguments"], item["status"]) = (input.into(), "incomplete".into());
+            self.done(item);
+        }
         if let Some((thinking, text)) = self.open.take() {
             let (at, id, part) = (self.output.len(), self.id(thinking), part(thinking, &text));
             self.about(thinking, "done", json!({"text": text}));
@@ -241,25 +248,36 @@ impl Written {
         self.output.push(item);
     }
 
-    fn call(&mut self, name: &str, input: &Json) {
+    fn call(&mut self, name: &str) {
         self.close("completed");
         let at = self.output.len();
-        let id = format!("fc_{}_{at}", self.number);
-        let mut item = json!({"id": id, "type": "function_call", "call_id": format!("call_{}_{at}", self.number),
-            "name": name, "arguments": "", "status": "in_progress"});
+        let item = json!({"id": format!("fc_{}_{at}", self.number), "type": "function_call",
+            "call_id": format!("call_{}_{at}", self.number), "name": name, "arguments": "", "status": "in_progress"});
         self.event("response.output_item.added", json!({"output_index": at, "item": item}));
-        let input = input.to_string();
-        self.event("response.function_call_arguments.delta", json!({"item_id": id, "output_index": at, "delta": input}));
-        self.event("response.function_call_arguments.done", json!({"item_id": id, "output_index": at, "name": name, "arguments": input}));
-        (item["arguments"], item["status"]) = (input.into(), "completed".into());
-        self.done(item);
+        self.call = Some((item, String::new()));
+    }
+
+    fn arguments(&mut self, new: &str) {
+        if let Some((item, input)) = &mut self.call {
+            *input += new;
+            let place = json!({"item_id": item["id"], "output_index": self.output.len(), "delta": new});
+            self.event("response.function_call_arguments.delta", place);
+        }
+    }
+
+    fn called(&mut self) {
+        if let Some((mut item, input)) = self.call.take() {
+            let place = json!({"item_id": item["id"], "output_index": self.output.len(), "name": item["name"], "arguments": input});
+            self.event("response.function_call_arguments.done", place);
+            (item["arguments"], item["status"]) = (input.into(), "completed".into());
+            self.done(item);
+        }
     }
 }
 
 /// An answer on its way.
 struct Response<'a> {
-    parts: Parts,
-    tools: Option<Tools<'a>>,
+    parts: Parts<'a>,
     written: Written,
     /// What the answer says of the request, and its output at the end.
     body: Json,
@@ -274,9 +292,15 @@ impl Response<'_> {
         if !self.parts.answering() {
             self.thought = choice.ids.len();
         }
-        let (thinking, text) = self.parts.take(&choice.text, end);
-        self.written.text(true, &thinking);
-        self.written.text(false, &text);
+        for piece in self.parts.take(&choice.text, end) {
+            match piece {
+                Piece::Thinking(new) => self.written.text(true, &new),
+                Piece::Text(new) => self.written.text(false, &new),
+                Piece::Call(name) => self.written.call(&name),
+                Piece::Arguments(new) => self.written.arguments(&new),
+                Piece::End => self.written.called(),
+            }
+        }
         if self.written.output.is_empty() && !matches!(self.written.open, Some((true, _))) {
             // What came before was not thinking.
             self.thought = 0;
@@ -284,12 +308,9 @@ impl Response<'_> {
         if !end {
             return;
         }
-        let (rest, calls) = self.parts.rest(&choice.text, self.tools);
-        self.written.text(false, &rest);
         let cut = choice.finish == Some("length");
         let status = if cut { "incomplete" } else { "completed" };
-        self.written.close(if calls.is_empty() { status } else { "completed" });
-        calls.iter().for_each(|(name, input)| self.written.call(name, input));
+        self.written.close(status);
         let (body, written) = (&mut self.body, choice.ids.len());
         body["status"] = status.into();
         if cut {
@@ -354,9 +375,8 @@ impl Server<'_> {
         let read = ask.prompts[0].len();
         let one = body["parallel_tool_calls"] == false;
         let mut response = Response {
-            parts: self.parts(ask),
-            tools: (ask.tool_choice != ToolChoice::None).then_some((&ask.tools[..], one)),
-            written: Written { number, lines: String::new(), sequence: 0, output: Vec::new(), open: None },
+            parts: self.parts(ask, one),
+            written: Written { number, lines: String::new(), sequence: 0, output: Vec::new(), open: None, call: None },
             body,
             thought: 0,
         };

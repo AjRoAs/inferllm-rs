@@ -33,6 +33,7 @@ use std::io;
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use parts::Piece;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1058,13 +1059,22 @@ impl Server<'_> {
                     Some(k) => completion_logprobs(&c.logprobs, &c.offsets, k, self.tokenizer),
                 };
                 if ask.chat {
-                    let (content, calls) = if tools_active {
-                        self.mixed_parts(&ask).take(&c.text, true, (&ask.tools, false))
-                    } else {
-                        (String::new(), Vec::new())
-                    };
-                    if !calls.is_empty() {
-                        let tool_calls = format_tool_calls(&id, i, &calls);
+                    let mut mixed = self.mixed_parts(&ask);
+                    let pieces = if tools_active { mixed.take(&c.text, true) } else { Vec::new() };
+                    if mixed.called() {
+                        let (mut content, mut tool_calls) = (String::new(), Vec::new());
+                        for piece in pieces {
+                            match piece {
+                                Piece::Text(text) => content += &text,
+                                Piece::Call(name) => tool_calls.push(tool_call(&id, i, tool_calls.len(), &name)),
+                                Piece::Arguments(all) => {
+                                    if let Some(call) = tool_calls.last_mut() {
+                                        call["function"]["arguments"] = all.into();
+                                    }
+                                }
+                                Piece::Thinking(_) | Piece::End => {}
+                            }
+                        }
                         let msg = json!({
                             "role": "assistant",
                             "content": Some(content.trim()).filter(|t| !t.is_empty()),
@@ -1134,8 +1144,8 @@ impl Server<'_> {
                 .collect();
             out.send(&all)?;
         }
-        // With how many logprobs have been sent.
-        let mut mixed: Vec<_> = choices.0.iter().filter(|_| tools_active).map(|_| (self.mixed_parts(&ask), 0)).collect();
+        // With how many logprobs and calls have been sent.
+        let mut mixed: Vec<_> = choices.0.iter().filter(|_| tools_active).map(|_| (self.mixed_parts(&ask), 0, 0)).collect();
         while let Some((index, event)) = events.next(&choices.0, &|| out.gone())? {
             let choice = &mut choices.0[index];
             let before = choice.finish;
@@ -1147,11 +1157,9 @@ impl Server<'_> {
                 }
             };
             if tools_active {
-                let (mixed, told) = &mut mixed[index];
+                let (mixed, told, calls) = &mut mixed[index];
                 let end = before.is_none() && choice.finish.is_some();
-                let (new, calls) = mixed.take(&choice.text, end, (&ask.tools, false));
-                // Those of the tokens that wait go with the next text, or with the calls.
-                let alone = end && calls.is_empty() && *told < choice.logprobs.len();
+                // Those of the tokens that wait go with the next piece.
                 let mut left = || {
                     if *told == choice.logprobs.len() {
                         return Json::Null;
@@ -1160,18 +1168,31 @@ impl Server<'_> {
                     chat_logprobs(&choice.logprobs[from..], self.tokenizer)
                 };
                 let mut lines = String::new();
-                if !new.is_empty() || alone {
-                    lines += &piece(index, Some(&new), false, None, left());
-                }
-                if !calls.is_empty() {
-                    let mut calls = format_tool_calls(&id, index, &calls);
-                    calls.iter_mut().enumerate().for_each(|(j, call)| call["index"] = j.into());
-                    let one = json!({"index": index, "delta": {"tool_calls": calls}, "logprobs": left(),
+                for new in mixed.take(&choice.text, end) {
+                    let call = match new {
+                        Piece::Text(text) => {
+                            lines += &piece(index, Some(&text), false, None, left());
+                            continue;
+                        }
+                        Piece::Call(name) => {
+                            *calls += 1;
+                            let mut call = tool_call(&id, index, *calls - 1, &name);
+                            call["index"] = (*calls - 1).into();
+                            call
+                        }
+                        Piece::Arguments(new) => json!({"index": *calls - 1, "function": {"arguments": new}}),
+                        Piece::Thinking(_) | Piece::End => continue,
+                    };
+                    let one = json!({"index": index, "delta": {"tool_calls": [call]}, "logprobs": left(),
                         "finish_reason": null});
                     lines += &line(json!([one]), Json::Null);
                 }
                 if end {
-                    let finish = if calls.is_empty() { choice.finish } else { Some("tool_calls") };
+                    let rest = left();
+                    if !rest.is_null() {
+                        lines += &piece(index, Some(""), false, None, rest);
+                    }
+                    let finish = if mixed.called() { Some("tool_calls") } else { choice.finish };
                     lines += &piece(index, None, false, finish, Json::Null);
                 }
                 if !lines.is_empty() {
@@ -1288,18 +1309,13 @@ fn completion_logprobs(
     })
 }
 
-fn format_tool_calls(req_id: &str, choice_idx: usize, calls: &[(String, Json)]) -> Vec<Json> {
-    calls
-        .iter()
-        .enumerate()
-        .map(|(j, (name, args))| {
-            json!({
-                "id": format!("call_{req_id}_{choice_idx}_{j}"),
-                "type": "function",
-                "function": {"name": name, "arguments": args.to_string()},
-            })
-        })
-        .collect()
+/// The call `n` of a choice, without its arguments.
+fn tool_call(req_id: &str, choice_idx: usize, n: usize, name: &str) -> Json {
+    json!({
+        "id": format!("call_{req_id}_{choice_idx}_{n}"),
+        "type": "function",
+        "function": {"name": name, "arguments": ""},
+    })
 }
 
 fn parse_logprobs(body: &Map<String, Json>, chat: bool) -> Result<Option<usize>, Refusal> {
@@ -1482,83 +1498,6 @@ fn tool_call_grammar(defs: &[ToolDef], choice: &ToolChoice) -> Result<Option<Gra
         .map_err(|e| Refusal(400, e.to_string(), None))
 }
 
-fn extract_call(v: &Json, defs: &[ToolDef]) -> Option<(String, String)> {
-    let obj = v.as_object()?;
-    let name = obj.get("name")?.as_str()?;
-    if !defs.is_empty() && !defs.iter().any(|t| t.name == name) {
-        return None;
-    }
-    let args = match obj.get("arguments") {
-        None | Some(Json::Null) => "{}".to_string(),
-        Some(Json::String(s)) => s.clone(),
-        Some(other) => serde_json::to_string(other).ok()?,
-    };
-    Some((name.to_string(), args))
-}
-
-fn extract_calls_value(v: &Json, defs: &[ToolDef]) -> Vec<(String, String)> {
-    match v {
-        Json::Object(_) => extract_call(v, defs).into_iter().collect(),
-        Json::Array(arr) => arr.iter().filter_map(|x| extract_call(x, defs)).collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// Extracts tool calls from assistant output (`<tool_call>...</tool_call>`, `[TOOL_CALLS]...`,
-/// or a JSON call object/array). Returns `(remaining_content, calls)`.
-fn parse_tool_calls(text: &str, defs: &[ToolDef]) -> (Option<String>, Vec<(String, String)>) {
-    // 1. <tool_call>...</tool_call> blocks (Qwen / Hermes).
-    if text.contains("<tool_call>") {
-        let mut calls = Vec::new();
-        let mut outside = String::new();
-        let mut rest = text;
-        while let Some(start) = rest.find("<tool_call>") {
-            outside.push_str(&rest[..start]);
-            let after = &rest[start + "<tool_call>".len()..];
-            if let Some(end) = after.find("</tool_call>") {
-                let inner = after[..end].trim();
-                if let Ok(v) = serde_json::from_str::<Json>(inner) {
-                    calls.extend(extract_calls_value(&v, defs));
-                }
-                rest = &after[end + "</tool_call>".len()..];
-            } else {
-                outside.push_str(&rest[start..]);
-                rest = "";
-                break;
-            }
-        }
-        outside.push_str(rest);
-        if !calls.is_empty() {
-            let trimmed = outside.trim();
-            let content = (!trimmed.is_empty()).then(|| trimmed.to_string());
-            return (content, calls);
-        }
-    }
-    // 2. [TOOL_CALLS]... (Mistral).
-    if let Some(idx) = text.find("[TOOL_CALLS]") {
-        let before = text[..idx].trim();
-        let after = text[idx + "[TOOL_CALLS]".len()..].trim();
-        if let Ok(v) = serde_json::from_str::<Json>(after) {
-            let calls = extract_calls_value(&v, defs);
-            if !calls.is_empty() {
-                let content = (!before.is_empty()).then(|| before.to_string());
-                return (content, calls);
-            }
-        }
-    }
-    // 3. Raw JSON object or array (also produced by `tool_choice: required` / named grammar).
-    let trimmed = text.trim();
-    if (trimmed.starts_with('{') || trimmed.starts_with('['))
-        && let Ok(v) = serde_json::from_str::<Json>(trimmed)
-    {
-        let calls = extract_calls_value(&v, defs);
-        if !calls.is_empty() {
-            return (None, calls);
-        }
-    }
-    (Some(text.to_string()), Vec::new())
-}
-
 /// Whether a host, with a port or without, is this machine.
 fn is_here(host: &str) -> bool {
     let name = match host.strip_prefix('[') {
@@ -1625,33 +1564,5 @@ mod tests {
         for other in ["", "example.com", "localhost.example.com:80", "127.0.0.1.example.com", "10.0.0.1:80", "null"] {
             assert!(!is_here(other), "{other}");
         }
-    }
-
-    #[test]
-    fn tool_call_extraction_formats() {
-        let defs = vec![ToolDef {
-            name: "get_weather".into(),
-            parameters: json!({"type": "object"}),
-        }];
-        let (c, calls) = parse_tool_calls(
-            "Checking...\n<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Madrid\"}}</tool_call>",
-            &defs,
-        );
-        assert_eq!(c.as_deref(), Some("Checking..."));
-        assert_eq!(calls, vec![("get_weather".into(), r#"{"city":"Madrid"}"#.into())]);
-
-        let (c, calls) = parse_tool_calls(
-            r#"[TOOL_CALLS][{"name": "get_weather", "arguments": {"city": "Lima"}}]"#,
-            &defs,
-        );
-        assert_eq!(c, None);
-        assert_eq!(calls, vec![("get_weather".into(), r#"{"city":"Lima"}"#.into())]);
-
-        let (c, calls) = parse_tool_calls(
-            r#"{"name":"get_weather","arguments":{"city":"Quito"}}"#,
-            &defs,
-        );
-        assert_eq!(c, None);
-        assert_eq!(calls, vec![("get_weather".into(), r#"{"city":"Quito"}"#.into())]);
     }
 }

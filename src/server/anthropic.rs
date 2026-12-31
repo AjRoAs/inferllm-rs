@@ -1,7 +1,7 @@
 //! Anthropic's API: `/v1/messages`, whole or in streaming, and `/v1/messages/count_tokens`. A request becomes one
 //! of `/v1/chat/completions`, and takes the same other options.
 
-use super::parts::{called, line};
+use super::parts::{Piece, line};
 use super::*;
 
 const PATH: &str = "/v1/messages";
@@ -256,8 +256,7 @@ impl Server<'_> {
         let (mut choices, mut events) = self.submit(&ask);
         let number = format!("{:x}_{:x}", self.started, self.answers.fetch_add(1, Relaxed));
         let prompt = &ask.prompts[0];
-        let tools = (ask.tool_choice != ToolChoice::None).then_some((&ask.tools[..], one));
-        let mut parts = self.parts(&ask);
+        let mut parts = self.parts(&ask, one);
 
         let usage = |c: &Choice| {
             json!({"input_tokens": prompt.len().saturating_sub(c.cached), "cache_creation_input_tokens": 0,
@@ -278,8 +277,10 @@ impl Server<'_> {
             };
             json!({"stop_reason": why, "stop_sequence": c.stream.word().filter(|_| why == "stop_sequence")})
         };
-        let tool = |(i, (name, input)): (usize, &(String, Json))| {
-            json!({"type": "tool_use", "id": format!("toolu_{number}_{i}"), "name": name, "input": input})
+        let mut calls = 0;
+        let mut tool = |name: &str| {
+            calls += 1;
+            json!({"type": "tool_use", "id": format!("toolu_{number}_{}", calls - 1), "name": name, "input": {}})
         };
 
         if !ask.stream {
@@ -289,17 +290,30 @@ impl Server<'_> {
                 }
             }
             let choice = &choices.0[0];
-            let (thinking, _) = parts.take(&choice.text, true);
-            let (text, calls) = called(&choice.text[parts.answer..], tools);
-            let mut content = Vec::new();
-            if !thinking.is_empty() {
-                content.push(json!({"type": "thinking", "thinking": thinking, "signature": ""}));
+            let pieces = parts.take(&choice.text, true);
+            // The text around some calls has no blanks at its ends.
+            let around = |text: String| if parts.called() { text.trim().to_string() } else { text };
+            let mut content: Vec<Json> = Vec::new();
+            for piece in pieces {
+                match piece {
+                    Piece::Thinking(text) => content.push(json!({"type": "thinking", "thinking": text, "signature": ""})),
+                    Piece::Text(text) => match content.last_mut().filter(|last| last["type"] == "text") {
+                        Some(last) => last["text"] = (last["text"].as_str().unwrap_or_default().to_string() + &text).into(),
+                        None => content.push(json!({"type": "text", "text": text})),
+                    },
+                    Piece::Call(name) => content.push(tool(&name)),
+                    Piece::Arguments(all) => {
+                        if let Some(last) = content.last_mut() {
+                            last["input"] = serde_json::from_str(&all).unwrap_or_default();
+                        }
+                    }
+                    Piece::End => {}
+                }
             }
-            if !text.is_empty() {
-                content.push(json!({"type": "text", "text": text}));
+            for block in content.iter_mut().filter(|block| block["type"] == "text") {
+                block["text"] = around(block["text"].as_str().unwrap_or_default().to_string()).into();
             }
-            content.extend(calls.iter().enumerate().map(tool));
-            let body = message(choice, content.into(), stop(choice, !calls.is_empty()));
+            let body = message(choice, content.into(), stop(choice, parts.called()));
             let headers = [headers, &[("Content-Type", "application/json")]].concat();
             return c.answer(200, &headers, body.to_string().as_bytes(), r.keep);
         }
@@ -319,20 +333,18 @@ impl Server<'_> {
                 written.lines += &line(json!({"type": "message_start", "message": message(choice, json!([]), Json::Null)}));
             }
             let end = choice.finish.is_some();
-            let (thinking, text) = parts.take(&choice.text, end);
-            written.thinking(&thinking);
-            written.text(&text);
-            if end {
-                let (rest, calls) = parts.rest(&choice.text, tools);
-                written.text(&rest);
-                for block in calls.iter().enumerate().map(tool) {
-                    let mut empty = block.clone();
-                    empty["input"] = json!({});
-                    written.start("tool_use", empty);
-                    written.delta(json!({"type": "input_json_delta", "partial_json": block["input"].to_string()}));
+            for piece in parts.take(&choice.text, end) {
+                match piece {
+                    Piece::Thinking(new) => written.thinking(&new),
+                    Piece::Text(new) => written.text(&new),
+                    Piece::Call(name) => written.start("tool_use", tool(&name)),
+                    Piece::Arguments(new) => written.delta(json!({"type": "input_json_delta", "partial_json": new})),
+                    Piece::End => {}
                 }
+            }
+            if end {
                 written.close();
-                let delta = stop(choice, !calls.is_empty());
+                let delta = stop(choice, parts.called());
                 written.lines += &line(json!({"type": "message_delta", "delta": delta, "usage": usage(choice)}));
                 written.lines += &line(json!({"type": "message_stop"}));
             }

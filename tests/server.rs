@@ -650,13 +650,14 @@ fn tools_and_tool_choice() {
             assert!(matches!(args["unit"].as_str(), Some("c" | "f")), "{args}");
         } else {
             let events = ans.events();
-            let tc_event = events
-                .iter()
-                .find(|e| e["choices"][0]["delta"]["tool_calls"].is_array())
-                .unwrap_or_else(|| panic!("no tool_calls delta in {events:?}"));
-            let call = &tc_event["choices"][0]["delta"]["tool_calls"][0];
-            assert_eq!(call["function"]["name"], "get_weather");
-            let args: Json = serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+            // The arguments come as they are written.
+            let calls: Vec<&Json> = events.iter().map(|e| &e["choices"][0]["delta"]["tool_calls"][0]).filter(|c| c.is_object()).collect();
+            assert!(calls.len() > 3, "{events:?}");
+            assert!(calls.iter().all(|call| call["index"] == 0));
+            assert_eq!((&calls[0]["type"], &calls[0]["function"]["name"]), (&json!("function"), &json!("get_weather")));
+            assert!(calls[0]["id"].is_string() && calls[1..].iter().all(|call| call["id"].is_null()));
+            let args: String = calls.iter().map(|call| call["function"]["arguments"].as_str().unwrap()).collect();
+            let args: Json = serde_json::from_str(&args).unwrap();
             assert!(matches!(args["unit"].as_str(), Some("c" | "f")), "{args}");
             assert_eq!(events.last().unwrap()["choices"][0]["finish_reason"], "tool_calls");
         }

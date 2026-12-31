@@ -95,7 +95,6 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 | Falta | Lo tienen | Notas |
 |---|---|---|
 | Estados recurrentes: punto de control también al acabar el sistema y las herramientas | | Los que hay están al final del último mensaje y cada 4096 tokens: otra conversación con el mismo sistema lo relee si es más corto. `/completion` solo tiene los de cada 4096 |
-| Argumentos de una llamada según se escriben | llama.cpp, vLLM | Hoy cada llamada sale entera al final. Y una marca citada como texto detiene el stream hasta el final: solo debería contar si el modelo generó su token especial (bloomery) |
 | Reutilizar un trozo del medio del prompt | llama.cpp (`n_cache_reuse`) | No sirve con estados recurrentes |
 | `t_max_predict_ms`, `n_indent`, `post_sampling_probs`, `grammar_lazy`, `echo`, `suffix` | llama.cpp | Hoy son un error |
 | Rechazar gramáticas con recursión por la izquierda | llama.cpp | Hoy se ignoran las alternativas que la usan |
