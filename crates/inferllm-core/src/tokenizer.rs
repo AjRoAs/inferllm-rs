@@ -66,49 +66,147 @@ pub struct Fim {
     pub file: Option<u32>,
 }
 
-/// How text is cut into words before merging: llama.cpp's `tokenizer.ggml.pre`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Split {
-    /// `qwen2`: numbers one digit at a time.
-    Qwen2,
-    /// `llama3` / `llama-bpe`: numbers in groups of up to three digits.
-    Llama3,
-    /// `tekken` (Mistral since Nemo): words also end where lower case turns into upper case.
-    Tekken,
-    /// `qwen35`: like `qwen2`, with combining marks as part of words.
-    Qwen35,
-    /// `hunyuan-dense`: numbers in groups of up to three digits and runs of Chinese and Japanese
-    /// apart from the rest.
+/// One regular expression of a pre-tokenizer.
+#[derive(Clone, Copy)]
+enum Step {
+    /// The characters that the function takes, together up to so many: `X{1,n}`, or `\s?X{1,n}` with
+    /// those of the first function before them.
+    Run(Option<fn(char) -> bool>, fn(char) -> bool, usize),
+    /// `\s+$`.
+    End,
+    /// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`.
+    Gpt2,
+    /// The one of [`words`].
+    Words(Words),
+    /// The third one of `hunyuan-dense`: [`hunyuan_words`].
     Hunyuan,
-    /// `smollm`: numbers one digit at a time, and the rest as GPT-2.
-    Smollm,
 }
 
-impl Split {
-    fn of(pre: &str) -> forja::Result<Split> {
-        Ok(match pre {
-            "qwen2" | "deepseek-r1-qwen" => Split::Qwen2,
-            "llama3" | "llama-bpe" | "llama-v3" | "smaug-bpe" => Split::Llama3,
-            "tekken" | "pixtral" => Split::Tekken,
-            "qwen35" => Split::Qwen35,
-            "hunyuan-dense" => Split::Hunyuan,
-            "smollm" => Split::Smollm,
-            other => return Err(err(format!("pre-tokenizer {other:?} is not supported"))),
-        })
-    }
-
-    /// Whether llama.cpp starts texts with a BOS token if the file does not say, and takes a word
-    /// that is in the vocabulary as it is, without merging.
-    fn like_llama3(self) -> bool {
-        matches!(self, Split::Llama3 | Split::Tekken)
-    }
+/// What changes from one relative of `qwen2` to another.
+#[derive(Clone, Copy)]
+struct Words {
+    contractions: bool,
+    digits: usize,
+    /// Combining marks are part of words.
+    marks: bool,
+    /// Line breaks stay with the signs before them.
+    breaks: bool,
+    /// Words also end where lower case turns into upper case.
+    cased: bool,
 }
 
+const QWEN2: Words = Words { contractions: true, digits: 1, marks: false, breaks: true, cased: false };
+const LLAMA3: Words = Words { digits: 3, ..QWEN2 };
+const DIGIT: Step = Step::Run(None, is_number, 1);
+const DIGITS: Step = Step::Run(None, is_number, 3);
+
+/// How text is cut into words before merging, by the names of llama.cpp (`tokenizer.ggml.pre`): each
+/// step cuts what the ones before left. Only those whose original was compared.
+fn steps(pre: &str) -> forja::Result<&'static [Step]> {
+    Ok(match pre {
+        "qwen2" | "deepseek-r1-qwen" | "megrez" | "f2llmv2" => &[Step::Words(QWEN2)],
+        "llama3" | "llama-bpe" | "llama-v3" | "smaug-bpe" | "midm-2.0" => &[Step::Words(LLAMA3)],
+        "tekken" | "pixtral" => &[Step::Words(Words { contractions: false, cased: true, ..QWEN2 })],
+        "qwen35" => &[Step::Words(Words { marks: true, ..QWEN2 })],
+        "seed-coder" => &[Step::Words(Words { breaks: false, ..QWEN2 })],
+        "ufakzeka" => &[Step::Words(Words { contractions: false, ..QWEN2 })],
+        "minicpm5" => &[DIGITS, Step::Words(LLAMA3)],
+        "hunyuan-dense" => &[DIGITS, Step::Run(None, is_cjk, usize::MAX), Step::Hunyuan],
+        "gpt-2" | "mpt" | "olmo" | "mellum" | "a.x-4.0" | "trillion" => &[Step::Gpt2],
+        "smollm" => &[DIGIT, Step::Gpt2],
+        // llama.cpp cuts it as `llama3`, unlike its `tokenizer.json`. The last step of that one cuts digits
+        // once they are bytes, which no merge joins anyway.
+        "falcon3" => &[Step::Run(None, |c| c.is_ascii_punctuation() || is_punctuation(c), usize::MAX), Step::Gpt2],
+        "viking" => &[
+            Step::Run(Some(|c| c == ' '), |c| !c.is_whitespace() && !"(|.,!?…。，、।۔،)".contains(c), usize::MAX),
+            DIGIT,
+        ],
+        "deepseek-coder" => &[
+            Step::Run(None, is_break, 1),
+            Step::Run(Some(char::is_whitespace), is_letter, usize::MAX),
+            Step::Run(Some(char::is_whitespace), is_punctuation, usize::MAX),
+            Step::Run(None, is_deepseek_cjk, usize::MAX),
+            DIGIT,
+        ],
+        "deepseek-llm" => &[
+            Step::Run(None, is_break, 1),
+            Step::Run(Some(char::is_whitespace), is_deepseek_letter, usize::MAX),
+            Step::Run(Some(char::is_whitespace), is_deepseek_sign, usize::MAX),
+            Step::End,
+            Step::Run(None, is_deepseek_cjk, usize::MAX),
+            DIGIT,
+        ],
+        other => return Err(err(format!("pre-tokenizer {other:?} is not supported"))),
+    })
+}
+
+/// Whether llama.cpp starts texts with a BOS token if the file does not say, and takes a word that is
+/// in the vocabulary as it is, without merging.
+fn like_llama3(pre: &str) -> bool {
+    matches!(pre, "llama3" | "llama-bpe" | "llama-v3" | "midm-2.0" | "tekken" | "pixtral")
+}
+
+fn is_letter(c: char) -> bool {
+    c.general_category_group() == GeneralCategoryGroup::Letter
+}
+
+fn is_number(c: char) -> bool {
+    c.general_category_group() == GeneralCategoryGroup::Number
+}
+
+fn is_punctuation(c: char) -> bool {
+    c.general_category_group() == GeneralCategoryGroup::Punctuation
+}
+
+fn is_break(c: char) -> bool {
+    matches!(c, '\r' | '\n')
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c, '一'..='龥' | '\u{3040}'..='\u{30ff}')
+}
+
+/// The letters with case, as DeepSeek's regular expressions list them.
+fn is_deepseek_letter(c: char) -> bool {
+    matches!(
+        c,
+        'A'..='Z' | 'a'..='z' | 'µ' | 'À'..='Ö' | 'Ø'..='ö' | 'ø'..='ƺ' | 'Ƽ'..='ƿ' | 'Ǆ'..='ʓ'
+        | 'ʕ'..='ʯ' | 'Ͱ'..='ͳ' | 'Ͷ' | 'ͷ' | 'ͻ'..='ͽ' | 'Ϳ' | 'Ά' | 'Έ'..='Ί' | 'Ό' | 'Ύ'..='Ρ'
+        | 'Σ'..='ϵ' | 'Ϸ'..='ҁ' | 'Ҋ'..='ԯ' | 'Ա'..='Ֆ' | 'Ⴀ'..='Ⴥ' | 'Ꭰ'..='Ᏽ' | 'ᏸ'..='ᏽ' | 'Ა'..='Ჺ'
+        | 'Ჽ'..='Ჿ' | 'ᴀ'..='ᴫ' | 'ᵫ'..='ᵷ' | 'ᵹ'..='ᶚ' | 'Ḁ'..='ἕ' | 'Ἐ'..='Ἕ' | 'ἠ'..='ὅ' | 'Ὀ'..='Ὅ'
+        | 'ὐ'..='ὗ' | 'Ὑ' | 'Ὓ' | 'Ὕ' | 'Ὗ'..='ώ' | 'ᾀ'..='ᾴ' | 'ᾶ'..='ᾼ' | 'ι' | 'ῂ'..='ῄ' | 'ῆ'..='ῌ'
+        | 'ῐ'..='ΐ' | 'ῖ'..='Ί' | 'ῠ'..='Ῥ' | 'ῲ'..='ῴ' | 'ῶ'..='ῼ' | 'ℂ' | 'ℇ' | 'ℊ'..='ℓ' | 'ℕ'
+        | 'ℙ'..='ℝ' | 'ℤ' | 'Ω' | 'ℨ' | 'K'..='ℭ' | 'ℯ'..='ℴ' | 'ℹ' | 'ℼ'..='ℿ' | 'ⅅ'..='ⅉ' | 'ⅎ' | 'Ↄ'
+        | 'ↄ' | 'Ⰰ'..='ⱻ' | 'Ȿ'..='ⳤ' | 'Ⳬ'..='ⳮ' | 'Ⳳ' | 'ⳳ' | 'Ꙁ'..='ꙭ' | 'Ꚁ'..='ꚛ' | 'Ꜣ'..='ꝯ'
+        | 'ꝱ'..='ꞇ' | 'Ꞌ'..='ꞎ' | 'ꭰ'..='ꮿ' | 'ﬀ'..='ﬆ' | 'ﬓ'..='ﬗ' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ' | '𐐀'..='𐑏'
+        | '𐒰'..='𐓓' | '𐓘'..='𐓻' | '𐲀'..='𐲲' | '𐳀'..='𐳲' | '𑢠'..='𑣟' | '𞤀'..='𞥃'
+    )
+}
+
+/// ASCII signs, their wide forms, and some of Chinese, as DeepSeek's regular expressions list them.
+fn is_deepseek_sign(c: char) -> bool {
+    matches!(
+        c,
+        '!'..='/' | ':'..='~' | '\u{ff01}'..='\u{ff0f}' | '\u{ff1a}'..='\u{ff5e}'
+        | '\u{2018}'..='\u{201f}' | '\u{3000}'..='\u{3002}'
+    )
+}
+
+/// Chinese, Japanese and Korean, as DeepSeek's regular expressions list them.
+fn is_deepseek_cjk(c: char) -> bool {
+    matches!(
+        c,
+        '一'..='龥' | 'ࠀ'..'一' | '가'..='\u{d7ff}'
+    )
+}
 enum Kind {
     Bpe {
         ranks: HashMap<(String, String), usize>,
-        split: Split,
-        byte_char: Box<[char; 256]>,
+        steps: &'static [Step],
+        /// A word that is in the vocabulary is taken as it is.
+        whole: bool,
+        /// None for the bytes without a token: they are left out before merging, as in `tokenizers`.
+        byte_char: Box<[Option<char>; 256]>,
         char_byte: HashMap<char, u8>,
     },
     Spm {
@@ -183,7 +281,7 @@ fn unknown_model(model: &str) -> forja::Error {
 pub fn refused(first: &Metadata) -> Option<forja::Error> {
     let text = |key: &str| first.get(key).and_then(Value::as_str);
     match text("tokenizer.ggml.model")? {
-        "gpt2" => Split::of(text("tokenizer.ggml.pre")?).err(),
+        "gpt2" => steps(text("tokenizer.ggml.pre")?).err(),
         "llama" => None,
         other => Some(unknown_model(other)),
     }
@@ -233,7 +331,7 @@ impl Tokenizer {
                     .get("tokenizer.ggml.pre")
                     .and_then(Value::as_str)
                     .unwrap_or("default");
-                let split = Split::of(pre)?;
+                let steps = steps(pre)?;
                 let mut ranks = HashMap::new();
                 for (rank, m) in strings("tokenizer.ggml.merges")?.into_iter().enumerate() {
                     let (a, b) = m
@@ -241,15 +339,18 @@ impl Tokenizer {
                         .ok_or_else(|| err(format!("merge {m:?}")))?;
                     ranks.insert((a.to_string(), b.to_string()), rank);
                 }
-                let byte_char = Box::new(byte_chars());
-                let pairs = byte_char.iter().enumerate();
+                let chars = byte_chars();
+                let pairs = chars.iter().enumerate();
+                let known: HashSet<&str> = tokens.iter().map(String::as_str).collect();
+                let known = |c: char| known.contains(c.encode_utf8(&mut [0; 4]) as &str);
                 let kind = Kind::Bpe {
                     ranks,
-                    split,
+                    steps,
+                    whole: like_llama3(pre),
                     char_byte: pairs.map(|(b, &c)| (c, b as u8)).collect(),
-                    byte_char,
+                    byte_char: Box::new(chars.map(|c| known(c).then_some(c))),
                 };
-                (kind, None, None, split.like_llama3())
+                (kind, None, None, like_llama3(pre))
             }
             "llama" => {
                 let scores = g.get("tokenizer.ggml.scores").and_then(Value::as_array);
@@ -356,8 +457,8 @@ impl Tokenizer {
         for (i, piece) in self.pieces(text, parse_special).into_iter().enumerate() {
             match (piece, &self.kind) {
                 (Piece::Token(id), _) => out.push(id),
-                (Piece::Text(text), Kind::Bpe { split, .. }) => {
-                    for word in words(text, *split) {
+                (Piece::Text(text), Kind::Bpe { steps, .. }) => {
+                    for word in cut(text, steps) {
                         self.bpe(word, &mut out);
                     }
                 }
@@ -439,23 +540,59 @@ impl Tokenizer {
     }
 }
 
-/// The pre-tokenizer: llama.cpp's hand-written version of the regex
+/// The words of a text, by the steps of its pre-tokenizer.
+fn cut<'a>(text: &'a str, steps: &[Step]) -> Vec<&'a str> {
+    let mut parts = vec![text];
+    for step in steps {
+        parts = parts.into_iter().flat_map(|part| match *step {
+            Step::Run(before, of, most) => runs(part, before, of, most),
+            Step::End => {
+                let (text, end) = part.split_at(part.trim_end().len());
+                [text, end].into_iter().filter(|t| !t.is_empty()).collect()
+            }
+            Step::Gpt2 => gpt2_words(part),
+            Step::Words(how) => words(part, how),
+            Step::Hunyuan => hunyuan_words(part),
+        }).collect();
+    }
+    parts
+}
+
+/// The matches of [`Step::Run`] and what is between them.
+fn runs(text: &str, before: Option<fn(char) -> bool>, of: fn(char) -> bool, most: usize) -> Vec<&str> {
+    // Where the characters taken from `from` end, if there is one.
+    let run = |from: usize| {
+        let taken = text[from..].char_indices().take(most).take_while(|&(_, c)| of(c));
+        taken.last().map(|(i, c)| from + i + c.len_utf8())
+    };
+    let mut out = Vec::new();
+    let (mut start, mut i) = (0, 0);
+    while let Some(c) = text[i..].chars().next() {
+        let next = i + c.len_utf8();
+        let with = before.filter(|before| before(c)).and_then(|_| run(next));
+        match with.or_else(|| run(i)) {
+            Some(end) => {
+                out.extend([&text[start..i], &text[i..end]].into_iter().filter(|t| !t.is_empty()));
+                (start, i) = (end, end);
+            }
+            None => i = next,
+        }
+    }
+    out.extend(Some(&text[start..]).filter(|t| !t.is_empty()));
+    out
+}
+
+/// llama.cpp's hand-written version of the regex
 /// `'s|'t|'re|'ve|'m|'ll|'d|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,n}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 /// with contractions in any case, `n` 1 for `qwen2` and 3 for `llama3`.
-fn words(text: &str, split: Split) -> Vec<&str> {
-    if split == Split::Hunyuan {
-        return hunyuan_words(text);
-    }
-    if split == Split::Smollm {
-        return smollm_words(text);
-    }
+fn words(text: &str, how: Words) -> Vec<&str> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let n = chars.len();
     let at = |i: usize| chars.get(i).map(|c| c.1);
     let letter = |c: Option<char>| {
         c.is_some_and(|c| match c.general_category_group() {
             GeneralCategoryGroup::Letter => true,
-            GeneralCategoryGroup::Mark => split == Split::Qwen35,
+            GeneralCategoryGroup::Mark => how.marks,
             _ => false,
         })
     };
@@ -464,16 +601,15 @@ fn words(text: &str, split: Split) -> Vec<&str> {
     };
     let space = |c: Option<char>| c.is_some_and(char::is_whitespace);
     let newline = |c: Option<char>| matches!(c, Some('\r' | '\n'));
-    let max_digits = if split == Split::Llama3 { 3 } else { 1 };
     let mut words = Vec::new();
     let mut i = 0;
     while i < n {
         let start = i;
         let c = at(i);
         let lower = |k: usize| at(i + k).map(|c| c.to_ascii_lowercase());
-        if split == Split::Tekken {
+        if how.cased {
             i = tekken_word(&chars, i).unwrap_or(i);
-        } else if c == Some('\'') {
+        } else if how.contractions && c == Some('\'') {
             // Contractions.
             let len = match (lower(1), lower(2)) {
                 (Some('r'), Some('e')) | (Some('v'), Some('e')) | (Some('l'), Some('l')) => 3,
@@ -486,13 +622,13 @@ fn words(text: &str, split: Split) -> Vec<&str> {
         }
         if i == start {
             let word = letter(c) || (!newline(c) && !number(c) && letter(at(i + 1)));
-            if split != Split::Tekken && word {
+            if !how.cased && word {
                 i += 1;
                 while letter(at(i)) {
                     i += 1;
                 }
             } else if number(c) {
-                while i < start + max_digits && number(at(i)) {
+                while i < start + how.digits && number(at(i)) {
                     i += 1;
                 }
             } else {
@@ -503,7 +639,7 @@ fn words(text: &str, split: Split) -> Vec<&str> {
                     while other(at(i)) {
                         i += 1;
                     }
-                    while newline(at(i)) || (split == Split::Tekken && at(i) == Some('/')) {
+                    while how.breaks && newline(at(i)) || (how.cased && at(i) == Some('/')) {
                         i += 1;
                     }
                 } else {
@@ -531,122 +667,87 @@ fn words(text: &str, split: Split) -> Vec<&str> {
     words
 }
 
-/// The three regexes of `hunyuan-dense`, each one over what the ones before left: `\p{N}{1,3}`,
-/// `[一-龥぀-ゟ゠-ヿ]+` and
 /// `P[A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 /// with `P` the punctuation of ASCII.
 fn hunyuan_words(text: &str) -> Vec<&str> {
     use GeneralCategoryGroup as G;
-    #[derive(Clone, Copy, PartialEq)]
-    enum Of {
-        Number,
-        Cjk,
-        Rest,
-    }
-    let of = |c: char| match c {
-        '一'..='龥' | '\u{3040}'..='\u{30ff}' => Of::Cjk,
-        c if c.general_category_group() == G::Number => Of::Number,
-        _ => Of::Rest,
-    };
     let mut out = Vec::new();
-    let mut left = text;
-    while let Some(first) = left.chars().next() {
-        let kind = of(first);
-        let most = if kind == Of::Number { 3 } else { usize::MAX };
-        let same = left.char_indices().take(most).take_while(|&(_, c)| of(c) == kind);
-        let end = same.last().map_or(0, |(i, c)| i + c.len_utf8());
-        let (run, rest) = left.split_at(end);
-        left = rest;
-        if kind != Of::Rest {
-            out.push(run);
-            continue;
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let group = |i: usize| chars.get(i).map(|c| c.1.general_category_group());
+    let is = |i: usize, f: &dyn Fn(char) -> bool| chars.get(i).is_some_and(|c| f(c.1));
+    let many = |mut i: usize, f: &dyn Fn(usize) -> bool| {
+        while f(i) {
+            i += 1;
         }
-        let chars: Vec<(usize, char)> = run.char_indices().collect();
-        let group = |i: usize| chars.get(i).map(|c| c.1.general_category_group());
-        let is = |i: usize, f: &dyn Fn(char) -> bool| chars.get(i).is_some_and(|c| f(c.1));
-        let many = |mut i: usize, f: &dyn Fn(usize) -> bool| {
-            while f(i) {
-                i += 1;
-            }
-            i
-        };
-        let letter = |i: usize| matches!(group(i), Some(G::Letter | G::Mark));
-        let sign = |i: usize| matches!(group(i), Some(G::Punctuation | G::Symbol));
-        let space = |i: usize| is(i, &char::is_whitespace);
-        let newline = |i: usize| is(i, &|c| matches!(c, '\r' | '\n'));
-        let word = |i: usize| -> Option<usize> {
-            if is(i, &|c| c.is_ascii_punctuation()) && is(i + 1, &|c| c.is_ascii_alphabetic()) {
-                return Some(many(i + 1, &|k| is(k, &|c| c.is_ascii_alphabetic())));
-            }
-            let prefix = !newline(i) && !sign(i) && group(i) != Some(G::Letter);
-            if letter(i) || (prefix && letter(i + 1)) {
-                return Some(many(i + 1, &letter));
-            }
-            let signs = i + is(i, &|c| c == ' ') as usize;
-            if sign(signs) {
-                return Some(many(many(signs, &sign), &newline));
-            }
-            // As in `words`.
-            let end = many(i, &space);
-            match (i..end).rev().find(|&k| newline(k)) {
-                Some(last) => Some(last + 1),
-                None if end < chars.len() && end - i > 1 => Some(end - 1),
-                None => (end > i).then_some(end),
-            }
-        };
-        let at = |i: usize| chars.get(i).map_or(run.len(), |c| c.0);
-        // What no choice takes, such as a control character, stays together until one does.
-        let (mut start, mut i) = (0, 0);
-        while i < chars.len() {
-            match word(i) {
-                Some(end) => {
-                    if start < i {
-                        out.push(&run[at(start)..at(i)]);
-                    }
-                    out.push(&run[at(i)..at(end)]);
-                    (start, i) = (end, end);
+        i
+    };
+    let letter = |i: usize| matches!(group(i), Some(G::Letter | G::Mark));
+    let sign = |i: usize| matches!(group(i), Some(G::Punctuation | G::Symbol));
+    let space = |i: usize| is(i, &char::is_whitespace);
+    let newline = |i: usize| is(i, &|c| matches!(c, '\r' | '\n'));
+    let word = |i: usize| -> Option<usize> {
+        if is(i, &|c| c.is_ascii_punctuation()) && is(i + 1, &|c| c.is_ascii_alphabetic()) {
+            return Some(many(i + 1, &|k| is(k, &|c| c.is_ascii_alphabetic())));
+        }
+        let prefix = !newline(i) && !sign(i) && group(i) != Some(G::Letter);
+        if letter(i) || (prefix && letter(i + 1)) {
+            return Some(many(i + 1, &letter));
+        }
+        let signs = i + is(i, &|c| c == ' ') as usize;
+        if sign(signs) {
+            return Some(many(many(signs, &sign), &newline));
+        }
+        // As in `words`.
+        let end = many(i, &space);
+        match (i..end).rev().find(|&k| newline(k)) {
+            Some(last) => Some(last + 1),
+            None if end < chars.len() && end - i > 1 => Some(end - 1),
+            None => (end > i).then_some(end),
+        }
+    };
+    let at = |i: usize| chars.get(i).map_or(text.len(), |c| c.0);
+    // What no choice takes, such as a control character, stays together until one does.
+    let (mut start, mut i) = (0, 0);
+    while i < chars.len() {
+        match word(i) {
+            Some(end) => {
+                if start < i {
+                    out.push(&text[at(start)..at(i)]);
                 }
-                None => i += 1,
+                out.push(&text[at(i)..at(end)]);
+                (start, i) = (end, end);
             }
+            None => i += 1,
         }
-        if start < i {
-            out.push(&run[at(start)..]);
-        }
+    }
+    if start < i {
+        out.push(&text[at(start)..]);
     }
     out
 }
 
-/// The two regexes of `smollm`: `\p{N}`, and over what is between those the one of GPT-2,
-/// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`.
-fn smollm_words(text: &str) -> Vec<&str> {
-    let number = |c: char| c.general_category_group() == GeneralCategoryGroup::Number;
-    let letter = |c: char| c.general_category_group() == GeneralCategoryGroup::Letter;
+/// [`Step::Gpt2`].
+fn gpt2_words(text: &str) -> Vec<&str> {
+    let kind = |c: char| (c.is_whitespace(), is_letter(c), is_number(c));
     let mut out = Vec::new();
-    for part in text.split_inclusive(number) {
-        let digit = part.chars().next_back().filter(|&c| number(c)).map_or(0, char::len_utf8);
-        let (mut left, digit) = part.split_at(part.len() - digit);
-        while !left.is_empty() {
-            let short = ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"].into_iter().find(|s| left.starts_with(s));
-            let word = left.strip_prefix(' ').unwrap_or(left);
-            let end = match (short, word.chars().next()) {
-                (Some(short), _) => short.len(),
-                (_, Some(first)) if !first.is_whitespace() => {
-                    let other = |c: char| c.is_whitespace() || letter(c) != letter(first);
-                    left.len() - word.len() + word.find(other).unwrap_or(word.len())
-                }
-                // As in `words`: the last space goes with the text that follows.
-                _ => match left.find(|c: char| !c.is_whitespace()) {
-                    Some(end) => left[..end].char_indices().next_back().map_or(end, |(i, _)| if i > 0 { i } else { end }),
-                    None => left.len(),
-                },
-            };
-            let (word, rest) = left.split_at(end);
-            out.push(word);
-            left = rest;
-        }
-        if !digit.is_empty() {
-            out.push(digit);
-        }
+    let mut left = text;
+    while !left.is_empty() {
+        let short = ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"].into_iter().find(|s| left.starts_with(s));
+        let word = left.strip_prefix(' ').unwrap_or(left);
+        let end = match (short, word.chars().next()) {
+            (Some(short), _) => short.len(),
+            (_, Some(first)) if !first.is_whitespace() => {
+                left.len() - word.len() + word.find(|c| kind(c) != kind(first)).unwrap_or(word.len())
+            }
+            // As in `words`: the last space goes with the text that follows.
+            _ => match left.find(|c: char| !c.is_whitespace()) {
+                Some(end) => left[..end].char_indices().next_back().map_or(end, |(i, _)| if i > 0 { i } else { end }),
+                None => left.len(),
+            },
+        };
+        let (word, rest) = left.split_at(end);
+        out.push(word);
+        left = rest;
     }
     out
 }
@@ -705,15 +806,15 @@ impl Tokenizer {
     fn bpe(&self, word: &str, out: &mut Vec<u32>) {
         let Kind::Bpe {
             ranks,
-            split,
+            whole,
             byte_char,
             ..
         } = &self.kind
         else {
             unreachable!("only byte-level BPE merges words")
         };
-        let mapped: String = word.bytes().map(|b| byte_char[b as usize]).collect();
-        if split.like_llama3()
+        let mapped: String = word.bytes().filter_map(|b| byte_char[b as usize]).collect();
+        if *whole
             && let Some(&id) = self.ids.get(&mapped)
         {
             out.push(id);
@@ -807,9 +908,9 @@ mod tests {
     use super::*;
 
     /// Written by scripts/gen_split_cases.py: llama.cpp's regexes run by Python's `regex`.
-    const CASES: &[(Split, &str, &[&str])] = &[
+    const CASES: &[(&str, &str, &[&str])] = &[
         (
-            Split::Qwen2,
+            "qwen2",
             "Hello world's end, I'M here; they'LL see",
             &[
                 "Hello", " world", "'s", " end", ",", " I", "'M", " here", ";", " they", "'LL",
@@ -817,7 +918,7 @@ mod tests {
             ],
         ),
         (
-            Split::Qwen2,
+            "qwen2",
             "1234567 numbers 3.14159 and 2026-12-22",
             &[
                 "1", "2", "3", "4", "5", "6", "7", " numbers", " ", "3", ".", "1", "4", "1", "5",
@@ -825,7 +926,7 @@ mod tests {
             ],
         ),
         (
-            Split::Qwen2,
+            "qwen2",
             "  leading spaces\n\n  and   inner   gaps  ",
             &[
                 " ", " leading", " spaces", "\n\n", " ", " and", "  ", " inner", "  ", " gaps",
@@ -833,50 +934,50 @@ mod tests {
             ],
         ),
         (
-            Split::Qwen2,
+            "qwen2",
             "tabs\tand\r\nwindows\r\n\r\nlines \n",
             &[
                 "tabs", "\tand", "\r\n", "windows", "\r\n\r\n", "lines", " \n",
             ],
         ),
         (
-            Split::Qwen2,
+            "qwen2",
             "¿Qué tal? ¡Ñandú! café naïve",
             &["¿Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"],
         ),
         (
-            Split::Qwen2,
+            "qwen2",
             "日本語のテキスト、句読点。",
             &["日本語のテキスト", "、句読点", "。"],
         ),
         (
-            Split::Qwen2,
+            "qwen2",
             "emoji 🦀🔥 mixed!!! ... ---",
             &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"],
         ),
         (
-            Split::Qwen2,
+            "qwen2",
             "a\n\n\nb \t\n c",
             &["a", "\n\n\n", "b", " \t\n", " c"],
         ),
         (
-            Split::Qwen2,
+            "qwen2",
             "x'y 'tis 'Re 'vE",
             &["x", "'y", " '", "tis", " '", "Re", " '", "vE"],
         ),
         (
-            Split::Qwen2,
+            "qwen2",
             "Ⅻ ½ ٣ numbers",
             &["Ⅻ", " ", "½", " ", "٣", " numbers"],
         ),
-        (Split::Qwen2, "   ", &["   "]),
+        ("qwen2", "   ", &["   "]),
         (
-            Split::Qwen2,
+            "qwen2",
             "trailing space ",
             &["trailing", " space", " "],
         ),
         (
-            Split::Llama3,
+            "llama3",
             "Hello world's end, I'M here; they'LL see",
             &[
                 "Hello", " world", "'s", " end", ",", " I", "'M", " here", ";", " they", "'LL",
@@ -884,7 +985,7 @@ mod tests {
             ],
         ),
         (
-            Split::Llama3,
+            "llama3",
             "1234567 numbers 3.14159 and 2026-12-22",
             &[
                 "123", "456", "7", " numbers", " ", "3", ".", "141", "59", " and", " ", "202", "6",
@@ -892,7 +993,7 @@ mod tests {
             ],
         ),
         (
-            Split::Llama3,
+            "llama3",
             "  leading spaces\n\n  and   inner   gaps  ",
             &[
                 " ", " leading", " spaces", "\n\n", " ", " and", "  ", " inner", "  ", " gaps",
@@ -900,50 +1001,50 @@ mod tests {
             ],
         ),
         (
-            Split::Llama3,
+            "llama3",
             "tabs\tand\r\nwindows\r\n\r\nlines \n",
             &[
                 "tabs", "\tand", "\r\n", "windows", "\r\n\r\n", "lines", " \n",
             ],
         ),
         (
-            Split::Llama3,
+            "llama3",
             "¿Qué tal? ¡Ñandú! café naïve",
             &["¿Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"],
         ),
         (
-            Split::Llama3,
+            "llama3",
             "日本語のテキスト、句読点。",
             &["日本語のテキスト", "、句読点", "。"],
         ),
         (
-            Split::Llama3,
+            "llama3",
             "emoji 🦀🔥 mixed!!! ... ---",
             &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"],
         ),
         (
-            Split::Llama3,
+            "llama3",
             "a\n\n\nb \t\n c",
             &["a", "\n\n\n", "b", " \t\n", " c"],
         ),
         (
-            Split::Llama3,
+            "llama3",
             "x'y 'tis 'Re 'vE",
             &["x", "'y", " '", "tis", " '", "Re", " '", "vE"],
         ),
         (
-            Split::Llama3,
+            "llama3",
             "Ⅻ ½ ٣ numbers",
             &["Ⅻ", " ", "½", " ", "٣", " numbers"],
         ),
-        (Split::Llama3, "   ", &["   "]),
+        ("llama3", "   ", &["   "]),
         (
-            Split::Llama3,
+            "llama3",
             "trailing space ",
             &["trailing", " space", " "],
         ),
         (
-            Split::Tekken,
+            "tekken",
             "Hello world's end, I'M here; they'LL see",
             &[
                 "Hello", " world", "'s", " end", ",", " I", "'M", " here", ";", " they", "'LL",
@@ -951,7 +1052,7 @@ mod tests {
             ],
         ),
         (
-            Split::Tekken,
+            "tekken",
             "1234567 numbers 3.14159 and 2026-12-22",
             &[
                 "1", "2", "3", "4", "5", "6", "7", " numbers", " ", "3", ".", "1", "4", "1", "5",
@@ -959,7 +1060,7 @@ mod tests {
             ],
         ),
         (
-            Split::Tekken,
+            "tekken",
             "  leading spaces\n\n  and   inner   gaps  ",
             &[
                 " ", " leading", " spaces", "\n\n", " ", " and", "  ", " inner", "  ", " gaps",
@@ -967,50 +1068,50 @@ mod tests {
             ],
         ),
         (
-            Split::Tekken,
+            "tekken",
             "tabs\tand\r\nwindows\r\n\r\nlines \n",
             &[
                 "tabs", "\tand", "\r\n", "windows", "\r\n\r\n", "lines", " \n",
             ],
         ),
         (
-            Split::Tekken,
+            "tekken",
             "¿Qué tal? ¡Ñandú! café naïve",
             &["¿Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"],
         ),
         (
-            Split::Tekken,
+            "tekken",
             "日本語のテキスト、句読点。",
             &["日本語のテキスト", "、句読点", "。"],
         ),
         (
-            Split::Tekken,
+            "tekken",
             "emoji 🦀🔥 mixed!!! ... ---",
             &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"],
         ),
         (
-            Split::Tekken,
+            "tekken",
             "a\n\n\nb \t\n c",
             &["a", "\n\n\n", "b", " \t\n", " c"],
         ),
         (
-            Split::Tekken,
+            "tekken",
             "x'y 'tis 'Re 'vE",
             &["x", "'y", " '", "tis", " '", "Re", " '", "v", "E"],
         ),
         (
-            Split::Tekken,
+            "tekken",
             "Ⅻ ½ ٣ numbers",
             &["Ⅻ", " ", "½", " ", "٣", " numbers"],
         ),
-        (Split::Tekken, "   ", &["   "]),
+        ("tekken", "   ", &["   "]),
         (
-            Split::Tekken,
+            "tekken",
             "trailing space ",
             &["trailing", " space", " "],
         ),
         (
-            Split::Tekken,
+            "tekken",
             "camelCase HTTPServer parseJSONFast ABC aB Ab",
             &[
                 "camel",
@@ -1025,12 +1126,12 @@ mod tests {
             ],
         ),
         (
-            Split::Tekken,
+            "tekken",
             "AB日C 日AB ʰAB ABʰ ǅx",
             &["AB日", "C", " 日", "AB", " ʰ", "AB", " ABʰ", " ǅx"],
         ),
         (
-            Split::Tekken,
+            "tekken",
             "e\u{301}te\u{301} \u{301}A \u{301}\u{301}b A\u{301}B",
             &[
                 "e\u{301}te\u{301}",
@@ -1042,66 +1143,205 @@ mod tests {
             ],
         ),
         (
-            Split::Tekken,
+            "tekken",
             "https://a.b/c//d\n/e //\r\n/",
             &[
                 "https", "://", "a", ".b", "/c", "//", "d", "\n", "/e", " //\r\n/",
             ],
         ),
-        (Split::Qwen35, "Hello world's end, I'M here; they'LL see", &["Hello", " world", "'s", " end", ",", " I", "'M", " here", ";", " they", "'LL", " see"]),
-        (Split::Qwen35, "1234567 numbers 3.14159 and 2026-12-22", &["1", "2", "3", "4", "5", "6", "7", " numbers", " ", "3", ".", "1", "4", "1", "5", "9", " and", " ", "2", "0", "2", "6", "-", "1", "2", "-", "2", "2"]),
-        (Split::Qwen35, "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n", " ", " and", "  ", " inner", "  ", " gaps", "  "]),
-        (Split::Qwen35, "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\tand", "\r\n", "windows", "\r\n\r\n", "lines", " \n"]),
-        (Split::Qwen35, "¿Qué tal? ¡Ñandú! café naïve", &["¿Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"]),
-        (Split::Qwen35, "日本語のテキスト、句読点。", &["日本語のテキスト", "、句読点", "。"]),
-        (Split::Qwen35, "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"]),
-        (Split::Qwen35, "a\n\n\nb \t\n c", &["a", "\n\n\n", "b", " \t\n", " c"]),
-        (Split::Qwen35, "x'y 'tis 'Re 'vE", &["x", "'y", " '", "tis", " '", "Re", " '", "vE"]),
-        (Split::Qwen35, "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
-        (Split::Qwen35, "   ", &["   "]),
-        (Split::Qwen35, "trailing space ", &["trailing", " space", " "]),
-        (Split::Qwen35, "été ́A ́́b 5́ !́", &["été", " ́A", " ́́b", " ", "5", "́", " !", "́"]),
-        (Split::Qwen35, "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、abc漢字", "1", "2", "3", "kana", " カナ", " ", " ", "5", " ", " x"]),
-        (Split::Qwen35, "(hola) .config --flag ¡Eh! #1a \u{200b}\u{200b} x\u{200b}\u{200b}5\u{0001}", &["(hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " \u{200b}\u{200b}", " x", "\u{200b}\u{200b}", "5", "\u{0001}"]),
-        (Split::Qwen35, "a  12345 b   \n 6\n\n7 …«sí»", &["a", " ", " ", "1", "2", "3", "4", "5", " b", "   \n", " ", "6", "\n\n", "7", " …«", "sí", "»"]),
-        (Split::Hunyuan, "Hello world's end, I'M here; they'LL see", &["Hello", " world", "'s", " end", ",", " I", "'M", " here", ";", " they", "'LL", " see"]),
-        (Split::Hunyuan, "1234567 numbers 3.14159 and 2026-12-22", &["123", "456", "7", " numbers", " ", "3", ".", "141", "59", " and", " ", "202", "6", "-", "12", "-", "22"]),
-        (Split::Hunyuan, "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n", " ", " and", "  ", " inner", "  ", " gaps", "  "]),
-        (Split::Hunyuan, "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\tand", "\r\n", "windows", "\r\n\r\n", "lines", " \n"]),
-        (Split::Hunyuan, "¿Qué tal? ¡Ñandú! café naïve", &["¿", "Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"]),
-        (Split::Hunyuan, "日本語のテキスト、句読点。", &["日本語のテキスト", "、", "句読点", "。"]),
-        (Split::Hunyuan, "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"]),
-        (Split::Hunyuan, "a\n\n\nb \t\n c", &["a", "\n\n\n", "b", " \t\n", " c"]),
-        (Split::Hunyuan, "x'y 'tis 'Re 'vE", &["x", "'y", " '", "tis", " '", "Re", " '", "vE"]),
-        (Split::Hunyuan, "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
-        (Split::Hunyuan, "   ", &["   "]),
-        (Split::Hunyuan, "trailing space ", &["trailing", " space", " "]),
-        (Split::Hunyuan, "été ́A ́́b 5́ !́", &["été", " ́A", " ́́b", " ", "5", "́", " !", "́"]),
-        (Split::Hunyuan, "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、", "abc", "漢字", "123", "kana", " ", "カナ", "  ", "5", " ", " x"]),
-        (Split::Hunyuan, "(hola) .config --flag ¡Eh! #1a \u{200b}\u{200b} x\u{200b}\u{200b}5\u{0001}", &["(hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " ", "\u{200b}\u{200b}", " x", "\u{200b}\u{200b}", "5", "\u{0001}"]),
-        (Split::Hunyuan, "a  12345 b   \n 6\n\n7 …«sí»", &["a", "  ", "123", "45", " b", "   \n", " ", "6", "\n\n", "7", " …«", "sí", "»"]),
-        (Split::Smollm, "Hello world's end, I'M here; they'LL see", &["Hello", " world", "'s", " end", ",", " I", "'", "M", " here", ";", " they", "'", "LL", " see"]),
-        (Split::Smollm, "1234567 numbers 3.14159 and 2026-12-22", &["1", "2", "3", "4", "5", "6", "7", " numbers", " ", "3", ".", "1", "4", "1", "5", "9", " and", " ", "2", "0", "2", "6", "-", "1", "2", "-", "2", "2"]),
-        (Split::Smollm, "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n ", " and", "  ", " inner", "  ", " gaps", "  "]),
-        (Split::Smollm, "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\t", "and", "\r", "\n", "windows", "\r\n\r", "\n", "lines", " \n"]),
-        (Split::Smollm, "¿Qué tal? ¡Ñandú! café naïve", &["¿", "Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"]),
-        (Split::Smollm, "日本語のテキスト、句読点。", &["日本語のテキスト", "、", "句読点", "。"]),
-        (Split::Smollm, "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"]),
-        (Split::Smollm, "a\n\n\nb \t\n c", &["a", "\n\n", "\n", "b", " \t\n", " c"]),
-        (Split::Smollm, "x'y 'tis 'Re 'vE", &["x", "'", "y", " '", "tis", " '", "Re", " '", "vE"]),
-        (Split::Smollm, "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
-        (Split::Smollm, "   ", &["   "]),
-        (Split::Smollm, "trailing space ", &["trailing", " space", " "]),
-        (Split::Smollm, "été ́A ́́b 5́ !́", &["e", "́", "te", "́", " ́", "A", " ́́", "b", " ", "5", "́", " !́"]),
-        (Split::Smollm, "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、", "abc漢字", "1", "2", "3", "kana", " カナ", "  ", "5", " ", " x"]),
-        (Split::Smollm, "(hola) .config --flag ¡Eh! #1a \u{200b}\u{200b} x\u{200b}\u{200b}5\u{0001}", &["(", "hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " \u{200b}\u{200b}", " x", "\u{200b}\u{200b}", "5", "\u{0001}"]),
-        (Split::Smollm, "a  12345 b   \n 6\n\n7 …«sí»", &["a", "  ", "1", "2", "3", "4", "5", " b", "   \n ", "6", "\n\n", "7", " …«", "sí", "»"]),
+        ("qwen35", "Hello world's end, I'M here; they'LL see", &["Hello", " world", "'s", " end", ",", " I", "'M", " here", ";", " they", "'LL", " see"]),
+        ("qwen35", "1234567 numbers 3.14159 and 2026-12-22", &["1", "2", "3", "4", "5", "6", "7", " numbers", " ", "3", ".", "1", "4", "1", "5", "9", " and", " ", "2", "0", "2", "6", "-", "1", "2", "-", "2", "2"]),
+        ("qwen35", "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n", " ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        ("qwen35", "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\tand", "\r\n", "windows", "\r\n\r\n", "lines", " \n"]),
+        ("qwen35", "¿Qué tal? ¡Ñandú! café naïve", &["¿Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"]),
+        ("qwen35", "日本語のテキスト、句読点。", &["日本語のテキスト", "、句読点", "。"]),
+        ("qwen35", "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"]),
+        ("qwen35", "a\n\n\nb \t\n c", &["a", "\n\n\n", "b", " \t\n", " c"]),
+        ("qwen35", "x'y 'tis 'Re 'vE", &["x", "'y", " '", "tis", " '", "Re", " '", "vE"]),
+        ("qwen35", "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
+        ("qwen35", "   ", &["   "]),
+        ("qwen35", "trailing space ", &["trailing", " space", " "]),
+        ("qwen35", "été ́A ́́b 5́ !́", &["été", " ́A", " ́́b", " ", "5", "́", " !", "́"]),
+        ("qwen35", "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、abc漢字", "1", "2", "3", "kana", " カナ", " ", " ", "5", " ", " x"]),
+        ("qwen35", "(hola) .config --flag ¡Eh! #1a \u{200b}\u{200b} x\u{200b}\u{200b}5\u{0001}", &["(hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " \u{200b}\u{200b}", " x", "\u{200b}\u{200b}", "5", "\u{0001}"]),
+        ("qwen35", "a  12345 b   \n 6\n\n7 …«sí»", &["a", " ", " ", "1", "2", "3", "4", "5", " b", "   \n", " ", "6", "\n\n", "7", " …«", "sí", "»"]),
+        ("qwen35", "カ・カ゛", &["カ", "・カ", "゛"]),
+        ("hunyuan-dense", "Hello world's end, I'M here; they'LL see", &["Hello", " world", "'s", " end", ",", " I", "'M", " here", ";", " they", "'LL", " see"]),
+        ("hunyuan-dense", "1234567 numbers 3.14159 and 2026-12-22", &["123", "456", "7", " numbers", " ", "3", ".", "141", "59", " and", " ", "202", "6", "-", "12", "-", "22"]),
+        ("hunyuan-dense", "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n", " ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        ("hunyuan-dense", "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\tand", "\r\n", "windows", "\r\n\r\n", "lines", " \n"]),
+        ("hunyuan-dense", "¿Qué tal? ¡Ñandú! café naïve", &["¿", "Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"]),
+        ("hunyuan-dense", "日本語のテキスト、句読点。", &["日本語のテキスト", "、", "句読点", "。"]),
+        ("hunyuan-dense", "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"]),
+        ("hunyuan-dense", "a\n\n\nb \t\n c", &["a", "\n\n\n", "b", " \t\n", " c"]),
+        ("hunyuan-dense", "x'y 'tis 'Re 'vE", &["x", "'y", " '", "tis", " '", "Re", " '", "vE"]),
+        ("hunyuan-dense", "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
+        ("hunyuan-dense", "   ", &["   "]),
+        ("hunyuan-dense", "trailing space ", &["trailing", " space", " "]),
+        ("hunyuan-dense", "été ́A ́́b 5́ !́", &["été", " ́A", " ́́b", " ", "5", "́", " !", "́"]),
+        ("hunyuan-dense", "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、", "abc", "漢字", "123", "kana", " ", "カナ", "  ", "5", " ", " x"]),
+        ("hunyuan-dense", "(hola) .config --flag ¡Eh! #1a \u{200b}\u{200b} x\u{200b}\u{200b}5\u{0001}", &["(hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " ", "\u{200b}\u{200b}", " x", "\u{200b}\u{200b}", "5", "\u{0001}"]),
+        ("hunyuan-dense", "a  12345 b   \n 6\n\n7 …«sí»", &["a", "  ", "123", "45", " b", "   \n", " ", "6", "\n\n", "7", " …«", "sí", "»"]),
+        ("hunyuan-dense", "カ・カ゛", &["カ", "・", "カ", "゛"]),
+        ("gpt-2", "Hello world's end, I'M here; they'LL see", &["Hello", " world", "'s", " end", ",", " I", "'", "M", " here", ";", " they", "'", "LL", " see"]),
+        ("gpt-2", "1234567 numbers 3.14159 and 2026-12-22", &["1234567", " numbers", " 3", ".", "14159", " and", " 2026", "-", "12", "-", "22"]),
+        ("gpt-2", "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        ("gpt-2", "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\t", "and", "\r", "\n", "windows", "\r\n\r", "\n", "lines", " \n"]),
+        ("gpt-2", "¿Qué tal? ¡Ñandú! café naïve", &["¿", "Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"]),
+        ("gpt-2", "日本語のテキスト、句読点。", &["日本語のテキスト", "、", "句読点", "。"]),
+        ("gpt-2", "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"]),
+        ("gpt-2", "a\n\n\nb \t\n c", &["a", "\n\n", "\n", "b", " \t\n", " c"]),
+        ("gpt-2", "x'y 'tis 'Re 'vE", &["x", "'", "y", " '", "tis", " '", "Re", " '", "vE"]),
+        ("gpt-2", "Ⅻ ½ ٣ numbers", &["Ⅻ", " ½", " ٣", " numbers"]),
+        ("gpt-2", "   ", &["   "]),
+        ("gpt-2", "trailing space ", &["trailing", " space", " "]),
+        ("gpt-2", "été ́A ́́b 5́ !́", &["e", "́", "te", "́", " ́", "A", " ́́", "b", " 5", "́", " !́"]),
+        ("gpt-2", "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、", "abc漢字", "123", "kana", " カナ", " ", " 5", " ", " x"]),
+        ("gpt-2", "(hola) .config --flag ¡Eh! #1a \u{200b}\u{200b} x\u{200b}\u{200b}5\u{0001}", &["(", "hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " \u{200b}\u{200b}", " x", "\u{200b}\u{200b}", "5", "\u{0001}"]),
+        ("gpt-2", "a  12345 b   \n 6\n\n7 …«sí»", &["a", " ", " 12345", " b", "   \n", " 6", "\n", "\n", "7", " …«", "sí", "»"]),
+        ("gpt-2", "カ・カ゛", &["カ", "・", "カ", "゛"]),
+        ("smollm", "Hello world's end, I'M here; they'LL see", &["Hello", " world", "'s", " end", ",", " I", "'", "M", " here", ";", " they", "'", "LL", " see"]),
+        ("smollm", "1234567 numbers 3.14159 and 2026-12-22", &["1", "2", "3", "4", "5", "6", "7", " numbers", " ", "3", ".", "1", "4", "1", "5", "9", " and", " ", "2", "0", "2", "6", "-", "1", "2", "-", "2", "2"]),
+        ("smollm", "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        ("smollm", "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\t", "and", "\r", "\n", "windows", "\r\n\r", "\n", "lines", " \n"]),
+        ("smollm", "¿Qué tal? ¡Ñandú! café naïve", &["¿", "Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"]),
+        ("smollm", "日本語のテキスト、句読点。", &["日本語のテキスト", "、", "句読点", "。"]),
+        ("smollm", "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"]),
+        ("smollm", "a\n\n\nb \t\n c", &["a", "\n\n", "\n", "b", " \t\n", " c"]),
+        ("smollm", "x'y 'tis 'Re 'vE", &["x", "'", "y", " '", "tis", " '", "Re", " '", "vE"]),
+        ("smollm", "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
+        ("smollm", "   ", &["   "]),
+        ("smollm", "trailing space ", &["trailing", " space", " "]),
+        ("smollm", "été ́A ́́b 5́ !́", &["e", "́", "te", "́", " ́", "A", " ́́", "b", " ", "5", "́", " !́"]),
+        ("smollm", "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、", "abc漢字", "1", "2", "3", "kana", " カナ", "  ", "5", " ", " x"]),
+        ("smollm", "(hola) .config --flag ¡Eh! #1a \u{200b}\u{200b} x\u{200b}\u{200b}5\u{0001}", &["(", "hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " \u{200b}\u{200b}", " x", "\u{200b}\u{200b}", "5", "\u{0001}"]),
+        ("smollm", "a  12345 b   \n 6\n\n7 …«sí»", &["a", "  ", "1", "2", "3", "4", "5", " b", "   \n ", "6", "\n\n", "7", " …«", "sí", "»"]),
+        ("smollm", "カ・カ゛", &["カ", "・", "カ", "゛"]),
+        ("falcon3", "Hello world's end, I'M here; they'LL see", &["Hello", " world", "'", "s", " end", ",", " I", "'", "M", " here", ";", " they", "'", "LL", " see"]),
+        ("falcon3", "1234567 numbers 3.14159 and 2026-12-22", &["1234567", " numbers", " 3", ".", "14159", " and", " 2026", "-", "12", "-", "22"]),
+        ("falcon3", "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        ("falcon3", "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\t", "and", "\r", "\n", "windows", "\r\n\r", "\n", "lines", " \n"]),
+        ("falcon3", "¿Qué tal? ¡Ñandú! café naïve", &["¿", "Qué", " tal", "?", " ", "¡", "Ñandú", "!", " café", " naïve"]),
+        ("falcon3", "日本語のテキスト、句読点。", &["日本語のテキスト", "、", "句読点", "。"]),
+        ("falcon3", "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ", "...", " ", "---"]),
+        ("falcon3", "a\n\n\nb \t\n c", &["a", "\n\n", "\n", "b", " \t\n", " c"]),
+        ("falcon3", "x'y 'tis 'Re 'vE", &["x", "'", "y", " ", "'", "tis", " ", "'", "Re", " ", "'", "vE"]),
+        ("falcon3", "Ⅻ ½ ٣ numbers", &["Ⅻ", " ½", " ٣", " numbers"]),
+        ("falcon3", "   ", &["   "]),
+        ("falcon3", "trailing space ", &["trailing", " space", " "]),
+        ("falcon3", "été ́A ́́b 5́ !́", &["e", "́", "te", "́", " ́", "A", " ́́", "b", " 5", "́", " ", "!", "́"]),
+        ("falcon3", "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、", "abc漢字", "123", "kana", " カナ", " ", " 5", " ", " x"]),
+        ("falcon3", "(hola) .config --flag ¡Eh! #1a \u{200b}\u{200b} x\u{200b}\u{200b}5\u{0001}", &["(", "hola", ")", " ", ".", "config", " ", "--", "flag", " ", "¡", "Eh", "!", " ", "#", "1", "a", " \u{200b}\u{200b}", " x", "\u{200b}\u{200b}", "5", "\u{0001}"]),
+        ("falcon3", "a  12345 b   \n 6\n\n7 …«sí»", &["a", " ", " 12345", " b", "   \n", " 6", "\n", "\n", "7", " ", "…«", "sí", "»"]),
+        ("falcon3", "カ・カ゛", &["カ", "・", "カ", "゛"]),
+        ("seed-coder", "Hello world's end, I'M here; they'LL see", &["Hello", " world", "'s", " end", ",", " I", "'M", " here", ";", " they", "'LL", " see"]),
+        ("seed-coder", "1234567 numbers 3.14159 and 2026-12-22", &["1", "2", "3", "4", "5", "6", "7", " numbers", " ", "3", ".", "1", "4", "1", "5", "9", " and", " ", "2", "0", "2", "6", "-", "1", "2", "-", "2", "2"]),
+        ("seed-coder", "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n", " ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        ("seed-coder", "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\tand", "\r\n", "windows", "\r\n\r\n", "lines", " \n"]),
+        ("seed-coder", "¿Qué tal? ¡Ñandú! café naïve", &["¿Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"]),
+        ("seed-coder", "日本語のテキスト、句読点。", &["日本語のテキスト", "、句読点", "。"]),
+        ("seed-coder", "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"]),
+        ("seed-coder", "a\n\n\nb \t\n c", &["a", "\n\n\n", "b", " \t\n", " c"]),
+        ("seed-coder", "x'y 'tis 'Re 'vE", &["x", "'y", " '", "tis", " '", "Re", " '", "vE"]),
+        ("seed-coder", "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
+        ("seed-coder", "   ", &["   "]),
+        ("seed-coder", "trailing space ", &["trailing", " space", " "]),
+        ("seed-coder", "été ́A ́́b 5́ !́", &["e", "́te", "́", " ́", "A", " ́́", "b", " ", "5", "́", " !́"]),
+        ("seed-coder", "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、abc漢字", "1", "2", "3", "kana", " カナ", " ", " ", "5", " ", " x"]),
+        ("seed-coder", "(hola) .config --flag ¡Eh! #1a \u{200b}\u{200b} x\u{200b}\u{200b}5\u{0001}", &["(hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " \u{200b}\u{200b}", " x", "\u{200b}\u{200b}", "5", "\u{0001}"]),
+        ("seed-coder", "a  12345 b   \n 6\n\n7 …«sí»", &["a", " ", " ", "1", "2", "3", "4", "5", " b", "   \n", " ", "6", "\n\n", "7", " …«", "sí", "»"]),
+        ("seed-coder", "カ・カ゛", &["カ", "・カ", "゛"]),
+        ("ufakzeka", "Hello world's end, I'M here; they'LL see", &["Hello", " world", "'s", " end", ",", " I", "'M", " here", ";", " they", "'LL", " see"]),
+        ("ufakzeka", "1234567 numbers 3.14159 and 2026-12-22", &["1", "2", "3", "4", "5", "6", "7", " numbers", " ", "3", ".", "1", "4", "1", "5", "9", " and", " ", "2", "0", "2", "6", "-", "1", "2", "-", "2", "2"]),
+        ("ufakzeka", "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n", " ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        ("ufakzeka", "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\tand", "\r\n", "windows", "\r\n\r\n", "lines", " \n"]),
+        ("ufakzeka", "¿Qué tal? ¡Ñandú! café naïve", &["¿Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"]),
+        ("ufakzeka", "日本語のテキスト、句読点。", &["日本語のテキスト", "、句読点", "。"]),
+        ("ufakzeka", "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"]),
+        ("ufakzeka", "a\n\n\nb \t\n c", &["a", "\n\n\n", "b", " \t\n", " c"]),
+        ("ufakzeka", "x'y 'tis 'Re 'vE", &["x", "'y", " '", "tis", " '", "Re", " '", "vE"]),
+        ("ufakzeka", "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
+        ("ufakzeka", "   ", &["   "]),
+        ("ufakzeka", "trailing space ", &["trailing", " space", " "]),
+        ("ufakzeka", "été ́A ́́b 5́ !́", &["e", "́te", "́", " ́", "A", " ́́", "b", " ", "5", "́", " !́"]),
+        ("ufakzeka", "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、abc漢字", "1", "2", "3", "kana", " カナ", " ", " ", "5", " ", " x"]),
+        ("ufakzeka", "(hola) .config --flag ¡Eh! #1a \u{200b}\u{200b} x\u{200b}\u{200b}5\u{0001}", &["(hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " \u{200b}\u{200b}", " x", "\u{200b}\u{200b}", "5", "\u{0001}"]),
+        ("ufakzeka", "a  12345 b   \n 6\n\n7 …«sí»", &["a", " ", " ", "1", "2", "3", "4", "5", " b", "   \n", " ", "6", "\n\n", "7", " …«", "sí", "»"]),
+        ("ufakzeka", "カ・カ゛", &["カ", "・カ", "゛"]),
+        ("minicpm5", "Hello world's end, I'M here; they'LL see", &["Hello", " world", "'s", " end", ",", " I", "'M", " here", ";", " they", "'LL", " see"]),
+        ("minicpm5", "1234567 numbers 3.14159 and 2026-12-22", &["123", "456", "7", " numbers", " ", "3", ".", "141", "59", " and", " ", "202", "6", "-", "12", "-", "22"]),
+        ("minicpm5", "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n", " ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        ("minicpm5", "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\tand", "\r\n", "windows", "\r\n\r\n", "lines", " \n"]),
+        ("minicpm5", "¿Qué tal? ¡Ñandú! café naïve", &["¿Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"]),
+        ("minicpm5", "日本語のテキスト、句読点。", &["日本語のテキスト", "、句読点", "。"]),
+        ("minicpm5", "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"]),
+        ("minicpm5", "a\n\n\nb \t\n c", &["a", "\n\n\n", "b", " \t\n", " c"]),
+        ("minicpm5", "x'y 'tis 'Re 'vE", &["x", "'y", " '", "tis", " '", "Re", " '", "vE"]),
+        ("minicpm5", "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
+        ("minicpm5", "   ", &["   "]),
+        ("minicpm5", "trailing space ", &["trailing", " space", " "]),
+        ("minicpm5", "été ́A ́́b 5́ !́", &["e", "́te", "́", " ́", "A", " ́́", "b", " ", "5", "́", " !́"]),
+        ("minicpm5", "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、abc漢字", "123", "kana", " カナ", "  ", "5", " ", " x"]),
+        ("minicpm5", "(hola) .config --flag ¡Eh! #1a \u{200b}\u{200b} x\u{200b}\u{200b}5\u{0001}", &["(hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " \u{200b}\u{200b}", " x", "\u{200b}\u{200b}", "5", "\u{0001}"]),
+        ("minicpm5", "a  12345 b   \n 6\n\n7 …«sí»", &["a", "  ", "123", "45", " b", "   \n", " ", "6", "\n\n", "7", " …«", "sí", "»"]),
+        ("minicpm5", "カ・カ゛", &["カ", "・カ", "゛"]),
+        ("viking", "Hello world's end, I'M here; they'LL see", &["Hello", " world's", " end", ",", " I'M", " here;", " they'LL", " see"]),
+        ("viking", "1234567 numbers 3.14159 and 2026-12-22", &["1", "2", "3", "4", "5", "6", "7", " numbers", " ", "3", ".", "1", "4", "1", "5", "9", " and", " ", "2", "0", "2", "6", "-", "1", "2", "-", "2", "2"]),
+        ("viking", "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        ("viking", "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\t", "and", "\r\n", "windows", "\r\n\r\n", "lines", " \n"]),
+        ("viking", "¿Qué tal? ¡Ñandú! café naïve", &["¿Qué", " tal", "?", " ¡Ñandú", "!", " café", " naïve"]),
+        ("viking", "日本語のテキスト、句読点。", &["日本語のテキスト", "、", "句読点", "。"]),
+        ("viking", "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!! ...", " ---"]),
+        ("viking", "a\n\n\nb \t\n c", &["a", "\n\n\n", "b", " \t\n", " c"]),
+        ("viking", "x'y 'tis 'Re 'vE", &["x'y", " 'tis", " 'Re", " 'vE"]),
+        ("viking", "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
+        ("viking", "   ", &["   "]),
+        ("viking", "trailing space ", &["trailing", " space", " "]),
+        ("viking", "été ́A ́́b 5́ !́", &["été", " ́A", " ́́b", " ", "5", "́", " !", "́"]),
+        ("viking", "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、", "abc漢字", "1", "2", "3", "kana", " カナ", " ", " ", "5", " ", " x"]),
+        ("viking", "(hola) .config --flag ¡Eh! #1a \u{200b}\u{200b} x\u{200b}\u{200b}5\u{0001}", &["(", "hola", ") .", "config", " --flag", " ¡Eh", "!", " #", "1", "a", " \u{200b}\u{200b}", " x\u{200b}\u{200b}", "5", "\u{0001}"]),
+        ("viking", "a  12345 b   \n 6\n\n7 …«sí»", &["a", " ", " ", "1", "2", "3", "4", "5", " b", "   \n", " ", "6", "\n\n", "7", " …", "«sí»"]),
+        ("viking", "カ・カ゛", &["カ・カ゛"]),
+        ("deepseek-coder", "Hello world's end, I'M here; they'LL see", &["Hello", " world", "'", "s", " end", ",", " I", "'", "M", " here", ";", " they", "'", "LL", " see"]),
+        ("deepseek-coder", "1234567 numbers 3.14159 and 2026-12-22", &["1", "2", "3", "4", "5", "6", "7", " numbers", " ", "3", ".", "1", "4", "1", "5", "9", " and", " ", "2", "0", "2", "6", "-", "1", "2", "-", "2", "2"]),
+        ("deepseek-coder", "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n", "\n", " ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        ("deepseek-coder", "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\tand", "\r", "\n", "windows", "\r", "\n", "\r", "\n", "lines", " ", "\n"]),
+        ("deepseek-coder", "¿Qué tal? ¡Ñandú! café naïve", &["¿", "Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"]),
+        ("deepseek-coder", "日本語のテキスト、句読点。", &["日本語のテキスト", "、", "句読点", "。"]),
+        ("deepseek-coder", "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"]),
+        ("deepseek-coder", "a\n\n\nb \t\n c", &["a", "\n", "\n", "\n", "b", " \t", "\n", " c"]),
+        ("deepseek-coder", "x'y 'tis 'Re 'vE", &["x", "'", "y", " '", "tis", " '", "Re", " '", "vE"]),
+        ("deepseek-coder", "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
+        ("deepseek-coder", "   ", &["   "]),
+        ("deepseek-coder", "trailing space ", &["trailing", " space", " "]),
+        ("deepseek-coder", "été ́A ́́b 5́ !́", &["e", "́", "te", "́ ́", "A", " ́́", "b", " ", "5", "́", " !", "́"]),
+        ("deepseek-coder", "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、", "abc", "漢字", "1", "2", "3", "kana", " ", "カナ", "  ", "5", " ", " x"]),
+        ("deepseek-coder", "(hola) .config --flag ¡Eh! #1a \u{200b}\u{200b} x\u{200b}\u{200b}5\u{0001}", &["(", "hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " ", "\u{200b}\u{200b}", " x", "\u{200b}\u{200b}", "5", "\u{0001}"]),
+        ("deepseek-coder", "a  12345 b   \n 6\n\n7 …«sí»", &["a", "  ", "1", "2", "3", "4", "5", " b", "   ", "\n", " ", "6", "\n", "\n", "7", " ", "…", "«", "sí", "»"]),
+        ("deepseek-coder", "カ・カ゛", &["カ", "・", "カ", "゛"]),
+        ("deepseek-llm", "Hello world's end, I'M here; they'LL see", &["Hello", " world", "'", "s", " end", ",", " I", "'", "M", " here", ";", " they", "'", "LL", " see"]),
+        ("deepseek-llm", "1234567 numbers 3.14159 and 2026-12-22", &["1", "2", "3", "4", "5", "6", "7", " numbers", " ", "3", ".", "1", "4", "1", "5", "9", " and", " ", "2", "0", "2", "6", "-", "1", "2", "-", "2", "2"]),
+        ("deepseek-llm", "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n", "\n", " ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        ("deepseek-llm", "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\tand", "\r", "\n", "windows", "\r", "\n", "\r", "\n", "lines", " ", "\n"]),
+        ("deepseek-llm", "¿Qué tal? ¡Ñandú! café naïve", &["¿", "Qu", "é", " tal", "?", " ¡", "Ñ", "and", "ú", "!", " caf", "é", " na", "ï", "ve"]),
+        ("deepseek-llm", "日本語のテキスト、句読点。", &["日本語のテキスト", "、", "句読点", "。"]),
+        ("deepseek-llm", "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"]),
+        ("deepseek-llm", "a\n\n\nb \t\n c", &["a", "\n", "\n", "\n", "b", " \t", "\n", " c"]),
+        ("deepseek-llm", "x'y 'tis 'Re 'vE", &["x", "'", "y", " '", "tis", " '", "Re", " '", "vE"]),
+        ("deepseek-llm", "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
+        ("deepseek-llm", "   ", &["   "]),
+        ("deepseek-llm", "trailing space ", &["trailing", " space", " "]),
+        ("deepseek-llm", "été ́A ́́b 5́ !́", &["e", "́", "te", "́ ́", "A", " ́́", "b", " ", "5", "́", " !", "́"]),
+        ("deepseek-llm", "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、", "abc", "漢字", "1", "2", "3", "kana", " ", "カナ", "  ", "5", " ", " x"]),
+        ("deepseek-llm", "(hola) .config --flag ¡Eh! #1a \u{200b}\u{200b} x\u{200b}\u{200b}5\u{0001}", &["(", "hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " ", "\u{200b}\u{200b}", " x", "\u{200b}\u{200b}", "5", "\u{0001}"]),
+        ("deepseek-llm", "a  12345 b   \n 6\n\n7 …«sí»", &["a", "  ", "1", "2", "3", "4", "5", " b", "   ", "\n", " ", "6", "\n", "\n", "7", " ", "…", "«", "s", "í", "»"]),
+        ("deepseek-llm", "カ・カ゛", &["カ・カ゛"]),
     ];
 
     #[test]
     fn pre_tokenizer_splits_as_the_regex() {
-        for &(split, text, want) in CASES {
-            assert_eq!(words(text, split), want, "{split:?} {text:?}");
+        for &(pre, text, want) in CASES {
+            assert_eq!(cut(text, steps(pre).unwrap()), want, "{pre} {text:?}");
         }
     }
 
@@ -1135,7 +1375,7 @@ mod tests {
         let Kind::Bpe { ranks, byte_char, .. } = &t.kind else {
             unreachable!()
         };
-        let mut parts: Vec<String> = word.bytes().map(|b| byte_char[b as usize].to_string()).collect();
+        let mut parts: Vec<String> = word.bytes().map(|b| byte_char[b as usize].unwrap().to_string()).collect();
         loop {
             let rank = |i: usize| Some((*ranks.get(&(parts[i].clone(), parts[i + 1].clone()))?, i));
             let best = (0..parts.len().saturating_sub(1)).filter_map(rank).min();

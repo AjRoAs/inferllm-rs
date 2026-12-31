@@ -54,7 +54,7 @@ fn tokenizer_json(dir: &Path, about: &Json) -> Result<Json> {
     Ok(json!({
         "added_tokens": added.collect::<Result<Vec<_>>>()?,
         "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-            {"type": "Split", "pattern": {"Regex": SPLITS[0].0}}, {"type": "ByteLevel"}]},
+            {"type": "Split", "pattern": {"Regex": SPLITS[0].0}}, {"type": "ByteLevel", "use_regex": false}]},
         "model": {"type": "BPE", "vocab": read_json(&dir.join("vocab.json"))?,
             "merges": merges.collect::<Vec<_>>()},
     }))
@@ -62,7 +62,7 @@ fn tokenizer_json(dir: &Path, about: &Json) -> Result<Json> {
 
 /// The regular expressions that cut text into words, and llama.cpp's names for them. Where there are
 /// several, one in each line, each one cuts what the ones before left.
-pub(super) const SPLITS: [(&str, &str); 5] = [
+pub(super) const SPLITS: [(&str, &str); 14] = [
     (
         r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
         "qwen2",
@@ -86,7 +86,71 @@ pub(super) const SPLITS: [(&str, &str); 5] = [
         r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
         "tekken",
     ),
+    (
+        "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+",
+        "gpt-2",
+    ),
+    (
+        "\\p{N}\n\
+         's|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+",
+        "smollm",
+    ),
+    (
+        "punctuation\n\
+         's|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+\n\
+         \\p{N}",
+        "falcon3",
+    ),
+    (
+        "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1}| ?[^\\s\\p{L}\\p{N}\r\n]+|\\s*[\r\n]+|\\s+(?!\\S)|\\s+",
+        "seed-coder",
+    ),
+    (
+        "[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+        "ufakzeka",
+    ),
+    (
+        "\\p{N}{1,3}\n\
+         (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}+| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+        "minicpm5",
+    ),
+    (
+        " ?[^(\\s|[.,!?…。，、।۔،])]+\n\
+         \\p{N}",
+        "viking",
+    ),
+    (
+        "[\r\n]\n\
+         \\s?\\p{L}+\n\
+         \\s?\\p{P}+\n\
+         [一-龥ࠀ-一가-\u{d7ff}]+\n\
+         \\p{N}",
+        "deepseek-coder",
+    ),
+    (
+        "[\r\n]\n\
+         \\s?[A-Za-zµÀ-ÖØ-öø-ƺƼ-ƿǄ-ʓʕ-ʯͰ-ͳͶͷͻ-ͽͿΆΈ-ΊΌΎ-ΡΣ-ϵϷ-ҁҊ-ԯԱ-ՖႠ-ჅᎠ-Ᏽᏸ-ᏽᲐ-ᲺᲽ-Ჿᴀ-ᴫᵫ-ᵷᵹ-ᶚḀ-ἕἘ-Ἕἠ-ὅὈ-Ὅὐ-ὗὙὛὝὟ-ώᾀ-ᾴᾶ-ᾼιῂ-ῄῆ-ῌῐ-ΐῖ-Ίῠ-Ῥῲ-ῴῶ-ῼℂℇℊ-ℓℕℙ-ℝℤΩℨK-ℭℯ-ℴℹℼ-ℿⅅ-ⅉⅎↃↄⰀ-ⱻⱾ-ⳤⳫ-ⳮⳲⳳꙀ-ꙭꚀ-ꚛꜢ-ꝯꝱ-ꞇꞋ-ꞎꭰ-ꮿﬀ-ﬆﬓ-ﬗＡ-Ｚａ-ｚ𐐀-𐑏𐒰-𐓓𐓘-𐓻𐲀-𐲲𐳀-𐳲𑢠-𑣟𞤀-𞥃]+\n\
+         \\s?[!-/:-~！-／：-～‘-‟\u{3000}-。]+\n\
+         \\s+$\n\
+         [一-龥ࠀ-一가-\u{d7ff}]+\n\
+         \\p{N}",
+        "deepseek-llm",
+    ),
 ];
+
+/// The regular expression that a step of byte-level BPE cuts text by, as in [`SPLITS`].
+fn cut(step: &Json) -> Result<Option<&str>> {
+    let kind = step["type"].as_str();
+    Ok(match kind {
+        Some("Split") if step["pattern"]["Regex"].is_string() => step["pattern"]["Regex"].as_str(),
+        Some("Digits") if step["individual_digits"] == true => Some(r"\p{N}"),
+        Some("Punctuation") if step["behavior"] == "Contiguous" => Some("punctuation"),
+        Some("ByteLevel") if step["add_prefix_space"] != true => {
+            (step["use_regex"] != false).then_some(SPLITS[5].0)
+        }
+        _ => return Err(wrong(format!("pre-tokenizer {step} is not supported"))),
+    })
+}
 
 /// Every object in `part` of `tokenizer.json`, whose parts may be sequences of others.
 fn steps<'a>(part: &'a Json, list: &str) -> Vec<&'a Json> {
@@ -338,23 +402,15 @@ pub(super) fn tokenizer_metadata(
             put("metaspace_prepend_scheme", Value::String(scheme.into()));
         }
     } else {
-        let regex = bytes.iter().filter_map(|p| p["pattern"]["Regex"].as_str());
-        let regex = regex.collect::<Vec<_>>().join("\n");
-        let pre = match &bytes[..] {
-            // SmolLM: the regular expression is the one that `ByteLevel` has inside.
-            [digits, cut]
-                if digits["type"] == "Digits"
-                    && digits["individual_digits"] == true
-                    && cut["use_regex"] != false
-                    && cut["add_prefix_space"] == false =>
-            {
-                "smollm"
+        for step in steps(&file["normalizer"], "normalizers") {
+            // shortcut: NFC is not applied, like in llama.cpp. Text with loose marks may give other tokens.
+            if step["type"] != "NFC" {
+                return Err(wrong(format!("normalizer {step} is not supported")));
             }
-            _ => {
-                let split = SPLITS.iter().find(|(r, _)| *r == regex);
-                split.ok_or_else(|| wrong(format!("words cut by {regex:?} are not supported")))?.1
-            }
-        };
+        }
+        let cuts = bytes.iter().filter_map(|p| cut(p).transpose()).collect::<Result<Vec<_>>>()?.join("\n");
+        let split = SPLITS.iter().find(|(r, _)| *r == cuts);
+        let (_, pre) = split.ok_or_else(|| wrong(format!("words cut by {cuts:?} are not supported")))?;
         put("model", Value::String("gpt2".into()));
         put("pre", Value::String(pre.to_string()));
         let merges = merges()?.into_iter().map(|(a, b)| Value::String(format!("{a} {b}")));
@@ -385,7 +441,7 @@ pub(super) mod tests {
                 {"id": 8, "content": "<|end|>", "special": false},
                 {"id": 9, "content": "<s>", "special": true}],
             "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-                {"type": "Split", "pattern": {"Regex": SPLITS[1].0}}, {"type": "ByteLevel"}]},
+                {"type": "Split", "pattern": {"Regex": SPLITS[1].0}}, {"type": "ByteLevel", "use_regex": false}]},
             "post_processor": {"type": "Sequence", "processors": [{"type": "ByteLevel"},
                 {"type": "TemplateProcessing", "single": [
                     {"SpecialToken": {"id": "<s>", "type_id": 0}},
@@ -442,6 +498,8 @@ pub(super) mod tests {
         plain["post_processor"] = json!({"type": "ByteLevel"});
         let t = read(&plain, &Json::Null, &config).unwrap();
         assert_eq!((t.bos, t.eos, t.add_bos), (Some(9), Some(8), false));
+        // A byte without a token is not there for the merges.
+        assert_eq!(t.encode("aéb", false), [3]);
 
         let mut other = file.clone();
         other["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!("\\w+");
@@ -461,7 +519,16 @@ pub(super) mod tests {
             {"type": "ByteLevel", "add_prefix_space": false, "use_regex": true}]);
         let g = tokenizer_metadata(&smollm, &about, &config, &[]).unwrap();
         assert_eq!(g["tokenizer.ggml.pre"].as_str(), Some("smollm"));
-        for (step, key, value) in [(0, "individual_digits", false), (1, "add_prefix_space", true), (1, "use_regex", false)] {
+        // Without `use_regex`, it cuts: that is its default.
+        let mut plain = smollm.clone();
+        plain["pre_tokenizer"] = json!({"type": "ByteLevel", "add_prefix_space": false});
+        let g = tokenizer_metadata(&plain, &about, &config, &[]).unwrap();
+        assert_eq!(g["tokenizer.ggml.pre"].as_str(), Some("gpt-2"));
+        for (normalizer, taken) in [("NFC", true), ("NFKC", false)] {
+            plain["normalizer"] = json!({"type": normalizer});
+            assert_eq!(read(&plain, &about, &config).is_ok(), taken, "{normalizer}");
+        }
+        for (step, key, value) in [(0, "individual_digits", false), (1, "add_prefix_space", true), (1, "use_regex", false), (0, "type", true)] {
             let mut other = smollm.clone();
             other["pre_tokenizer"]["pretokenizers"][step][key] = json!(value);
             assert!(read(&other, &about, &config).is_err(), "{key}");

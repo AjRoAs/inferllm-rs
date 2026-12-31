@@ -66,7 +66,7 @@ fn write_draft(dir: &Dir, seed: u64) {
         "added_tokens": [{"id": 258, "content": "<|im_end|>", "special": true}],
         "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
             {"type": "Split", "pattern": {"Regex": r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"}},
-            {"type": "ByteLevel"}]},
+            {"type": "ByteLevel", "use_regex": false}]},
         "model": {"type": "BPE", "vocab": vocab, "merges": ["h e", ["he", "l"]]},
     });
     std::fs::write(dir.0.join("tokenizer.json"), tokenizer.to_string()).unwrap();

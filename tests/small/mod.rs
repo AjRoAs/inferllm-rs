@@ -116,7 +116,7 @@ pub fn write(dir: &Dir, kv_heads: usize) {
         "added_tokens": [{"id": 258, "content": "<|im_end|>", "special": true}],
         "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
             {"type": "Split", "pattern": {"Regex": r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"}},
-            {"type": "ByteLevel"}]},
+            {"type": "ByteLevel", "use_regex": false}]},
         // The two ways that files have of writing them.
         "model": {"type": "BPE", "vocab": vocab, "merges": ["h e", ["he", "l"]]},
     });

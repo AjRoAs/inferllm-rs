@@ -36,11 +36,11 @@ CASES = [
     "https://a.b/c//d\n/e //\r\n/",
 ]
 
-for name, pattern in (("Qwen2", QWEN2), ("Llama3", LLAMA3), ("Tekken", TEKKEN)):
-    for t in TEXTS + (CASES if name == "Tekken" else []):
+for name, pattern in (("qwen2", QWEN2), ("llama3", LLAMA3), ("tekken", TEKKEN)):
+    for t in TEXTS + (CASES if name == "tekken" else []):
         words = regex.findall(pattern, t)
         assert "".join(words) == t
-        print(f"(Split::{name}, {json.dumps(t, ensure_ascii=False)}, &{json.dumps(words, ensure_ascii=False)}),")
+        print(f"(\"{name}\", {json.dumps(t, ensure_ascii=False)}, &{json.dumps(words, ensure_ascii=False)}),")
 
 QWEN35 = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 # Each one cuts what the ones before left.
@@ -54,6 +54,7 @@ MORE = [
     "日本語のテキスト、abc漢字123kana カナ  5  x",
     "(hola) .config --flag ¡Eh! #1a \u200b\u200b x\u200b\u200b5\x01",
     "a  12345 b   \n 6\n\n7 …«sí»",
+    "カ・カ゛",
 ]
 
 
@@ -70,17 +71,30 @@ def isolate(pattern, texts):
 
 
 for t in TEXTS + MORE:
-    print(f"(Split::Qwen35, {json.dumps(t, ensure_ascii=False)}, &{json.dumps(isolate(QWEN35, [t]), ensure_ascii=False)}),")
+    print(f"(\"qwen35\", {json.dumps(t, ensure_ascii=False)}, &{json.dumps(isolate(QWEN35, [t]), ensure_ascii=False)}),")
 for t in TEXTS + MORE:
-    # A match of the first two stays as it is: the third one cannot cut it.
-    cut = [t]
-    for pattern in HUNYUAN[:2]:
-        cut = isolate(pattern, cut)
-    fixed = lambda w: any(regex.fullmatch(p, w) for p in HUNYUAN[:2])
-    words = [w for part in cut for w in ([part] if fixed(part) else isolate(HUNYUAN[2], [part]))]
-    print(f"(Split::Hunyuan, {json.dumps(t, ensure_ascii=False)}, &{json.dumps(words, ensure_ascii=False)}),")
+    words = [t]
+    for pattern in HUNYUAN:
+        words = isolate(pattern, words)
+    print(f"(\"hunyuan-dense\", {json.dumps(t, ensure_ascii=False)}, &{json.dumps(words, ensure_ascii=False)}),")
 
 GPT2 = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
-for t in TEXTS + MORE:
-    words = [w for part in isolate(r"\p{N}", [t]) for w in isolate(GPT2, [part])]
-    print(f"(Split::Smollm, {json.dumps(t, ensure_ascii=False)}, &{json.dumps(words, ensure_ascii=False)}),")
+CJK = r"[一-龥ࠀ-一가-퟿]+"
+STEPS = {
+    "gpt-2": [GPT2],
+    "smollm": [r"\p{N}", GPT2],
+    "falcon3": [r"[\p{P}$+<=>^`|~]+", GPT2],
+    "seed-coder": [r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1}| ?[^\s\p{L}\p{N}\r\n]+|\s*[\r\n]+|\s+(?!\S)|\s+"],
+    "ufakzeka": [r"[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"],
+    "minicpm5": [r"\p{N}{1,3}", LLAMA3],
+    "viking": [r" ?[^\s(|.,!?…。，、।۔،)]+", r"\p{N}"],
+    "deepseek-coder": [r"[\r\n]", r"\s?\p{L}+", r"\s?\p{P}+", CJK, r"\p{N}"],
+    # The letters of DeepSeek LLM are a list, of which these texts only have these.
+    "deepseek-llm": [r"[\r\n]", r"\s?[A-Za-zÀ-ÖØ-öø-ƺ]+", r"\s?[!-/:-~！-／：-～‘-‟　-。]+", r"\s+$", CJK, r"\p{N}"],
+}
+for name, steps in STEPS.items():
+    for t in TEXTS + MORE:
+        words = [t]
+        for pattern in steps:
+            words = isolate(pattern, words)
+        print(f"(\"{name}\", {json.dumps(t, ensure_ascii=False)}, &{json.dumps(words, ensure_ascii=False)}),")
