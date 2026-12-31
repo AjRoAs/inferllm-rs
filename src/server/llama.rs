@@ -4,7 +4,7 @@
 //! It follows the code of llama.cpp where its README says something else. As in the rest of the
 //! server, an option that would change the text and is not done here is an error, unless it has the
 //! value that turns it off, which many clients send. Those that only change how fast it goes
-//! (`cache_prompt`, `id_slot`, `n_cache_reuse`...) are ignored.
+//! (`id_slot`, `n_keep`...) are ignored.
 
 use super::*;
 use crate::Thinking;
@@ -347,7 +347,7 @@ impl Server<'_> {
         let mut sampler = Sampler::new(temperature, top_k, top_p, min_p, seed.into());
         sampler.presence_penalty = presence;
         sampler.frequency_penalty = frequency;
-        let Tuned { chain, breakers, repeat, last, strengths, limits, budget } = tune(body, &mut sampler, self.context, self.face)?;
+        let Tuned { chain, breakers, repeat, last, strengths, limits, budget, reuse } = tune(body, &mut sampler, self.context, self.face)?;
         sampler.last = Some(last);
         sampler.raw_logprobs = true;
         sampler.chain_logprobs = drawn;
@@ -411,6 +411,7 @@ impl Server<'_> {
                 usage: false,
                 strengths,
                 limits,
+                reuse,
                 echoes: Vec::new(),
                 shown,
             },
@@ -615,6 +616,8 @@ pub(super) struct Tuned {
     pub limits: Limits,
     /// Tokens to think, -1 without limit.
     budget: i64,
+    /// See [`Batch::submit_reusing`].
+    pub reuse: usize,
 }
 
 impl manage::Face {
@@ -676,6 +679,9 @@ pub(super) fn tune(body: &Map<String, Json>, sampler: &mut Sampler, context: usi
         None => "",
         Some(v) => v.as_str().ok_or_else(|| Refusal(400, "reasoning_budget_message must be a text".into(), None))?,
     };
+    // Without `cache_prompt` nothing changes what the model reads.
+    let cached = body.get("cache_prompt") != Some(&false.into());
+    let reuse = if cached { whole(body, &["n_cache_reuse"], 0, 0)? as usize } else { 0 };
     let budget = whole(body, &["reasoning_budget_tokens", "thinking_budget_tokens"], -1, -1)?;
     sampler.thinking = usize::try_from(budget).ok().map(|budget| Thinking::new(&face.tokenizer, budget, message));
     // -1 is the whole text.
@@ -713,7 +719,7 @@ pub(super) fn tune(body: &Map<String, Json>, sampler: &mut Sampler, context: usi
             sampler.order(&names).map_err(|e| Refusal(400, e.to_string(), None))?
         }
     };
-    Ok(Tuned { chain, breakers, repeat, last, strengths, limits, budget })
+    Ok(Tuned { chain, breakers, repeat, last, strengths, limits, budget, reuse })
 }
 
 /// How long a text took. Reading ends with the first token, and writing is what comes after it.

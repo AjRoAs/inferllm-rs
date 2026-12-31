@@ -127,6 +127,8 @@ const OPTIONS: &[Opt] = &[
     with(&["--cache-ram", "-cram"], &["serve"]),
     with(&["--cache-disk"], &["serve"]),
     with(&["--cache-disk-max"], &["serve"]),
+    // Only the server has other texts to go on from.
+    with(&["--cache-reuse"], ALL),
     // One text.
     flag(&["--no-display-prompt"], &["generate"]),
     flag(&["--ids"], &["generate"]),
@@ -159,7 +161,6 @@ const IDLE: &[Opt] = &[
     with(&["-b", "--batch-size"], ALL),
     with(&["-ub", "--ubatch-size"], ALL),
     with(&["-tb", "--threads-batch"], ALL),
-    with(&["--cache-reuse"], ALL),
     with(&["--numa"], ALL),
     with(&["--prio"], ALL),
     with(&["--poll"], ALL),

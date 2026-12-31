@@ -343,10 +343,11 @@ fn defaults(args: &Args, vars: Map<String, Json>) -> Result<Map<String, Json>, B
         ("--repeat-last-n", "repeat_last_n"),
         ("--top-k", "top_k"),
         ("--reasoning-budget", "reasoning_budget_tokens"),
+        ("--cache-reuse", "n_cache_reuse"),
     ]
     {
         let value = args.number::<i64>(option)?.map(|v| match name {
-            "top_k" => v.max(0),
+            "top_k" | "n_cache_reuse" => v.max(0),
             // Every negative one is "no limit", and the two ways of asking for any seed are one.
             "n_predict" => v.max(-1),
             "seed" if v == 0xffff_ffff => -1,

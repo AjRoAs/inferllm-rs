@@ -111,6 +111,8 @@ struct Job {
     ignore_end: bool,
     mark: Option<usize>,
     grammar: Option<GrammarState>,
+    /// See [`Batch::submit_reusing`]. 0 is not.
+    reuse: usize,
     started: bool,
     /// How many tokens of the prompt have log-probabilities already, or need none.
     scored: usize,
@@ -133,11 +135,64 @@ struct Slot {
     cache: Cache,
     /// The tokens behind the positions of `cache`. With a job, the first ones of its own.
     seen: Vec<u32>,
+    /// From this position on, `cache` has read other things too: see [`Batch::submit_reusing`].
+    exact: usize,
     /// Of the adapters that `cache` was made with: it is of no use with others.
     strengths: Vec<f32>,
     job: Option<Job>,
     /// When it last had a job.
     used: u64,
+}
+
+/// Parts of a text, each one from a position and of a length.
+type Pieces = Vec<(usize, usize)>;
+
+fn total(pieces: &Pieces) -> usize {
+    pieces.iter().map(|p| p.1).sum()
+}
+
+/// The parts of `seen` that one after another are the start of `text`: the start that they share, and after it others of
+/// at least `least` tokens, the first ones that go on with it. As llama.cpp.
+fn pieces(seen: &[u32], text: &[u32], least: usize) -> Pieces {
+    let start = common(seen, text);
+    let mut all = Vec::from_iter((start > 0).then_some((0, start)));
+    let (mut from, mut to) = (start, start);
+    while let Some(next) = text[to..].get(..least)
+        && let Some(at) = find(&seen[from..], next)
+    {
+        from += at;
+        let len = common(&seen[from..], &text[to..]);
+        all.push((from, len));
+        (from, to) = (from + len, to + len);
+    }
+    all
+}
+
+/// Where `what`, which is not empty, starts in `text` for the first time. In a time that grows with both, and not with
+/// their product, because clients write them (Knuth, Morris and Pratt).
+fn find(text: &[u32], what: &[u32]) -> Option<usize> {
+    if text.len() < what.len() {
+        return None;
+    }
+    // How long is the end of what goes until each token that is also its start.
+    let mut back = vec![0; what.len()];
+    let go = |back: &[usize], mut n: usize, token: u32| {
+        while n > 0 && what[n] != token {
+            n = back[n - 1];
+        }
+        n + usize::from(what[n] == token)
+    };
+    for i in 1..what.len() {
+        back[i] = go(&back, back[i - 1], what[i]);
+    }
+    let mut n = 0;
+    for (i, &token) in text.iter().enumerate() {
+        n = go(&back, n, token);
+        if n == what.len() {
+            return Some(i + 1 - n);
+        }
+    }
+    None
 }
 
 impl Slot {
@@ -166,6 +221,7 @@ impl Slot {
 struct Parked {
     session: Session,
     seen: Vec<u32>,
+    exact: usize,
     strengths: Vec<f32>,
     used: u64,
     bytes: usize,
@@ -221,7 +277,7 @@ impl<'a> Batch<'a> {
     ) -> Batch<'a> {
         assert!(slots > 0, "a batch without slots");
         let empty = model.session(cache);
-        let slot = |_| Slot { cache: Cache::Own(empty.clone()), seen: Vec::new(), strengths: Vec::new(), job: None, used: 0 };
+        let slot = |_| Slot { cache: Cache::Own(empty.clone()), seen: Vec::new(), exact: usize::MAX, strengths: Vec::new(), job: None, used: 0 };
         Batch {
             model,
             tokenizer,
@@ -271,7 +327,8 @@ impl<'a> Batch<'a> {
             return disk.is_writing();
         }
         let host = Device::cpu();
-        for slot in self.slots.iter().filter(|s| s.job.is_none()) {
+        // Others would take a file for what its text gives.
+        for slot in self.slots.iter().filter(|s| s.job.is_none() && s.seen.len() <= s.exact) {
             let bytes = match &slot.cache {
                 Cache::Own(session) => session.bytes(),
                 Cache::Pooled(id) => self.pool.bytes(*id),
@@ -288,7 +345,7 @@ impl<'a> Batch<'a> {
                 return true;
             }
         }
-        let next = self.parked.iter().find(|p| !disk.has(&p.seen, &p.strengths, p.bytes));
+        let next = self.parked.iter().find(|p| p.seen.len() <= p.exact && !disk.has(&p.seen, &p.strengths, p.bytes));
         next.inspect(|p| disk.write(&p.session, &p.seen, &p.strengths)).is_some()
     }
 
@@ -333,6 +390,15 @@ impl<'a> Batch<'a> {
 
     /// Puts a text in the queue and returns its number, which comes with its events.
     pub fn submit(&mut self, r: Request) -> Result<u64> {
+        self.submit_reusing(r, 0)
+    }
+
+    /// [`Batch::submit`] of a text that does not read again its parts of at least `least` tokens, and never of less than
+    /// 16, that another one had further on, after something that this one leaves out: llama.cpp's `n_cache_reuse`. Where
+    /// it has something new instead, all is read from there. The parts keep what they knew of what is gone, so the model
+    /// can write other things than without this. Only this text and those that ask for the same go on from them. 0 is
+    /// [`Batch::submit`], and so is any for a model whose state cannot move.
+    pub fn submit_reusing(&mut self, r: Request, least: usize) -> Result<u64> {
         if r.prompt.is_empty() || r.max == 0 {
             return Err(Error::Format("nothing to read or to generate".into()));
         }
@@ -363,6 +429,7 @@ impl<'a> Batch<'a> {
             ignore_end: r.ignore_end,
             mark: r.mark,
             grammar: r.grammar.map(|g| g.state()),
+            reuse: if least > 0 && self.model.can_pick() { least.max(WORTH) } else { 0 },
             started: false,
             alone: 0,
             strengths,
@@ -390,7 +457,7 @@ impl<'a> Batch<'a> {
         if let Some((session, seen, strengths)) = self.disk.as_mut().and_then(Disk::arrived) {
             self.clock += 1;
             let bytes = session.bytes();
-            self.parked.push(Parked { session, seen, strengths, used: self.clock, bytes });
+            self.parked.push(Parked { session, seen, exact: usize::MAX, strengths, used: self.clock, bytes });
         }
         let mut next = 0;
         while next < self.waiting.len() {
@@ -398,12 +465,17 @@ impl<'a> Batch<'a> {
             if working >= self.allowed {
                 return;
             }
-            let Job { tokens, strengths, scored, prompt_len, .. } = &self.waiting[next];
+            let Job { tokens, strengths, scored, prompt_len, reuse, .. } = &self.waiting[next];
             // The last token always goes through the model: its logits are needed. And so are those before each token
             // without its log-probability.
             let usable = &tokens[..if scored < prompt_len { *scored } else { tokens.len() } - 1];
             let linear = self.linear();
-            let have = |s: &Slot| match (&s.cache, common(&s.seen, usable)) {
+            // What can be of use of a text, and what of all of it was read as here.
+            let shared = |seen: &[u32], exact: usize| match common(seen, usable) {
+                n if *reuse == 0 => n.min(exact),
+                n => n,
+            };
+            let have = |s: &Slot| match (&s.cache, shared(&s.seen, s.exact)) {
                 _ if s.strengths != *strengths => 0,
                 // Linear attention goes back only to some positions.
                 (Cache::Own(session), n) => session.reachable(n),
@@ -412,17 +484,34 @@ impl<'a> Batch<'a> {
             let (source, kept) = (self.slots.iter().map(have).enumerate())
                 .max_by_key(|&(i, n)| (n, self.slots[i].job.is_none(), std::cmp::Reverse(i)))
                 .expect("there are slots");
-            let have = |p: &Parked| match common(&p.seen, usable) {
+            let have = |p: &Parked| match shared(&p.seen, p.exact) {
                 n if p.strengths == *strengths => p.session.reachable(n),
                 _ => 0,
             };
             let parked = self.parked.iter().map(have).enumerate().max_by_key(|&(_, n)| n);
             let parked = parked.filter(|&(_, n)| n > kept && n >= WORTH);
             let kept = parked.map_or(kept, |(_, n)| n);
+            // Parts that are not at the start, if they save enough. The slots go before what is parked.
+            let mut picked: Option<(Option<usize>, Option<usize>, Pieces)> = None;
+            if *reuse > 0 {
+                let slots = self.slots.iter().enumerate().map(|(i, s)| (Some(i), None, &s.seen, &s.strengths));
+                let parked = self.parked.iter().enumerate().map(|(i, p)| (None, Some(i), &p.seen, &p.strengths));
+                for (slot, parked, seen, _) in slots.chain(parked).filter(|x| x.3 == strengths) {
+                    let all = pieces(seen, usable, *reuse);
+                    if total(&all) >= picked.as_ref().map_or(kept + reuse, |p| total(&p.2) + 1) {
+                        picked = Some((slot, parked, all));
+                    }
+                }
+            }
+            let (source, parked, kept, picked) = match picked {
+                Some((slot, parked, all)) => (slot.unwrap_or(source), parked.map(|i| (i, 0)), total(&all), Some(all)),
+                None => (source, parked, kept, None),
+            };
             // Another text is reading the same beginning: wait for it instead of reading it twice.
             let reading = self.slots.iter().filter(|s| s.left() > 1);
             let alike = reading.filter_map(|s| s.job.as_ref()).filter(|j| j.strengths == *strengths);
-            let soon = alike.map(|j| match common(&j.tokens, usable) {
+            let exact = |j: &Job| self.slots.iter().find(|s| s.job.as_ref().is_some_and(|k| k.id == j.id)).map_or(0, |s| s.exact);
+            let soon = alike.map(|j| match shared(&j.tokens, exact(j)) {
                 n if linear => j.mark.filter(|&m| m <= n).unwrap_or(0),
                 n => n,
             });
@@ -447,12 +536,12 @@ impl<'a> Batch<'a> {
             let parked = parked.map(|(i, _)| {
                 self.clock += 1;
                 self.parked[i].used = self.clock;
-                self.parked[i].session.clone()
+                (self.parked[i].session.clone(), self.parked[i].exact)
             });
             if !goes_on {
                 self.leave(target);
             }
-            let kept = self.begin(source, target, kept, parked);
+            let kept = self.begin(source, target, kept, parked, picked);
             let slot = &mut self.slots[target];
             slot.seen.extend_from_slice(&job.tokens[..kept]);
             slot.strengths.clone_from(&job.strengths);
@@ -480,6 +569,7 @@ impl<'a> Batch<'a> {
             let oldest = (0..self.parked.len()).min_by_key(|&i| self.parked[i].used).expect("they take memory");
             let p = self.parked.swap_remove(oldest);
             if let Some(disk) = &mut self.disk
+                && p.seen.len() <= p.exact
                 && !disk.has(&p.seen, &p.strengths, p.bytes)
                 && disk.free()
             {
@@ -495,12 +585,18 @@ impl<'a> Batch<'a> {
         if self.shelf == 0 || len < WORTH {
             return;
         }
-        let whole = |s: &Slot| s.strengths == slot.strengths && s.seen.starts_with(&slot.seen) && s.reaches(len);
+        // As much of `b` was read as its text says as of `a`.
+        let covers = |b: usize, a: usize| b >= a.min(len);
+        let whole = |s: &Slot| {
+            s.strengths == slot.strengths && s.seen.starts_with(&slot.seen) && s.reaches(len) && covers(s.exact, slot.exact)
+        };
         if self.slots.iter().enumerate().any(|(i, s)| i != at && whole(s)) {
             return;
         }
         let alike = |p: &Parked| p.strengths == slot.strengths;
-        let whole = |p: &&mut Parked| alike(p) && p.seen.starts_with(&slot.seen) && p.session.reachable(len) == len;
+        let whole = |p: &&mut Parked| {
+            alike(p) && p.seen.starts_with(&slot.seen) && p.session.reachable(len) == len && covers(p.exact, slot.exact)
+        };
         if let Some(same) = self.parked.iter_mut().find(whole) {
             same.used = same.used.max(slot.used);
             return;
@@ -513,7 +609,8 @@ impl<'a> Batch<'a> {
             return;
         }
         // Of no use beside this one.
-        self.parked.retain(|p| !(alike(p) && slot.seen.starts_with(&p.seen) && slot.reaches(p.seen.len())));
+        let within = |p: &Parked| slot.seen.starts_with(&p.seen) && slot.exact >= p.exact.min(p.seen.len());
+        self.parked.retain(|p| !(alike(p) && within(p) && slot.reaches(p.seen.len())));
         self.shed(self.shelf - bytes);
         let slot = &self.slots[at];
         let host = Device::cpu();
@@ -523,17 +620,38 @@ impl<'a> Batch<'a> {
         });
         if let Ok(session) = copy {
             let (seen, strengths) = (slot.seen.clone(), slot.strengths.clone());
-            self.parked.push(Parked { session, seen, strengths, used: slot.used, bytes });
+            self.parked.push(Parked { session, seen, exact: slot.exact, strengths, used: slot.used, bytes });
         }
     }
 
     /// Leaves in slot `target` a cache with the first `kept` positions of `source`, or of `parked` if there is one, and
-    /// no tokens noted. Returns how many there are: none if they are too few to copy or do not fit in memory.
-    fn begin(&mut self, source: usize, target: usize, kept: usize, parked: Option<Session>) -> usize {
+    /// no tokens noted, or only the parts of it that `picked` says. `parked` has its [`Parked::exact`]. Returns how many
+    /// there are: none if they are too few to copy or do not fit in memory.
+    fn begin(
+        &mut self,
+        source: usize,
+        target: usize,
+        kept: usize,
+        parked: Option<(Session, usize)>,
+        picked: Option<Pieces>,
+    ) -> usize {
+        let mut exact = parked.as_ref().map_or(self.slots[source].exact, |p| p.1);
+        if let Some(all) = &picked {
+            exact = exact.min(all.first().filter(|p| p.0 == 0).map_or(0, |p| p.1));
+        }
         let kept = if parked.is_some() || source == target || kept >= WORTH { kept } else { 0 };
         let copy = || match (&self.slots[source].cache, parked) {
             _ if kept == 0 => self.empty.clone(),
-            (_, Some(mut session)) => {
+            (cache, parked) if let Some(all) = &picked => {
+                let end = all.last().map_or(0, |p| p.0 + p.1);
+                let whole = match (cache, parked) {
+                    (_, Some((session, _))) => self.model.take_in(&session),
+                    (Cache::Own(session), None) => session.clone(),
+                    (Cache::Pooled(id), None) => Session::of(self.pool.get(*id, end)),
+                };
+                self.model.pick(&whole, all)
+            }
+            (_, Some((mut session, _))) => {
                 session.truncate(kept);
                 self.model.take_in(&session)
             }
@@ -549,6 +667,8 @@ impl<'a> Batch<'a> {
         let new = Cache::Own(copy.unwrap_or_else(|_| self.empty.clone()));
         let slot = &mut self.slots[target];
         slot.seen.clear();
+        // What is after it is read as it is.
+        slot.exact = if kept <= exact { usize::MAX } else { exact };
         if let Cache::Pooled(id) = std::mem::replace(&mut slot.cache, new) {
             self.pool.remove(id);
         }
@@ -878,6 +998,80 @@ impl<'a> Batch<'a> {
 mod tests {
     use super::*;
     use crate::Source;
+
+    /// The parts are those of the loop of llama.cpp, which compares every token with every other.
+    #[test]
+    fn parts_of_another_text() {
+        let mut x = 1u64;
+        let mut any = |most: u64| {
+            x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (x >> 33) % most
+        };
+        let mut several = 0;
+        for _ in 0..3000 {
+            let kinds = 1 + any(3);
+            let [seen, text] = [0, 1].map(|_| (0..any(40)).map(|_| any(kinds) as u32).collect::<Vec<_>>());
+            let least = 1 + any(5) as usize;
+            let start = common(&seen, &text);
+            let mut want = Vec::from_iter((start > 0).then_some((0, start)));
+            let (mut from, mut to) = (start, start);
+            while from < seen.len() && to < text.len() {
+                let n = common(&seen[from..], &text[to..]);
+                if n >= least {
+                    want.push((from, n));
+                    (from, to) = (from + n, to + n);
+                } else {
+                    from += 1;
+                }
+            }
+            several += usize::from(want.len() > 2);
+            assert_eq!(pieces(&seen, &text, least), want, "{seen:?} {text:?} {least}");
+        }
+        assert!(several > 100);
+    }
+
+    /// A text with parts of another one, with the caches in slots, in the pool and on the host.
+    #[test]
+    fn parts_are_not_read_again() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/small-qwen3");
+        let source = Source::open(dir, &forja::Setup::from_args(&mut vec!["--device=cpu".to_string()]).unwrap()).unwrap();
+        let (model, tokenizer) = (source.load().unwrap(), source.tokenizer().unwrap());
+        let text = |n: usize, seed: usize| (0..n).map(|t| ((t * t * 7 + t * seed + seed) % model.vocabulary()) as u32).collect::<Vec<u32>>();
+        let (start, old, page, end) = (text(30, 1), text(25, 2), text(60, 3), text(5, 4));
+        let (first, second) = ([&start[..], &old, &page].concat(), [&start[..], &page, &end].concat());
+        let run = |batch: &mut Batch, prompt: &[u32], least: usize| {
+            let (prompt, sampler) = (prompt.to_vec(), Sampler::greedy());
+            let ask = Request { prompt, max: 8, sampler, ignore_end: true, grammar: None, strengths: None, mark: None };
+            batch.submit_reusing(ask, least).unwrap();
+            let (mut had, mut tokens) = (0, Vec::new());
+            while !batch.is_idle() {
+                for (_, event) in forja::no_grad(|| batch.step()) {
+                    match event {
+                        Event::Start { cached } => had = cached,
+                        Event::Token(token) => tokens.push(token),
+                        Event::Failed(why) => panic!("{why}"),
+                        _ => {}
+                    }
+                }
+            }
+            (had, tokens)
+        };
+        let exact = run(&mut Batch::new(&model, &tokenizer, 1, 4096, None), &second, 0).1;
+        for (slots, shelf) in [(1, 0), (2, 0), (1, usize::MAX)] {
+            let mut batch = Batch::new(&model, &tokenizer, slots, 4096, None).park(shelf);
+            let mut ask = |prompt: &[u32], least: usize| run(&mut batch, prompt, least);
+            assert_eq!(ask(&first, 0).0, 0);
+            // The parts are too short.
+            let other = [&start[..], &page[..40], &end].concat();
+            assert_eq!(ask(&other, 41).0, 30);
+            assert_eq!(ask(&first, 0).0, if slots == 1 && shelf == 0 { 30 } else { first.len() - 1 });
+            assert_eq!(ask(&second, 20).0, 90, "{slots} slots, {shelf}");
+            // Who asks for the same can go on from there, and who does not gets only what was read as in its text.
+            assert_eq!(ask(&second, 20).0, 94);
+            let same = if slots == 1 && shelf == 0 { 30 } else { 70 };
+            assert_eq!(ask(&second, 0), (same, exact.clone()), "{slots} slots, {shelf}");
+        }
+    }
 
     /// The memory ends every few steps, when the caches already have the tokens of the step: the texts are the same, and
     /// with room on the host only those of the step are read again, or those since a point if the state is linear.

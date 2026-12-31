@@ -193,6 +193,7 @@ Para los archivos que no traen la suya, o la traen mal. Son las 54 de llama.cpp 
 | `--parallel` (`-np`) | 4 | Textos a la vez; el resto espera. En `bench`, cuántos medir |
 | `--cache-ram` (`-cram`) | 8192, o un cuarto de la RAM si es menos | MiB de RAM para las [conversaciones que pierden su hueco](API.md#conversaciones-que-pierden-su-hueco); 0 no guarda ninguna y -1 no pone límite |
 | `--cache-disk` | | Carpeta para [seguir las conversaciones al reiniciar](API.md#conversaciones-en-disco). Se crea si no está. Sin ella no se escribe nada |
+| `--cache-reuse` | 0 | Tokens como mínimo de los [trozos del medio del prompt](API.md#trozos-del-medio-del-prompt) que no se vuelven a leer; 0 lo apaga. La respuesta puede cambiar |
 | `--cache-disk-max` | 10240 | MiB que pueden ocupar sus archivos, los de todos los modelos; -1 no pone límite |
 | `--api-key`, `--api-key-file` | | Una sola clave. Mejor en `INFERLLM_API_KEY` o `LLAMA_API_KEY`: la línea de comandos la ven otros usuarios de la máquina |
 | `--alias` (`-a`) | nombre del archivo | Nombre del modelo en las respuestas |
@@ -225,4 +226,4 @@ inferllm-rs translate -m index-translate-2b --device cuda:0 --quant q8_0 -f es -
 
 ### Se aceptan y no hacen nada
 
-Cambian cómo calcula llama.cpp, no lo que escribe, o piden lo que aquí es siempre así: `-b`, `-ub`, `-tb`, `-fa`, `--cache-reuse`, `--numa`, `--prio`, `--poll`, `--jinja`, `--mmap`, `--no-mmap`, `--mlock`, `--warmup`, `--no-warmup`, `-cb`, `--no-context-shift`, `--slots`, `--metrics`, `--simple-io`, `--perf`, `--no-perf`, `--log-disable`, `-lv`, `-v`; `-cnv` en `cli` y `-no-cnv` en `completion`.
+Cambian cómo calcula llama.cpp, no lo que escribe, o piden lo que aquí es siempre así: `-b`, `-ub`, `-tb`, `-fa`, `--numa`, `--prio`, `--poll`, `--jinja`, `--mmap`, `--no-mmap`, `--mlock`, `--warmup`, `--no-warmup`, `-cb`, `--no-context-shift`, `--slots`, `--metrics`, `--simple-io`, `--perf`, `--no-perf`, `--log-disable`, `-lv`, `-v`; `-cnv` en `cli` y `-no-cnv` en `completion`.

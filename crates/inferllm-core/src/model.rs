@@ -1457,6 +1457,45 @@ impl Model {
         session.to_devices(|i| self.layers.get(i).map_or(self.norm.device(), Layer::device))
     }
 
+    /// Whether the keys of a session can go to other positions: [`Model::pick`].
+    pub(crate) fn can_pick(&self) -> bool {
+        // With a dynamic scale the angles change with the length, and after a norm they are not a turn any more.
+        let normed = |l: &Layer| matches!(&l.mixer, Mixer::Attention(a) if a.k_norm.is_some());
+        self.looped.is_none()
+            && self.config.dynamic.is_none()
+            && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Attention(_)))
+            && !(self.config.rotate_first && self.layers.iter().any(normed))
+    }
+
+    /// A session with only the `pieces` of `session`, each one from a position and of a length, in order and one after
+    /// another. What they read before is still in them, so it is not the state of the text that is left. The model
+    /// has to [`Model::can_pick`].
+    pub(crate) fn pick(&self, session: &Session, pieces: &[(usize, usize)]) -> Session {
+        let c = &self.config;
+        let one = |(cache, layer): (&KvCache, &Layer)| {
+            let Some((k, v)) = cache.get() else { return cache.clone() };
+            let rope = c.local_rope.as_ref().filter(|_| layer.window.is_some()).unwrap_or(&c.rope);
+            // YaRN makes them longer too, and they already are.
+            let long = rope.yarn.map_or(1.0, |y| y.magnitude);
+            let mut to = 0;
+            let (keys, values): (Vec<_>, Vec<_>) = (pieces.iter())
+                .map(|&(from, len)| {
+                    let (mut key, back) = (k.narrow(-2, from, len), from - to);
+                    to += len;
+                    if back > 0 {
+                        let (cos, sin) = tables_of(rope, &[[back; 3]], c.axes, k.device());
+                        let turn = |t: &Tensor, by: f32| (t * by).expand(&[len, t.shape()[1]]);
+                        let exact = key.to_dtype(DType::F32);
+                        key = rope.rotate(&exact, &turn(&cos, 1.0 / long), &turn(&sin, -1.0 / long)).to_dtype(k.dtype());
+                    }
+                    (key, v.narrow(-2, from, len))
+                })
+                .unzip();
+            KvCache::of(joined(keys, -2), joined(values, -2))
+        };
+        Session::of(session.caches.iter().zip(&self.layers).map(one).collect())
+    }
+
     /// An empty sequence. `cache` is the type keys and values are stored in.
     pub fn session(&self, cache: Option<DType>) -> Session {
         let c = cache.map_or_else(KvCache::new, KvCache::with_dtype);
@@ -1692,5 +1731,52 @@ impl Model {
             x = self.config.step(layer, &x, places, &mut shares);
         }
         unreachable!("a model has layers")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Source;
+
+    /// The keys and values of the first layer depend only on each token and its position: those that move are the ones
+    /// that the model gives there. Each layer goes first once, because some have other angles.
+    #[test]
+    fn keys_go_to_other_positions() {
+        let mut moved = Vec::new();
+        for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/data")).unwrap().flatten() {
+            let name = entry.file_name().into_string().unwrap();
+            if !name.starts_with("small-") {
+                continue;
+            }
+            let file = entry.path().join("model.gguf");
+            let path = if file.is_file() { file } else { entry.path() };
+            let setup = forja::Setup::from_args(&mut vec!["--device=cpu".to_string()]).unwrap();
+            let mut model = Source::open(path, &setup).unwrap().load().unwrap();
+            if !model.can_pick() {
+                continue;
+            }
+            let text: Vec<u32> = (0..70).map(|t| ((t * t * 7 + t) % model.vocabulary()) as u32).collect();
+            let left = [&text[..9], &text[20..40], &text[45..]].concat();
+            for i in 0..model.layers.len() {
+                model.layers.swap(0, i);
+                let read = |text: &[u32]| {
+                    let mut session = model.session(None);
+                    forja::no_grad(|| model.forward(text, &mut session));
+                    session
+                };
+                let got = model.pick(&read(&text), &[(0, 9), (20, 20), (45, 25)]);
+                assert_eq!(got.pos, left.len());
+                let [(k, v), (want_k, want_v)] = [&got, &read(&left)].map(|s| s.caches[0].get().unwrap());
+                assert_eq!(v.to_vec(), want_v.to_vec(), "{name}, layer {i}");
+                let error = (&k - &want_k).abs().max().item() / want_k.abs().max().item();
+                // Two turns of a pair, each one with angles of up to 70 rounded to 24 bits: 2 * 70 * 2^-24, and the sums.
+                assert!(error < 1.5e-5, "{name}, layer {i}: {error}");
+                model.layers.swap(0, i);
+            }
+            moved.push(name);
+        }
+        moved.sort();
+        let all = ["gemma", "gemma2", "gemma3", "llama", "mistral3", "mixtral", "qwen2", "qwen2moe", "qwen3", "qwen3moe"];
+        assert_eq!(moved, all.map(|name| format!("small-{name}")));
     }
 }

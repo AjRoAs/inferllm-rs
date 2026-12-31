@@ -141,6 +141,7 @@ Valen en las tres rutas de texto y en `/infill`, salvo lo que diga la columna. U
 | `t_max_predict_ms` | -1 | Pasado ese tiempo desde el primer token, el texto acaba en el siguiente salto de línea. Sin saltos de línea no acaba. 0 o menos lo apaga |
 | `reasoning_budget_tokens` | -1 | Tokens como máximo para [pensar](#límite-para-pensar). También `thinking_budget_tokens`. -1 es sin límite |
 | `reasoning_budget_message` | | Texto que se escribe antes de `</think>` al llegar al límite |
+| `n_cache_reuse` | 0 | Tokens como mínimo de los [trozos del medio](#trozos-del-medio-del-prompt) que no se vuelven a leer. 0 es apagado |
 | `n_indent` | 0 | El texto acaba antes de una línea con menos espacios o tabuladores que estos al principio. La primera no cuenta, y una línea vacía sí. Para completar código |
 | `ignore_eos` | `false` | En las de llama.cpp el token de fin no se escribe nunca; en las de OpenAI, se sigue después de él |
 | `grammar` | | Gramática GBNF, también con [tokens](#tokens-en-las-gramáticas) |
@@ -227,7 +228,7 @@ Con `grammar_lazy`, el texto es libre hasta que aparece un disparador. Desde el 
 - **Vale con cualquier gramática o esquema** de la petición, en todas las rutas. En `/v1/chat/completions`, llama.cpp ignora estos tres campos.
 - **También dispara mientras el modelo piensa.**
 
-**Se ignoran**, porque no cambian el texto o no hay nada que hacer: `cache_prompt` (la caché se reutiliza siempre), `id_slot`, `n_keep`, `n_cache_reuse`, `return_progress` y `sse_ping_interval`.
+**Se ignoran**, porque no cambian el texto o no hay nada que hacer: `cache_prompt` (la caché se reutiliza siempre), `id_slot`, `n_keep`, `return_progress` y `sse_ping_interval`.
 
 ### Adaptadores LoRA
 
@@ -418,6 +419,17 @@ Hay `--parallel` huecos, y cada uno recuerda lo último que leyó. Cuando otra p
 - **Límite:** el de [`--cache-ram`](CLI.md#servidor). Al llenarse salen las usadas hace más tiempo. Una que no cabe sola no se guarda.
 - **Tamaño:** el de sus claves y valores, sin el sitio reservado para crecer. En los modelos recurrentes se guardan también las copias del estado.
 - **Se pierden** al cambiar de modelo y al apagar el servidor, salvo con [`--cache-disk`](#conversaciones-en-disco).
+
+## Trozos del medio del prompt
+
+Un prompt sigue desde donde deja de ser igual a uno ya leído. Con `n_cache_reuse`, si lo que falta es un trozo que se ha quitado, se aprovecha además lo que venía detrás, en trozos de al menos esos tokens: por ejemplo, al quitar los mensajes viejos de una conversación larga. Se apaga con 0, que es lo que hay sin decir nada, y [`--cache-reuse`](CLI.md#servidor) lo pone para todas las peticiones.
+
+- **La respuesta puede cambiar.** Los trozos se leyeron con el texto que ya no está, y algo de él les queda. Por eso hay que pedirlo. Es así también en llama.cpp.
+- **Solo vale para lo que se quita.** Si en su lugar hay texto nuevo, aunque sea una fecha distinta, se lee todo desde ahí. Es el mismo algoritmo que el de llama.cpp.
+- **Solo afecta a quien lo pide.** Lo que se leyó así no lo usan las demás peticiones, y no se guarda en el disco. En llama.cpp sí lo usan.
+- **El mínimo real es 16,** aunque se pida menos.
+- **Los trozos van en el mismo orden** en los dos textos, y se toman de uno solo de los ya leídos, el que más ahorre.
+- **No hace nada** en los modelos recurrentes (Qwen3.5, Dory 2.0, Mamba), en Hunyuan, ni con escala de posiciones `dynamic`: se lee todo, sin error. Tampoco con `cache_prompt: false`.
 
 ## Llamadas en streaming
 

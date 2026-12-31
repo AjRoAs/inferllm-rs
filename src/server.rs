@@ -114,6 +114,8 @@ type Seat<'s> = (Arc<manage::Face>, ScopedJoinHandle<'s, ()>);
 
 /// Where the events of a text go.
 struct Client {
+    /// See [`Batch::submit_reusing`].
+    reuse: usize,
     index: usize,
     events: Sender<(usize, Event)>,
     /// Set when nobody wants more of it.
@@ -276,7 +278,7 @@ fn run(
         for order in first.into_iter().chain(inbox.try_iter()) {
             let Order::Text(ticket) = order else { break 'all };
             let (text, client) = *ticket;
-            match batch.submit(text) {
+            match batch.submit_reusing(text, client.reuse) {
                 Ok(id) => {
                     clients.insert(id, client);
                 }
@@ -334,6 +336,7 @@ enum ToolChoice {
 
 /// What a request to generate asks for.
 struct Ask {
+    reuse: usize,
     chat: bool,
     prompts: Vec<Vec<u32>>,
     /// Texts for each prompt.
@@ -1038,6 +1041,7 @@ impl Server<'_> {
             strengths: tuned.strengths,
             mark,
             limits: tuned.limits,
+            reuse: tuned.reuse,
             echoes,
             shown: preserved(body, self.tokenizer)?,
         })
@@ -1237,7 +1241,7 @@ impl Server<'_> {
                     pending_lp: None,
                     last_lp: None,
                 });
-                let client = Client { index, events: sender.clone(), quit };
+                let client = Client { reuse: ask.reuse, index, events: sender.clone(), quit };
                 // It fails if the model has been unloaded, and then `Events` says so.
                 let _ = self.face.orders.send(Order::Text(Box::new((text, client))));
             }

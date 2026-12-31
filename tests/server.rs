@@ -1275,6 +1275,32 @@ fn defaults_of_the_server() {
     }
 }
 
+/// `n_cache_reuse`: what comes after a part that is gone is not read again.
+#[test]
+fn parts_of_a_prompt() {
+    let (start, old, page) = ("the start", " what goes away", " and a page that stays, of more than some tokens");
+    let (first, second) = (format!("{start}{old}{page}"), format!("{start}{page}"));
+    let (address, _) = start_with("parts", 1, None, json!({"temperature": 0, "n_predict": 1}));
+    let cached = |path: &str, prompt: &str, more: Json| {
+        let mut body = json!({"prompt": prompt});
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let said = post(address, path, body).json();
+        said["timings"]["cache_n"].as_u64().or(said["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64()).unwrap_or_else(|| panic!("{said}"))
+    };
+    for path in ["/completion", "/v1/completions"] {
+        let of = |more: Json| {
+            cached(path, "\u{1}", json!({}));
+            cached(path, &first, json!({}));
+            cached(path, &second, more)
+        };
+        let less = of(json!({}));
+        assert_eq!(of(json!({"n_cache_reuse": 0})), less);
+        assert_eq!(of(json!({"n_cache_reuse": 16, "cache_prompt": false})), less);
+        assert!(of(json!({"n_cache_reuse": 16})) >= less + 16, "{path}");
+        assert_eq!(post(address, path, json!({"prompt": "a", "n_cache_reuse": -1})).status, 400);
+    }
+}
+
 /// `n_indent` and `t_max_predict_ms`, with a grammar that says what the model writes.
 #[test]
 fn ends_of_code() {
