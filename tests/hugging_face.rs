@@ -316,6 +316,34 @@ esac
         let (ok, _, said, _) = run(&model);
         assert!(!ok && said.contains(why), "{model:?}: {said}");
     }
+    // Any command, without connection to ask.
+    let bin = |line: &[&str]| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_inferllm-rs"));
+        let out = command.args(line).arg("--offline").env("INFERLLM_CACHE", &cache.0).env_remove("HF_TOKEN").output().unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (out.status.success(), text(&out.stdout), text(&out.stderr))
+    };
+    // The draft model, that here is the same one.
+    let line = ["generate", "--device", "cpu", "-p", "hello", "-n", "8", "--temp", "0", "-hf", "own/small-GGUF"];
+    let alone = bin(&line);
+    assert!(alone.0, "{}", alone.2);
+    let path = file.to_str().unwrap();
+    for more in [vec!["-hfd", "own/small-GGUF:q8_0"], vec!["-hfd", "own/small-GGUF", "-md", "Q8/small-Q8_0.gguf"]] {
+        let both = bin(&[&line[..], &more].concat());
+        assert_eq!((both.0, &both.1), (true, &alone.1), "{}", both.2);
+        assert!(both.2.contains("speculative") && !alone.2.contains("speculative"), "{}", both.2);
+    }
+    // -hft and --offline can be only for it.
+    let mixed = bin(&["generate", "--device", "cpu", "-p", "hello", "-n", "8", "--temp", "0", "-m", path, "-hfd", "own/small-GGUF"]);
+    assert_eq!((mixed.0, &mixed.1), (true, &alone.1), "{}", mixed.2);
+    for (line, why) in [
+        (vec!["generate", "-hfd", "own/small-GGUF"], "-hfd is for the model of"),
+        (vec!["generate", "-m", path, "-hfd", "own/small-GGUF", "-hff", "x"], "are for the model of -hf"),
+        (vec!["generate", "-m", path, "-hfd", "own/small-GGUF", "-md", "x.gguf"], "x.gguf is not in"),
+    ] {
+        let (ok, _, said) = bin(&line);
+        assert!(!ok && said.contains(why), "{line:?}: {said}");
+    }
     std::fs::write(site.0.join("down"), "").unwrap();
     let down = run(&["-hf", "own/small-GGUF"]);
     assert_eq!((down.0, &down.1), (true, &want.1), "{}", down.2);

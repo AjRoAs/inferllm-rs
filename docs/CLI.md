@@ -63,9 +63,9 @@ Diferencias que quedan:
 LLAMA_ARG_HF_REPO=Qwen/Qwen3-0.6B-GGUF:Q8_0 LLAMA_ARG_CTX_SIZE=8192 LLAMA_ARG_PORT=8081 inferllm-rs server
 ```
 
-- **La línea de comandos va antes** que la variable. Con `-m` no cuentan `LLAMA_ARG_HF_REPO` ni `LLAMA_ARG_HF_FILE`, y al revés. Una vacía no dice nada.
+- **La línea de comandos va antes** que la variable. Con `-m` no cuentan `LLAMA_ARG_HF_REPO` ni `LLAMA_ARG_HF_FILE`, y al revés; lo mismo pasa entre `--draft` y `-hfd`. Una vacía no dice nada.
 - **Una que no se admite es un error,** como lo sería su opción. En `cli` y `completion` no cuentan las que solo usa el servidor.
-- **Con un valor:** `MODEL`, `HF_REPO`, `HF_FILE`, `DEVICE`, `N_GPU_LAYERS`, `THREADS`, `CTX_SIZE`, `N_PREDICT`, `N_PARALLEL`, `CACHE_TYPE_K`, `CACHE_TYPE_V`, `CACHE_RAM`, `TEMPERATURE`, `TOP_K`, `TOP_P`, `MIN_P`, `REPEAT_PENALTY`, `PRESENCE_PENALTY`, `FREQUENCY_PENALTY`, `CHAT_TEMPLATE`, `CHAT_TEMPLATE_FILE`, `CHAT_TEMPLATE_KWARGS`, `HOST`, `PORT`, `ALIAS`, `API_KEY_FILE`, `MODELS_DIR`, `MODELS_MAX`, `SPEC_DRAFT_MODEL`, `SPEC_DRAFT_N_MAX` (`DRAFT_MAX`) y `SPEC_DRAFT_P_MIN`. En `cli` y `completion`, también `ROPE_SCALING_TYPE`, `ROPE_SCALE` y `YARN_ORIG_CTX`.
+- **Con un valor:** `MODEL`, `HF_REPO`, `HF_FILE`, `DEVICE`, `N_GPU_LAYERS`, `THREADS`, `CTX_SIZE`, `N_PREDICT`, `N_PARALLEL`, `CACHE_TYPE_K`, `CACHE_TYPE_V`, `CACHE_RAM`, `TEMPERATURE`, `TOP_K`, `TOP_P`, `MIN_P`, `REPEAT_PENALTY`, `PRESENCE_PENALTY`, `FREQUENCY_PENALTY`, `CHAT_TEMPLATE`, `CHAT_TEMPLATE_FILE`, `CHAT_TEMPLATE_KWARGS`, `HOST`, `PORT`, `ALIAS`, `API_KEY_FILE`, `MODELS_DIR`, `MODELS_MAX`, `SPEC_DRAFT_MODEL`, `SPEC_DRAFT_HF_REPO`, `SPEC_DRAFT_N_MAX` (`DRAFT_MAX`) y `SPEC_DRAFT_P_MIN`. En `cli` y `completion`, también `ROPE_SCALING_TYPE`, `ROPE_SCALE` y `YARN_ORIG_CTX`.
 - **Sí o no** (`1`, `true`, `on`, `enabled` o `0`, `false`, `off`, `disabled`): `OFFLINE`, `MODELS_AUTOLOAD` y `UI`. `LLAMA_ARG_NO_UI`, con cualquier valor, es un no.
 - **`MODELS_AUTOLOAD` sin poner es un no;** en llama.cpp es un sí.
 - **Se aceptan y no hacen nada:** `BATCH`, `UBATCH`, `CACHE_REUSE`, `NUMA`, `LOG_VERBOSITY`, `FLASH_ATTN`, `ENDPOINT_METRICS`, `MMAP`, `MLOCK` y `PERF`; y si piden lo que aquí es siempre así, `JINJA`, `CONT_BATCHING`, `CACHE_PROMPT`, `ENDPOINT_SLOTS` (sí) y `CONTEXT_SHIFT` (no).
@@ -106,7 +106,7 @@ inferllm-rs chat -hf Qwen/Qwen3-0.6B-GGUF:Q8_0
 - **Si el repositorio cambia** sigue con el archivo que hay, y lo avisa: bórralo para tener el nuevo. Solo lo nota si cambia el tamaño.
 - **Antes de bajarlo entero** mira si la arquitectura y el tokenizador están admitidos.
 - **Los que piden permiso** (Llama, Gemma...): acepta sus condiciones en su página, crea un token de lectura en <https://huggingface.co/settings/tokens> y ponlo en `HF_TOKEN`. Se le pasa a `curl` sin que salga en su línea de comandos. No se lee el que guarda `hf auth login`.
-- **No están** los repositorios que no tienen GGUF, `-hfd` ni el `mmproj` de las imágenes.
+- **No están** los repositorios que no tienen GGUF ni el `mmproj` de las imágenes.
 
 ### Adaptadores LoRA
 
@@ -129,6 +129,7 @@ inferllm-rs chat -hf Qwen/Qwen3-0.6B-GGUF:Q8_0
 | `--cache` | `generate` `chat` `serve` `bench` | `f32` o `f16` (también `-ctk` y `-ctv`, juntas) |
 | `--no-display-prompt`, `--ids` | `generate` | No repite el prompt; escribe los ids en la salida de errores |
 | `--draft` (`-md`, `--model-draft`), `--draft-tokens` (`--draft-max`, `--draft-n`) | `generate` `serve` | [Modelo pequeño que adelanta tokens](API.md#modelo-borrador), y cuántos (4). En `generate`, el texto acaba donde el contexto del modelo |
+| `-hfd` (`-hfrd`, `--hf-repo-draft`, `--spec-draft-hf`) | `generate` `serve` | El modelo borrador por el nombre de su repositorio, [como `-hf`](#modelos-de-hugging-face-por-su-nombre). Con `--draft ARCHIVO`, ese archivo del repositorio. `-hft` y `--offline` valen para los dos modelos |
 | `--draft-p-min` | `generate` `serve` | El modelo pequeño deja de adelantar tokens ante uno con menos probabilidad que esta (0) |
 | `--rope-scaling`, `--rope-scale`, `--rope-orig-ctx` (`--yarn-orig-ctx`) | `generate` `chat` `margin` `logprobs` | `none`, `linear`, `yarn` o `ntk`, el factor y el contexto original |
 

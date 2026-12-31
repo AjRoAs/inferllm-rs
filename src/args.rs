@@ -129,6 +129,7 @@ const OPTIONS: &[Opt] = &[
     flag(&["--no-display-prompt"], &["generate"]),
     flag(&["--ids"], &["generate"]),
     with(&["--draft", "-md", "--model-draft"], &["generate", "serve"]),
+    with(&["-hfd", "-hfrd", "--hf-repo-draft", "--spec-draft-hf"], &["generate", "serve"]),
     with(&["--draft-tokens", "--draft-max", "--draft-n"], &["generate", "serve"]),
     with(&["--draft-p-min"], &["generate", "serve"]),
     with(&["--rope-scaling"], TEXT),
@@ -225,6 +226,7 @@ const VARIABLES: &[(&str, &str)] = &[
     ("MODELS_DIR", "--models-dir"),
     ("MODELS_MAX", "--models-max"),
     ("SPEC_DRAFT_MODEL", "--model-draft"),
+    ("SPEC_DRAFT_HF_REPO", "-hfd"),
     ("SPEC_DRAFT_N_MAX", "--draft-max"),
     ("DRAFT_MAX", "--draft-max"),
     ("SPEC_DRAFT_P_MIN", "--draft-p-min"),
@@ -255,6 +257,7 @@ const SWITCHES: &[(&str, Option<&str>, Option<&str>)] = &[
 /// Options that take the place of each other: one in the command line leaves the variables of the others out.
 const RIVALS: &[&[&str]] = &[
     &["-m", "-hf", "-hff"],
+    &["--draft", "-hfd"],
     &["--template", "--chat-template"],
     &["--cache", "-ctk", "-ctv"],
     &["--api-key", "--api-key-file"],
@@ -359,9 +362,9 @@ impl Args {
         Ok(())
     }
 
-    /// Gives the path of a model as if it came in `-m`.
-    pub fn set_model(&mut self, path: String) {
-        self.given.push(("-m", path));
+    /// Gives the path of a model as if it came in `-m` or in `--draft`.
+    pub fn set_model(&mut self, option: &'static str, path: String) {
+        self.given.push((option, path));
     }
 
     /// The value of an option by its name here. Given twice, the last one counts.
@@ -544,6 +547,9 @@ mod tests {
         assert_eq!((a.get("-m"), a.get("-hf"), a.get("-hff"), a.get("-t")), (Some("a"), None, None, Some("2")));
         let a = with("server", &[("HF_REPO", "b/c"), ("HF_FILE", "d")]).unwrap();
         assert_eq!((a.get("-hf"), a.get("-hff")), (Some("b/c"), Some("d")));
+        let draft = [("SPEC_DRAFT_HF_REPO", "b/c")];
+        assert_eq!(with("server", &draft).unwrap().get("-hfd"), Some("b/c"));
+        assert_eq!(with("server -md a", &draft).unwrap().get("-hfd"), None);
         for wrong in [("MMPROJ", "x"), ("JINJA", "0"), ("NO_JINJA", "1"), ("UI", "maybe"), ("ROPE_SCALE", "2"), ("CONTEXT_SHIFT", "1")] {
             assert!(with("server", &[wrong]).is_err_and(|e| e.contains(wrong.0)), "{wrong:?}");
         }

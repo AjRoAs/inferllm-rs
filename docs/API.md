@@ -428,7 +428,7 @@ Con `--cache-disk CARPETA`, lo leído de cada conversación se guarda en un arch
 
 ## Modelo borrador
 
-Con `serve -m GRANDE --draft PEQUEÑO`, y lo mismo en `generate`, el pequeño adelanta hasta `--draft-tokens` tokens de cada texto que se está escribiendo, y el grande los lee todos en el mismo paso. Un adelanto vale si coincide con el token que el grande saca de sus propias probabilidades.
+Con `serve -m GRANDE --draft PEQUEÑO`, y lo mismo en `generate` (o `-hfd AUTOR/MODELO` para bajarlo de Hugging Face), el pequeño adelanta hasta `--draft-tokens` tokens de cada texto que se está escribiendo, y el grande los lee todos en el mismo paso. Un adelanto vale si coincide con el token que el grande saca de sus propias probabilidades.
 
 - **El texto es el mismo que sin él,** con cualquier muestreo, gramática, herramienta o adaptador. Un paso con más filas puede redondear distinto la última cifra en algún dispositivo, y eso cambiaría un token muy de vez en cuando.
 - **Compensa si acierta mucho y es mucho más pequeño.** `/metrics`, o `generate` al acabar, dice cuántos tokens adelanta y cuántos valen. Si fallan muchos, sube `--draft-p-min` o baja `--draft-tokens`. Con varios textos a la vez ahorra menos.

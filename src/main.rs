@@ -60,7 +60,8 @@
 //! `-m` takes a GGUF file or a directory of Hugging Face. All the others take forja's options, `--device`,
 //! `--dtype`, `--quant` and `--imatrix`: see [`forja::Setup`].
 //!
-//! `-hf OWNER/NAME[:QUANTIZATION]` in place of `-m` downloads a GGUF file from Hugging Face the first time.
+//! `-hf OWNER/NAME[:QUANTIZATION]` in place of `-m` downloads a GGUF file from Hugging Face the first time, and `-hfd`
+//! in place of `--draft`.
 //!
 //! `--lora FILE,...` and `--lora-scaled FILE:STRENGTH,...` add LoRA adapters: GGUF files for a GGUF model, and
 //! directories of PEFT for one of Hugging Face. `convert` writes the model with them inside.
@@ -461,20 +462,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if from_hub.is_some() && args.has("-m") {
         return Err("-m and -hf cannot go together".into());
     }
-    if from_hub.is_none() && ["-hff", "-hft", "--offline"].iter().any(|name| args.has(name)) {
+    let small = args.get("-hfd").map(str::to_string);
+    if from_hub.is_none() && (args.has("-hff") || small.is_none() && (args.has("-hft") || args.has("--offline"))) {
         return Err("-hff, -hft and --offline are for the model of -hf".into());
+    }
+    if small.is_some() && from_hub.is_none() && !args.has("-m") {
+        return Err("-hfd is for the model of -m or -hf".into());
     }
     if let Some(threads) = args.number::<i64>("-t")?.filter(|&n| n > 0) {
         // SAFETY: nothing has started another thread yet. The pool of forja reads it when it starts.
         unsafe { std::env::set_var("RAYON_NUM_THREADS", threads.to_string()) };
     }
     let mut setup = Setup::from_args(&mut args.setup(|| forja::Device::best().id())?)?;
-    if let Some(name) = from_hub {
-        let path = {
-            let token = args.get("-hft").map(str::to_string).or_else(|| std::env::var("HF_TOKEN").ok());
-            server::from_hub(&name, args.get("-hff"), token.as_deref(), args.has("--offline"))?
-        };
-        args.set_model(path.into_os_string().into_string().map_err(|path| format!("{path:?} is not UTF-8"))?);
+    // As in llama.cpp, with -hfd the draft model is a file of its repository.
+    for (name, file, option) in [(from_hub, "-hff", "-m"), (small, "--draft", "--draft")] {
+        let Some(name) = name else { continue };
+        let token = args.get("-hft").map(str::to_string).or_else(|| std::env::var("HF_TOKEN").ok());
+        let path = server::from_hub(&name, args.get(file), token.as_deref(), args.has("--offline"))?;
+        args.set_model(option, path.into_os_string().into_string().map_err(|path| format!("{path:?} is not UTF-8"))?);
     }
     let command = args.command.as_str();
     let flag = |name: &str| args.get(name).map(str::to_string);
