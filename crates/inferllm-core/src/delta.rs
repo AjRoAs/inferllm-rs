@@ -44,6 +44,12 @@ pub(crate) struct DeltaState {
     pub kept: Option<Tensor>,
 }
 
+impl DeltaState {
+    pub fn tensors(&mut self) -> impl Iterator<Item = &mut Tensor> {
+        self.before.iter_mut().flat_map(|(a, b)| [a, b]).chain(&mut self.kept)
+    }
+}
+
 /// The convolution of layer `i`, which sees each channel alone: the weights `[1, channels]` of each
 /// token, the oldest first.
 pub(crate) fn taps(w: &Weights, i: usize, channels: usize, kernel: usize) -> Result<Vec<Tensor>> {

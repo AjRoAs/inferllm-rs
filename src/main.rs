@@ -72,11 +72,12 @@ use args::{Args, unescape};
 use forja::calibrate::{Gptq, Groups, Order};
 use forja::io::Recipe;
 use forja::{DType, Setup};
+use inferllm_rs::batch::{Batch, Event, Request, can_draft};
 use inferllm_rs::quantize::{Method, quantize};
 use inferllm_rs::server::Wish;
 use inferllm_rs::{
-    Chat, Grammar, Model, RopeScaling, Sampler, Source, Template, TextStream, Tokenizer, generate_speculative,
-    generate_with, sample, server, text,
+    Chat, Grammar, Model, RopeScaling, Sampler, Source, Template, TextStream, Tokenizer, generate_with,
+    sample, server, text,
 };
 use serde_json::{Map, Value as Json};
 use std::io::{BufRead, IsTerminal, Write};
@@ -355,11 +356,12 @@ fn serve(
     if let Some(dir) = models.as_ref().filter(|dir| !dir.is_dir()) {
         return Err(format!("--models-dir {}: there is no such directory", dir.display()).into());
     }
-    let own = ["--alias", "--loops", "--template", "--chat-template", "--lora", "--lora-scaled"].into_iter().find(|name| args.has(name));
+    let own = ["--alias", "--loops", "--template", "--chat-template", "--lora", "--lora-scaled", "--draft"].into_iter().find(|name| args.has(name));
     let first = match (args.get("-m"), own) {
         (Some(path), _) => {
             let (name, loras) = (args.get("--alias").map(str::to_string), args.loras()?);
-            Some(Wish { path: path.into(), name, loops, template, loras, ..Wish::default() })
+            let draft = args.get("--draft").map(Into::into);
+            Some(Wish { path: path.into(), name, loops, template, loras, draft, ..Wish::default() })
         }
         (None, _) if models.is_none() => return Err("missing -m MODEL, or --models-dir DIR to choose one later".into()),
         (None, Some(name)) => return Err(format!("{name} is for the model of -m").into()),
@@ -371,6 +373,16 @@ fn serve(
         page: !args.has("--no-webui"),
         // llama.cpp writes "choose for me" as -1.
         parallel: args.number::<i64>("--parallel")?.filter(|&n| n != -1).unwrap_or(4).max(1) as usize,
+        draft_tokens: args.number("--draft-tokens")?.unwrap_or(4),
+        draft_least: args.number("--draft-p-min")?.unwrap_or(0.0),
+        // In MiB, and -1 is without limit.
+        park: match args.number::<i64>("--cache-ram")? {
+            Some(mib) => usize::try_from(mib).map_or(usize::MAX, |mib| mib.saturating_mul(1 << 20)),
+            None => {
+                let ram = forja::Device::cpu().free_memory().map_or(u64::MAX, |m| m.total);
+                (ram / 4).min(8 << 30) as usize
+            }
+        },
         context: match args.number::<usize>("-c")? {
             None if !args.llama => Some(8192),
             given => given.filter(|&n| n > 0),
@@ -606,16 +618,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut sampler = sampler(&args, &tokenizer)?;
     let grammar = grammar(&args)?;
-    if has("--draft") && (grammar.is_some() || sampler.last.is_some() || sampler.remembers()) {
-        return Err("--draft does not go with a grammar, --repeat-penalty, --repeat-last-n, DRY, XTC or Mirostat".into());
-    }
-
     let reference: Option<Vec<u32>> = match flag("--ref-ids") {
         Some(ids) => Some(ids.split_whitespace().map(str::parse).collect::<Result<_, _>>()?),
         None => flag("--ref").map(|text| tokenizer.encode_raw(&text, false)),
     };
     let after = reference.as_ref().map_or(n, Vec::len);
     let t0 = Instant::now();
+    // First, for the large one to see what memory is left.
+    let draft = match flag("--draft") {
+        Some(path) => {
+            let small = Source::open(&path, &setup)?;
+            let tokens = small.tokenizer()?;
+            Some((small.place(&setup, context.max(ids.len() + n), cache)?.load()?, tokens))
+        }
+        None => None,
+    };
     let source = source.place(&setup, context.max(ids.len() + after), cache)?;
     let mut model = source.load()?;
     let loaded = t0.elapsed();
@@ -641,6 +658,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         model.config.context = model.config.context.max((trained as f32 * factor) as usize);
     }
     let model = model;
+    if let Some((small, tokens)) = &draft {
+        can_draft((&model, &tokenizer), (small, tokens))?;
+    }
     let mut session = model.session(cache);
     if command == "margin" {
         let ids_after = reference.ok_or("margin needs --ref TEXT or --ref-ids \"ID ID\", the reference continuation")?;
@@ -663,7 +683,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Without a limit, it grows as it is needed.
     let reserved = ids.len() + if wanted < 0 { n.min(4096) } else { n };
-    session.reserve(reserved);
     if !has("--no-display-prompt") {
         print!("{prompt}");
         std::io::stdout().flush()?;
@@ -671,39 +690,43 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut printer = Printer::default();
     let mut first = None;
     let t1 = Instant::now();
-    let (out, spec_stats) = if let Some(draft_path) = flag("--draft") {
-        let lookahead = num("--draft-tokens", 4.0)?.max(1.0) as usize;
-        let draft_source = Source::open(&draft_path, &setup)?
-            .place(&setup, context.max(ids.len() + n + lookahead), cache)?;
-        let draft = draft_source.load()?;
-        let mut draft_session = draft.session(cache);
-        draft_session.reserve(reserved + lookahead);
-        let (out, stats) = setup.run(|| {
-            generate_speculative(
-                &model,
-                &mut session,
-                &draft,
-                &mut draft_session,
-                &tokenizer,
-                &mut sampler,
-                &ids,
-                n,
-                lookahead,
-                |id| {
-                    first.get_or_insert_with(|| t1.elapsed());
-                    printer.push(&tokenizer.bytes(id, false));
-                },
-            )
-        })?;
-        (out, Some(stats))
+    // Steps of the large model, and what it did with the guesses.
+    let mut stats = None;
+    let out = if let Some((draft, _)) = &draft {
+        let most = args.number("--draft-tokens")?.unwrap_or(4).max(1);
+        let mut batch = Batch::new(&model, &tokenizer, 1, ids.len() + n, cache);
+        batch = batch.draft(draft, most, args.number("--draft-p-min")?.unwrap_or(0.0));
+        if n > 0 {
+            let sampler = sampler.clone();
+            batch.submit(Request { prompt: ids.clone(), max: n, sampler, ignore_end: false, grammar, strengths: None, mark: None })?;
+        }
+        let (mut out, mut steps, mut drafted, mut accepted) = (Vec::new(), 0, 0, 0);
+        while !batch.is_idle() {
+            for (_, event) in setup.run(|| forja::no_grad(|| batch.step())) {
+                match event {
+                    Event::Token(id) => {
+                        first.get_or_insert_with(|| t1.elapsed());
+                        printer.push(&tokenizer.bytes(id, false));
+                        out.push(id);
+                    }
+                    Event::Failed(e) => return Err(e.into()),
+                    _ => {}
+                }
+            }
+            steps += 1;
+            drafted += batch.last().drafted;
+            accepted += batch.last().accepted;
+        }
+        stats = Some((steps, drafted, accepted));
+        out
     } else {
-        let out = setup.run(|| {
+        session.reserve(reserved);
+        setup.run(|| {
             generate_with(&model, &mut session, &tokenizer, &mut sampler, grammar.as_ref(), &ids, 0, n, |id| {
                 first.get_or_insert_with(|| t1.elapsed());
                 printer.push(&tokenizer.bytes(id, false));
             })
-        })?;
-        (out, None)
+        })?
     };
     printer.end();
     let total = t1.elapsed();
@@ -718,14 +741,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         out.len(),
         rest as f64 / (total - first).as_secs_f64().max(1e-9),
     );
-    if let Some(stats) = spec_stats {
-        eprintln!(
-            "speculative: {}/{} accepted ({:.1}%), {} target steps",
-            stats.accepted,
-            stats.drafted,
-            stats.acceptance_rate() * 100.0,
-            stats.target_steps,
-        );
+    if let Some((steps, drafted, accepted)) = stats {
+        let rate = accepted as f64 / f64::max(drafted as f64, 1.0) * 100.0;
+        eprintln!("speculative: {accepted}/{drafted} accepted ({rate:.1}%), {steps} target steps");
     }
     if has("--ids") {
         eprintln!("prompt ids: {ids:?}");

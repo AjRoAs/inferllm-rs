@@ -295,6 +295,36 @@ Qwen3.5, Dory 2.0 y Mamba resumen lo leído en un estado y no pueden volver a cu
 
 Hay 8 por hueco como mucho: se quedan la primera y las últimas. Están en la memoria del dispositivo. En Qwen3.5, cada una ocupa 1,07 MiB por capa de atención lineal con 16 cabezas de 128 × 128: unos 19 MiB con 18 de esas capas (calculado, no medido). La lectura se corta en esas posiciones, y eso cuesta un paso más por petición.
 
+## Conversaciones que pierden su hueco
+
+Hay `--parallel` huecos, y cada uno recuerda lo último que leyó. Cuando otra petición ocupa el de una conversación, lo leído se copia a la RAM, y si la conversación vuelve sigue desde ahí en vez de leerse entera. Vale para cualquier petición que empiece igual y con los mismos adaptadores.
+
+- **Límite:** el de [`--cache-ram`](CLI.md#servidor). Al llenarse salen las usadas hace más tiempo. Una que no cabe sola no se guarda.
+- **Tamaño:** el de sus claves y valores, sin el sitio reservado para crecer. En los modelos recurrentes se guardan también las copias del estado.
+- **Se pierden** al cambiar de modelo y al apagar el servidor.
+
+## Modelo borrador
+
+Con `serve -m GRANDE --draft PEQUEÑO`, y lo mismo en `generate`, el pequeño adelanta hasta `--draft-tokens` tokens de cada texto que se está escribiendo, y el grande los lee todos en el mismo paso. Un adelanto vale si coincide con el token que el grande saca de sus propias probabilidades.
+
+- **El texto es el mismo que sin él,** con cualquier muestreo, gramática, herramienta o adaptador. Un paso con más filas puede redondear distinto la última cifra en algún dispositivo, y eso cambiaría un token muy de vez en cuando.
+- **Compensa si acierta mucho y es mucho más pequeño.** `/metrics`, o `generate` al acabar, dice cuántos tokens adelanta y cuántos valen. Si fallan muchos, sube `--draft-p-min` o baja `--draft-tokens`. Con varios textos a la vez ahorra menos.
+- **Los dos modelos deben tener los mismos tokens,** salvo hasta 128 al final. No va con modelos recurrentes. Lo contrario es un error al cargar.
+- **Es del modelo de `-m`:** los que se cargan después van sin él.
+- Usa el mismo dispositivo, `--quant` y `--cache` que el grande. Relee la conversación si esta cambia de hueco.
+
+## Cuando se acaba la memoria del dispositivo
+
+No se para el servidor ni se pierde lo leído. Por este orden:
+
+1. **Se vacía el [modelo borrador](#modelo-borrador),** si lo hay, y descansa hasta que acabe un texto.
+1. **Salen las conversaciones que nadie usa,** a la RAM si caben en `--cache-ram`.
+2. **La petición más nueva vuelve a la cola** hasta que acabe otra. Con sitio en la RAM sigue desde donde estaba; sin él, relee.
+3. **La que queda sola lee en trozos cada vez menores,** que necesitan menos memoria.
+4. **Si ni así cabe, falla ella sola** y se sigue con las demás.
+
+En los modelos recurrentes, las peticiones del paso que se cortó vuelven a la última copia del estado.
+
 ## Métricas
 
 `/metrics` está siempre, sin `--metrics`, y pide la clave si hay una. Los totales son desde que arrancó el servidor, aunque cambie el modelo. Todos los nombres llevan delante `llamacpp:`.
@@ -306,12 +336,13 @@ Hay 8 por hueco como mucho: se quedan la primera y las últimas. Están en la me
 | `tokens_predicted_total` | Tokens escritos, sin contar el que acaba el texto |
 | `tokens_predicted_seconds_total` | Tiempo escribiendo, sumado por cada texto: con varios a la vez pasa del que da el reloj |
 | `n_decode_total` | Pasos del modelo |
+| `spec_decode_num_draft_tokens_total`, `spec_decode_num_accepted_tokens_total` | Tokens que adelantó el modelo borrador, y los que valieron |
 | `n_tokens_max` | Tokens del texto más largo, con su prompt |
 | `prompt_tokens_seconds`, `predicted_tokens_seconds` | Tokens por segundo **desde la petición anterior a `/metrics`**; el segundo, de un solo texto. Con varios que preguntan, usa `rate()` con los totales |
 | `requests_processing`, `requests_deferred` | Textos con hueco, y los que esperan uno |
 | `n_busy_slots_per_decode` | Media de textos en cada paso |
 
-Faltan las de decodificación especulativa (`spec_decode_*`), que el servidor no hace.
+Los tokens adelantados son 0 sin [modelo borrador](#modelo-borrador).
 
 ## Diferencias con llama-server
 

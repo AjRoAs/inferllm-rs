@@ -15,8 +15,10 @@ struct Totals {
     reading: Duration,
     written: usize,
     writing: Duration,
-    /// Steps of each text that writes.
+    /// Tokens of each text that writes, but for the first.
     turns: usize,
+    drafted: usize,
+    accepted: usize,
     passes: usize,
     busy: usize,
     longest: usize,
@@ -47,7 +49,9 @@ impl Metrics {
         if pass.read > 0 {
             now.reading += time;
         }
-        now.turns += pass.writing;
+        now.turns += pass.writing + pass.accepted;
+        now.drafted += pass.drafted;
+        now.accepted += pass.accepted;
         now.writing += time * pass.writing as u32;
         now.passes += 1;
         now.busy += pass.busy;
@@ -68,6 +72,8 @@ impl Metrics {
         one("tokens_predicted_total", "counter", "Tokens generated", now.written as f64);
         one("tokens_predicted_seconds_total", "counter", "Time generating, added for each text", now.writing.as_secs_f64());
         one("n_decode_total", "counter", "Steps of the model", now.passes as f64);
+        one("spec_decode_num_draft_tokens_total", "counter", "Tokens guessed by the draft model", now.drafted as f64);
+        one("spec_decode_num_accepted_tokens_total", "counter", "Those that were right", now.accepted as f64);
         one("n_tokens_max", "gauge", "Tokens of the longest text, with its prompt", now.longest as f64);
         let read = rate(now.read - before.read, now.reading - before.reading);
         one("prompt_tokens_seconds", "gauge", "Prompt tokens per second since the last time", read);
@@ -95,8 +101,8 @@ mod tests {
         };
         // A prompt of 10 tokens beside two texts that write, and then only those.
         let events = [(3, Event::Start { cached: 4 }), (1, Event::Token(0)), (2, Event::Token(0)), (3, Event::Token(0))];
-        metrics.add(Pass { read: 10, writing: 2, busy: 3, longest: 14 }, second, &events);
-        metrics.add(Pass { read: 0, writing: 2, busy: 2, longest: 9 }, second, &[(1, Event::Token(0)), (2, Event::End)]);
+        metrics.add(Pass { read: 10, writing: 2, busy: 3, longest: 14, ..Pass::default() }, second, &events);
+        metrics.add(Pass { read: 0, writing: 2, busy: 2, longest: 9, ..Pass::default() }, second, &[(1, Event::Token(0)), (2, Event::End)]);
         // One without anything to run.
         metrics.add(Pass::default(), second, &[]);
         let text = metrics.text(2, 5);
@@ -108,7 +114,7 @@ mod tests {
         ] {
             assert_eq!(of(&text, name), want, "{name}");
         }
-        metrics.add(Pass { read: 6, writing: 0, busy: 1, longest: 6 }, second * 2, &[]);
+        metrics.add(Pass { read: 6, writing: 0, busy: 1, longest: 6, ..Pass::default() }, second * 2, &[]);
         let text = metrics.text(0, 0);
         assert_eq!((of(&text, "prompt_tokens_seconds"), of(&text, "predicted_tokens_seconds")), (3.0, 0.0));
         assert_eq!((of(&text, "prompt_tokens_total"), of(&text, "n_tokens_max")), (16.0, 14.0));

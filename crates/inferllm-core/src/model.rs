@@ -955,21 +955,56 @@ impl Session {
     pub fn truncate(&mut self, len: usize) -> usize {
         let len = self.reachable(len);
         if len < self.len() {
-            self.points.retain(|p| p.len <= len);
-            match self.points.last() {
-                Some(point) if len > 0 => {
-                    self.deltas.clone_from(&point.deltas);
-                    self.mambas.clone_from(&point.mambas);
-                }
-                _ => {
-                    self.deltas.fill(DeltaState::default());
-                    self.mambas.fill(MambaState::default());
-                }
+            self.back_to(len);
+        }
+        len
+    }
+    /// [`Session::truncate`] after a [`Model::forward`] that did not get to its end, when some layers may have read
+    /// the tokens and others not. `len` is not more than there were before it.
+    pub(crate) fn undo(&mut self, len: usize) -> usize {
+        let len = match self.can_rewind() {
+            true => len,
+            // A state half read is of no use.
+            false => self.points.iter().map(|p| p.len).rfind(|&at| at <= len).unwrap_or(0),
+        };
+        self.back_to(len);
+        len
+    }
+    /// To a position that has a point, if the model needs them.
+    fn back_to(&mut self, len: usize) {
+        self.points.retain(|p| p.len <= len);
+        match self.points.last() {
+            Some(point) if len > 0 => {
+                self.deltas.clone_from(&point.deltas);
+                self.mambas.clone_from(&point.mambas);
+            }
+            _ => {
+                self.deltas.fill(DeltaState::default());
+                self.mambas.fill(MambaState::default());
             }
         }
         self.caches.iter_mut().for_each(|c| c.truncate(len));
         self.pos = len;
-        len
+    }
+    /// A copy on other devices, by the number of the layer, without the room for more positions.
+    pub(crate) fn to_devices<'d>(&self, device: impl Fn(usize) -> &'d Device) -> Session {
+        let caches = self.caches.iter().enumerate().map(|(i, c)| c.to_device(device(i))).collect();
+        let mut new = Session { caches, places: HashMap::new(), ..self.clone() };
+        new.states().for_each(|(i, t)| *t = t.to_device(device(i)));
+        new
+    }
+    /// What such a copy takes.
+    pub(crate) fn bytes(&self) -> usize {
+        let states: usize = self.clone().states().map(|(_, t)| t.dtype().bytes(t.len())).sum();
+        states + self.caches.iter().map(KvCache::bytes).sum::<usize>()
+    }
+    /// The tensors of the layers with linear attention or Mamba, now and at each point, with the number of the layer.
+    fn states(&mut self) -> impl Iterator<Item = (usize, &mut Tensor)> {
+        let points = self.points.iter_mut().map(|p| (&mut p.deltas, &mut p.mambas));
+        points.chain([(&mut self.deltas, &mut self.mambas)]).flat_map(|(deltas, mambas)| {
+            let deltas = deltas.iter_mut().enumerate().flat_map(|(i, s)| s.tensors().map(move |t| (i, t)));
+            deltas.chain(mambas.iter_mut().enumerate().flat_map(|(i, s)| s.tensors().map(move |t| (i, t))))
+        })
     }
 }
 
@@ -1408,6 +1443,11 @@ impl Model {
         self.embd.shape()[0]
     }
 
+    /// Brings back a session that was on the host.
+    pub(crate) fn take_in(&self, session: &Session) -> Session {
+        session.to_devices(|i| self.layers.get(i).map_or(self.norm.device(), Layer::device))
+    }
+
     /// An empty sequence. `cache` is the type keys and values are stored in.
     pub fn session(&self, cache: Option<DType>) -> Session {
         let c = cache.map_or_else(KvCache::new, KvCache::with_dtype);
@@ -1445,22 +1485,6 @@ impl Model {
         let last = parts.map(|(i, part)| self.last(self.embed(part), None, s, end, i + 1 == count)).last();
         let last = last.flatten().expect("no tokens to run");
         self.head(&last).reshape(&[self.vocabulary()])
-    }
-
-    /// Runs `tokens` after the ones already in `s` and returns the logits `[tokens.len(), vocab]`
-    /// after every token (for speculative decoding verification).
-    pub fn forward_all(&self, tokens: &[u32], s: &mut Session) -> Tensor {
-        assert!(!tokens.is_empty(), "no tokens to run");
-        let end = s.len() + tokens.len();
-        let mut out = Vec::new();
-        for part in tokens.chunks(BATCH) {
-            let wanted: Vec<u32> = (0..part.len() as u32).collect();
-            let x = self
-                .layers(self.embed(part), None, &mut [(part.len(), s)], end, None, &wanted)
-                .expect("wanted rows");
-            out.push(self.head(&x));
-        }
-        joined(out, 0)
     }
 
     /// Runs the tokens of several sequences at once, each after the ones already in its cache, and

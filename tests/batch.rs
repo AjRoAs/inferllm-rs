@@ -151,6 +151,49 @@ fn a_known_beginning_is_not_read_again() {
     check(&all[&id], &more, more.len() - 1);
 }
 
+/// A conversation that loses its slot goes on from where it was, if there is room for it on the host.
+#[test]
+fn what_loses_its_slot_waits_on_the_host() {
+    let (model, tokenizer) = open("parked");
+    for cache in [None, Some(DType::F16)] {
+        let mut session = model.session(cache);
+        forja::no_grad(|| model.forward(&tokens(10, 1), &mut session));
+        let position = session.caches().iter().map(|c| c.bytes()).sum::<usize>() / 10;
+        let run = |shelf: usize| {
+            let mut batch = Batch::new(&model, &tokenizer, 1, 4096, cache).park(shelf);
+            let mut all = All::new();
+            let mut ask = |prompt: &[u32]| {
+                let id = batch.submit(Request { ignore_end: true, ..greedy(prompt.to_vec(), 20) }).unwrap();
+                finish(&mut batch, &mut all);
+                let got = all.remove(&id).unwrap();
+                let session = &mut model.session(cache);
+                let (mut next, mut want) = (prompt.to_vec(), Vec::new());
+                for _ in 0..20 {
+                    let logits = forja::no_grad(|| model.forward(&next, session)).to_vec();
+                    want.push(Sampler::greedy().sample(&logits));
+                    next = want[want.len() - 1..].to_vec();
+                }
+                assert_eq!(got.tokens, want, "{} tokens, {cache:?}, {shelf} bytes", prompt.len());
+                got
+            };
+            let long = tokens(700, 5);
+            let first = ask(&long);
+            // The title of the conversation, which starts alike, and the next turn, twice.
+            let title = [&long[..20], &tokens(30, 6)].concat();
+            let more = [&long[..], &first.tokens, &tokens(9, 7)].concat();
+            let more = [title.clone(), more.clone(), title, [&more[..], &tokens(5, 8)].concat()].map(|p| ask(&p).cached);
+            // Back to the middle of what waits.
+            let other = ask(&tokens(40, 9)).cached;
+            let back = ask(&[&long[..300], &tokens(8, 10)].concat()).cached;
+            (more, other, back)
+        };
+        assert_eq!(run(usize::MAX), ([20, 719, 49, 729], 0, 300));
+        // Only the title fits, which starts like the last one, and nothing.
+        assert_eq!(run(100 * position), ([20, 20, 49, 20], 0, 20));
+        assert_eq!(run(0), ([20, 20, 20, 20], 0, 0));
+    }
+}
+
 /// Nobody stops writing while a long prompt is read.
 #[test]
 fn a_long_prompt_leaves_room_for_the_others() {
@@ -302,6 +345,31 @@ fn a_state_goes_back_to_where_it_was_kept() {
             session.keep(Some(i + 1));
         }
         assert_eq!([12, 11, 6, 5, 1].map(|n| session.reachable(n)), [12, 11, 6, 1, 1]);
+    }
+}
+
+/// The same with a state that goes back only to some positions, which wait too.
+#[test]
+fn a_linear_state_waits_on_the_host() {
+    for name in LINEAR {
+        let (model, tokenizer) = linear(name);
+        let ask = |batch: &mut Batch, prompt: &[u32], mark| {
+            let mut all = All::new();
+            let id = batch.submit(Request { ignore_end: true, mark: Some(mark), ..greedy(prompt.to_vec(), 8) }).unwrap();
+            finish(batch, &mut all);
+            all.remove(&id).unwrap()
+        };
+        let (long, other) = (small_tokens(&model, 100, 1), small_tokens(&model, 40, 2));
+        let next = [&long[..93], &small_tokens(&model, 60, 3)].concat();
+        let [stays, waits] = [(2, 0), (1, usize::MAX)].map(|(slots, shelf)| {
+            let mut batch = Batch::new(&model, &tokenizer, slots, 4096, None).park(shelf);
+            [(&long, 90), (&other, 30), (&next, 140), (&other, 30)].map(|(p, mark)| {
+                let got = ask(&mut batch, p, mark);
+                (got.cached, got.tokens)
+            })
+        });
+        assert_eq!(waits, stays, "{name}");
+        assert_eq!(waits.map(|(cached, _)| cached), [0, 0, 90, 30], "{name}");
     }
 }
 

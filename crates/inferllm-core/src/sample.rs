@@ -339,12 +339,6 @@ impl Sampler {
         Ok(())
     }
 
-    /// Whether the token depends on more than the logits and the generated text: on chance beyond the last draw,
-    /// on the tokens before or on the prompt.
-    pub fn remembers(&self) -> bool {
-        self.mirostat != 0 || self.xtc_probability > 0.0 || self.dry.active()
-    }
-
     /// Whether only the best token is left at the end.
     pub(crate) fn is_greedy(&self) -> bool {
         let heated = self.mirostat != 0 || self.chain.contains(&"temperature");

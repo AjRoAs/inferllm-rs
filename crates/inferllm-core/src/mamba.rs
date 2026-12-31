@@ -39,6 +39,12 @@ pub(crate) struct MambaState {
     before: Option<(Tensor, Tensor)>,
 }
 
+impl MambaState {
+    pub fn tensors(&mut self) -> impl Iterator<Item = &mut Tensor> {
+        self.before.iter_mut().flat_map(|(a, b)| [a, b])
+    }
+}
+
 impl MambaLayer {
     pub fn load(w: &Weights, i: usize, c: &MambaShape) -> Result<MambaLayer> {
         let linear = |s: &str| Linear::load(w, i, s);

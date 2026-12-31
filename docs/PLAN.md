@@ -94,11 +94,9 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 
 | Falta | Lo tienen | Notas |
 |---|---|---|
-| Draft en `serve` (hoy solo en `generate`) | llama.cpp, vLLM | Con el lote continuo; la fase 8 añade los demás métodos |
 | Estados recurrentes: punto de control también al acabar el sistema y las herramientas | | Los que hay están al final del último mensaje y cada 4096 tokens: otra conversación con el mismo sistema lo relee si es más corto. `/completion` solo tiene los de cada 4096 |
 | Argumentos de una llamada según se escriben | llama.cpp, vLLM | Hoy cada llamada sale entera al final. Y una marca citada como texto detiene el stream hasta el final: solo debería contar si el modelo generó su token especial (bloomery) |
-| Aparcar en RAM la conversación desalojada | llama.cpp (`--cache-ram`, 8 GiB por defecto), RustingStrata, bloomery | Hoy se pierde: basta la petición de título de un agente para releer el chat largo |
-| Sin memoria, que falle solo la petición que no cabe | bloomery | Antes, vaciar los huecos libres. Hoy `recover` borra todas las cachés |
+| Empezar a escribir sin la caché dos veces en memoria | | Al acabar de leer, las claves y valores pasan enteros de la caché propia al sitio común. Un texto que cabe justo falla ahí; capa a capa bastaría con una de más |
 | [Guardar y recuperar huecos en disco](#huecos-en-disco) | llama.cpp, Strata, inferrax | El archivo es entrada no fiable: versión, huella del modelo y tamaños comprobados |
 | Reutilizar un trozo del medio del prompt | llama.cpp (`n_cache_reuse`) | No sirve con estados recurrentes |
 | `t_max_predict_ms`, `n_indent`, `post_sampling_probs`, `grammar_lazy`, `echo`, `suffix` | llama.cpp | Hoy son un error |
@@ -162,7 +160,7 @@ Sobre GPTQ y AWQ, fundir es un error; sin fundir, sí se puede.
 
 Por orden: MTP (pesos que el modelo ya trae y hoy se descartan), n-gramas (sin otro modelo), EAGLE-3, DFlash, DSpark y LiLiCorr. Los tres últimos necesitan su propia arquitectura de draft. Con estados recurrentes hace falta poder volver atrás: guardar una copia del estado antes de cada propuesta, con los mismos [puntos de control](#volver-atrás-con-estados-recurrentes) de la fase 4.
 
-- **Antes que nada, un test con un prompt largo.** Se puede hacer ya: el de hoy usa prompts de pocas letras y 32 tokens como máximo. Tiene que cruzar el lote de 512. En inferrax, un usuario midió 2 aciertos de 32 con draft y 19 de 24 sin él, con unos 22.700 tokens ([issue 44](https://github.com/erfanzar/inferrax/issues/44)).
+- **Hecho en `serve` y `generate`:** modelo borrador dentro del lote continuo, con cualquier muestreo y gramática. Probado con prompts de hasta 1290 tokens. Falta medirlo con modelos reales. En inferrax, un usuario midió 2 aciertos de 32 con draft y 19 de 24 sin él, con unos 22.700 tokens ([issue 44](https://github.com/erfanzar/inferrax/issues/44)).
 - **Cuántos tokens proponer:** los que den más tokens esperados por milisegundo, con el tiempo medido de cada tamaño de paso y la aceptación de cada posición. Cero es una respuesta válida. Hoy el número es fijo. vLLM reparte ese presupuesto entre todas las peticiones, y ExLlamaV3 corrige la confianza del draft con la aceptación observada.
 - **El mismo texto hay que comprobarlo por backend y por número de filas.** Verificar varias filas a la vez puede usar otro kernel y redondear distinto: Strata lo ha visto cambiar según la tarjeta.
 - **Lo que ya falló a otros:** n-gramas en CPU, 1,19 aceptados por paso cuando hacían falta 1,39 (bloomery); dos propuestas fijas, más lentas que ninguna en RustingStrata y que parar por probabilidad en bloomery; un draft que quita sitio a los expertos.

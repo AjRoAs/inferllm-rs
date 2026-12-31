@@ -30,6 +30,7 @@ pub fn greedy(prompt: Vec<u32>, max: usize) -> Request {
     Request { prompt, max, sampler: Sampler::greedy(), ignore_end: false, grammar: None, strengths: None, mark: None }
 }
 
+#[allow(dead_code)]
 pub fn alone(model: &Model, tokenizer: &Tokenizer, prompt: &[u32], max: usize, mut s: Sampler) -> Vec<u32> {
     generate(model, &mut model.session(None), tokenizer, &mut s, prompt, max, |_| {})
 }
