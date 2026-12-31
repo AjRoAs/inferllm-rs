@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>inferllm-rs: language models on your machine, in Rust</title>
+<meta name="description" content="Runs GGUF and Hugging Face models on CPU and GPU, with a server compatible with OpenAI, Anthropic and llama.cpp. Written in Rust.">
+<meta name="theme-color" content="#141414">
+<link rel="icon" type="image/svg+xml" href="../img/icon.svg">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<header class="hero"><div class="in">
+  <nav class="bar" aria-label="Main">
+    <a class="brand" href="./"><img src="../img/logo.svg" width="860" height="256" alt="inferllm-rs"></a>
+    <a href="#server">Server</a>
+    <a href="#faithful">Accuracy</a>
+    <a href="#speed">Speed</a>
+    <a href="#limits">Limits</a>
+    <a class="lang" href="../" lang="es" hreflang="es">Español</a>
+  </nav>
+  <h1>Ask for data. Get data.</h1>
+  <p class="lead">inferllm-rs runs language models on your machine, from GGUF files or Hugging Face directories. Give it a JSON schema and the model can only write something that fits it.</p>
+  <p class="ask">Order: Marta needs 12 steel hinges by tomorrow without fail. Extract the data.</p>
+  <div class="cast">
+    <div class="loose">
+      <h2>Without a schema</h2>
+      <p>I'm sorry, but I don't have any specific data about Marta's needs or requirements. I can only provide general information or data about the world. If you have any other questions or need assistance with something else, feel free to ask!</p>
+    </div>
+    <div class="mould">
+      <h2>With <code>--json-schema</code></h2>
+<pre tabindex="0">{ "name": "Marta",
+  "material": "steel",
+  "quantity": 12,
+  "urgent": true }</pre>
+    </div>
+  </div>
+  <p class="note">Real answers from the same model, Qwen2.5-0.5B-Instruct in <code>Q8_0</code>, at temperature 0. Only the line breaks of the second one were changed. The schema guarantees the shape, not that the data is true.</p>
+</div></header>
+
+<main>
+<section class="in two">
+  <div>
+    <h2>How it was asked</h2>
+    <p class="lead">The schema goes in the command. GBNF grammars work too, and the server takes the same in each request.</p>
+    <p class="note">Run on a laptop NVIDIA RTX 5070, through CUDA.</p>
+  </div>
+<pre tabindex="0"><b>S='{"type": "object",
+    "properties": {
+      "name":     {"type": "string"},
+      "material": {"enum": ["iron", "steel", "copper"]},
+      "quantity": {"type": "integer"},
+      "urgent":   {"type": "boolean"}},
+    "required": ["name", "material", "quantity", "urgent"]}'
+
+inferllm-rs chat -m Qwen2.5-0.5B-Instruct-Q8_0.gguf \
+  --device cuda:0 --json-schema "$S" \
+  -p "Order: Marta needs 12 steel hinges by tomorrow without fail. Extract the data."</b>
+
+{ "name": "Marta", "material": "steel", "quantity": 12, "urgent": true }</pre>
+</section>
+
+<section class="in" id="server">
+  <div class="two">
+    <div>
+      <h2>Change the address, not your program</h2>
+      <p class="lead">The server speaks the APIs your clients already use, whole or streamed.</p>
+    </div>
+<pre tabindex="0"><b>inferllm-rs serve -m Qwen2.5-0.5B-Instruct-Q8_0.gguf \
+  --device cuda:0 --parallel 4 -c 4096 --port 8097
+
+curl http://127.0.0.1:8097/v1/chat/completions -d '{
+  "messages": [{"role": "user",
+    "content": "Capital of France? One word."}],
+  "temperature": 0}'</b>
+
+{"object":"chat.completion", …
+ "message":{"role":"assistant","content":"Paris"}, …
+ "finish_reason":"stop"}</pre>
+  </div>
+  <dl class="facts">
+    <div><dt>OpenAI</dt><dd><code>/v1/chat/completions</code>, <code>/v1/completions</code> and <code>/v1/responses</code>, with tools, <code>logprobs</code> and structured output. Responses is tested with the official Python client.</dd></div>
+    <div><dt>Anthropic</dt><dd><code>/v1/messages</code>, with tools, reasoning and JSON schemas. Also tested with its official Python client.</dd></div>
+    <div><dt>llama.cpp</dt><dd><code>llama-server</code> routes such as <code>/completion</code>, <code>/infill</code> and <code>/slots</code>. On the command line, <code>llama-server -m m.gguf -ngl 99</code> becomes <code>inferllm-rs server -m m.gguf -ngl 99</code>.</dd></div>
+  </dl>
+</section>
+
+<section class="in two">
+  <div>
+    <h2>Or chat from the browser</h2>
+    <p class="lead">The page comes inside the program and loads nothing from the internet to chat. Its interface is in Spanish.</p>
+    <p>With <code>--models-dir</code> it also switches models, searches for others on Hugging Face and gives you an idea of which quantizations fit your card.</p>
+  </div>
+  <img class="shot" src="../img/en-chat.webp" width="1600" height="1120" loading="lazy" alt="The inferllm web page, with its interface in Spanish: the model answers in English with a Python function that adds the numbers in a list">
+</section>
+
+<section class="in" id="faithful">
+  <h2>Checked against the originals</h2>
+  <p class="lead">The texts, always choosing the most likely token, are compared with those of llama.cpp and transformers.</p>
+  <div class="scroll" tabindex="0" role="region" aria-label="Table of comparisons">
+  <table>
+    <thead><tr><th scope="col">What is compared</th><th scope="col">With</th><th scope="col" class="num">Identical</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Texts from 3 models in <code>f32</code>, 128 tokens, on CPU</th><td>llama.cpp, <code>f32</code> cache, no flash attention</td><td class="num"><strong>36 of 36</strong></td></tr>
+      <tr><th scope="row">The same models in <code>Q8_0</code></th><td>llama.cpp, same settings</td><td class="num"><strong>14 of 36</strong></td></tr>
+      <tr><th scope="row">Texts from 10 Hugging Face models: unquantized, GPTQ, AWQ and bitsandbytes; 64 tokens, on CUDA</th><td>transformers 5.27, in <code>f32</code></td><td class="num"><strong>120 of 120</strong></td></tr>
+      <tr><th scope="row">Tokenization of 65 texts in 9 models</th><td>llama-tokenize</td><td class="num"><strong>585 of 585</strong></td></tr>
+      <tr><th scope="row">Conversations passed through chat templates</th><td>transformers 5.27</td><td class="num"><strong>1122 of 1128</strong></td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="note">In <code>Q8_0</code>, the 22 texts that differ part at a tie: the two candidates are 0.002 to 0.21 apart, in a range of 22 to 40. For the templates, 917 give the same text and 205 are conversations that both reject. Measured in December 2026.</p>
+</section>
+
+<section class="in races" id="speed">
+  <h2>Speed: where it wins and where it does not</h2>
+  <p class="lead">Tokens per second, divided by those of llama.cpp on the same RTX 5060 Ti, through CUDA. The vertical line is llama.cpp; further right is faster.</p>
+  <h3>Generating, one text</h3>
+  <ul class="race">
+    <li><span>Qwen3-0.6B <code>Q8_0</code></span><i style="--r:1.08"></i><b>1.08</b></li>
+    <li><span>Qwen3-4B <code>Q4_K_M</code></span><i style="--r:1.03"></i><b>1.03</b></li>
+    <li><span>Qwen3-8B <code>Q8_0</code></span><i style="--r:1.01"></i><b>1.01</b></li>
+  </ul>
+  <h3>Generating, 16 texts at once</h3>
+  <ul class="race">
+    <li><span>Qwen3-0.6B <code>Q8_0</code></span><i style="--r:1.34"></i><b>1.34</b></li>
+    <li><span>Qwen3-4B <code>Q4_K_M</code></span><i style="--r:1.03"></i><b>1.03</b></li>
+    <li><span>Qwen3-8B <code>Q8_0</code></span><i style="--r:1"></i><b>1.00</b></li>
+  </ul>
+  <h3>Reading a 512-token prompt</h3>
+  <ul class="race">
+    <li><span>Qwen3-0.6B <code>Q8_0</code></span><i style="--r:.95"></i><b>0.95</b></li>
+    <li><span>Qwen3-4B <code>Q4_K_M</code></span><i style="--r:.66"></i><b>0.66</b></li>
+    <li><span>Qwen3-8B <code>Q8_0</code></span><i style="--r:.65"></i><b>0.65</b></li>
+  </ul>
+  <p class="note">Measured on 25 and 26 December 2026, with <code>f16</code> cache, 128 tokens per text and alternating rounds, without the server. On the 24th, before the latest improvements, with the server through Vulkan on the same card, and other programs keeping the machine busy, Qwen3-0.6B ran at 0.30 to 0.60 times <code>llama-server</code>.</p>
+</section>
+
+<section class="in two">
+  <div>
+    <h2>It translates documents too</h2>
+    <p class="lead"><code>translate</code> works offline and keeps lines, lists and code blocks. It leaves links, email addresses and file names alone.</p>
+    <p>You can fix the translation of your own terms with a glossary, and it warns you if a number goes missing. It uses OPUS-MT, Index-Translate, Hy-MT2 or MADLAD-400, for speed, quality or less common languages.</p>
+  </div>
+<pre tabindex="0"><b>inferllm-rs translate --from es --to en \
+  -i carta.txt -o letter.txt
+
+inferllm-rs translate -f es -t en \
+  --glossary red=grid -i informe.md</b></pre>
+</section>
+
+<section class="in">
+  <h2>What else it does</h2>
+  <dl class="facts">
+    <div><dt>Splits a model that does not fit</dt><dd>With <code>--device cuda:0+cpu</code>, a Qwen3-8B of 32.8 GB in <code>f32</code> ran with a 16 GB card and gave the same 64 tokens as on CPU alone.</dd></div>
+    <div><dt>Quantizes</dt><dd>To the GGUF formats, with an importance matrix, and calibrates GPTQ and AWQ. In the 12 formats compared with the same matrix, the tensors are identical to those of <code>llama-quantize</code>.</dd></div>
+    <div><dt>Serves several texts</dt><dd>They come and go between steps, and reuse what was already read. A long prompt does not stop the others.</dd></div>
+    <div><dt>Uses LoRA adapters</dt><dd>In GGUF or from PEFT, also on quantized weights. On the server, each request can choose which ones and how strong.</dd></div>
+    <div><dt>Reads many families</dt><dd>LLaMA, Mistral, Ministral 3, Qwen2, Qwen3, Qwen3.5, Gemma 1 to 3, Hy-MT2, Mixtral, Mamba and Dory 2.0.</dd></div>
+    <div><dt>Does not trust the files</dt><dd>The chat template comes inside the model, so it runs in an interpreter of its own, with no access to the outside and on a budget. Some 60 hostile templates put it to the test.</dd></div>
+  </dl>
+</section>
+
+<section class="in" id="limits">
+  <h2>What it does not do</h2>
+  <dl class="facts">
+    <div><dt>Text only</dt><dd>No images or sound, even if the model takes them. No embeddings or reranking either.</dd></div>
+    <div><dt>Mixture of experts, in part</dt><dd>Mixtral, Qwen2-MoE and Qwen3-MoE have only been checked with small models.</dd></div>
+    <div><dt>No HTTPS</dt><dd>The server listens on your machine. To open it to others, set a key and put a proxy that encrypts in front.</dd></div>
+  </dl>
+  <p class="note">What is not supported gives an error, not bad text.</p>
+</section>
+
+<section class="base"><div class="in">
+  <h2>Built on forja-rs</h2>
+  <p class="lead">Tensors, quantized weights and access to CPU and GPU come from <a href="https://github.com/AjRoAs/forja-rs">forja-rs</a>, an open-source Rust library under the MIT licence. Only what is specific to a language model lives here.</p>
+</div></section>
+</main>
+
+<footer><div class="in">
+  <p class="by">Made by <a href="https://github.com/AjRoAs"><strong>Alberto Rojas Astorga</strong></a>.</p>
+  <p>The source of inferllm-rs is not public; that of <a href="https://github.com/AjRoAs/forja-rs">forja-rs</a> is. Independent of llama.cpp, OpenAI, Anthropic and Hugging Face.</p>
+</div></footer>
+</body>
+</html>
