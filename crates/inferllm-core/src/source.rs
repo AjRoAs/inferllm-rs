@@ -362,7 +362,12 @@ impl Source {
         };
         if let Some(g) = weights.gguf() {
             shared(&weights)?;
-            let metadata = g.metadata.clone();
+            let mut metadata = g.metadata.clone();
+            // llama.cpp's converter says that StableLM goes in parallel whenever `config.json` does not say it, and looks at
+            // the second norm, which only those in series have.
+            if weights.contains("blk.0.ffn_norm.weight") {
+                metadata.entry("stablelm.use_parallel_residual".into()).and_modify(|v| *v = Value::Bool(false));
+            }
             return Ok(Source {
                 weights,
                 metadata,

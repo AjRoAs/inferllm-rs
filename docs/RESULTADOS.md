@@ -603,6 +603,30 @@ Velocidad con Qwen2.5-0.5B-Instruct `Q8_0`, alternando los dos programas, en tok
 
 Las diferencias son menores que las que hay entre dos rondas del mismo programa.
 
+## Modelos publicados de las arquitecturas nuevas
+
+1 de enero de 2027, en CPU. Dos prompts («The capital of France is» y el principio de una función de Python), 24 tokens en greedy, contra llama.cpp.
+
+| Modelo | Textos iguales | Diferencia |
+|---|---|---|
+| ERNIE 4.5 0.3B `Q8_0` | 2 de 2 | |
+| OLMo 2 1B Instruct `Q4_K_M` | 2 de 2 | |
+| Granite 4.0 350M `Q8_0` | 2 de 2 | |
+| StableLM 2 1.6B Chat `Q4_K_M` | 1 de 2 | Dos candidatos a 0,5; con los pesos en `f32` se elige el de llama.cpp |
+| Pythia 160M `Q8_0` | 0 de 2 | En el segundo, los dos primeros candidatos están a 0,007. Con los pesos originales, 2 de 2 iguales a transformers |
+
+- **Dos fallos corregidos:** Granite 4.0 escribe las cabezas de claves de cada capa en una lista, y aquí se tomaba otro número y el programa caía. Los GGUF de StableLM 2 dicen que van en paralelo y no es así: no se abrían.
+- **Redondeo en CPU,** diferencia de log-probabilidad con los mismos pesos en `f32`, de los 10 primeros candidatos en 53 posiciones:
+
+| Modelo `Q4_K_M` | inferllm-rs: media y p99 | llama.cpp: media y p99 |
+|---|---|---|
+| StableLM 2 1.6B | 0,135 y 0,54 | 0,139 y 0,57 |
+| OLMo 2 1B | 0,108 y 0,44 | 0,110 y 0,48 |
+| Falcon3 1B | 0,109 y 0,42 | 0,110 y 0,38 |
+| SmolLM2 135M | 0,109 y 0,39 | 0,112 y 0,45 |
+
+Sin probar: un modelo publicado de las otras 12, y los de contexto largo.
+
 ## Dory 2.0 (`dory2`)
 
 30 de diciembre de 2026. NVIDIA-Nemotron-Labs-Dory2.0-4B en BF16, contra el pull request 32766 de llama.cpp (commit 9873889, CPU), que es la única referencia que lee este archivo.

@@ -278,8 +278,12 @@ impl Keys<'_> {
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.all.get(&format!("{}.{key}", self.arch.name))
     }
+    /// A number, which some files write once for each layer.
     pub fn num(&self, key: &str) -> Option<f64> {
-        self.get(key).and_then(Value::as_f64)
+        match self.get(key)? {
+            Value::Array(all) => all.first().filter(|first| all.iter().all(|v| v == *first))?.as_f64(),
+            one => one.as_f64(),
+        }
     }
     pub fn int(&self, key: &str) -> Result<usize> {
         let v = self.num(key).map(|v| v as usize);

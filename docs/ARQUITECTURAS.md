@@ -186,7 +186,7 @@ En **negrita**, las que ya funcionan.
 | Voz | Fase 9 del plan | 8 | `cohere_asr_v2`, `kokoro`, `moshi`, `pockettts`, `qwen3tts`, `tiny-voca`, `wavtokenizer-dec`, `zonos3` |
 | No aplica | Torre de imagen; nombre sin grafo | 2 | `clip`, `gptj` |
 
-De las que ya funcionan, las 17 añadidas el 1-1-2027 (`granite`, `smollm3`, `ernie4_5`, `seed_oss`, `arcee`, `phi3`, `glm4`, `exaone4`, `olmo`, `olmo2`, `command-r`, `cohere2`, `phi2`, `stablelm`, `gptneox`, `starcoder2` y `nemotron`) están en nivel `pequeño`: ningún modelo publicado se ha probado, y uno con un `pre` que no esté en la fase 2 no se abre.
+De las que ya funcionan, las 17 añadidas el 1-1-2027 (`granite`, `smollm3`, `ernie4_5`, `seed_oss`, `arcee`, `phi3`, `glm4`, `exaone4`, `olmo`, `olmo2`, `command-r`, `cohere2`, `phi2`, `stablelm`, `gptneox`, `starcoder2` y `nemotron`) están en nivel `pequeño`, salvo `ernie4_5`, `olmo2`, `granite`, `stablelm` y `gptneox`, que tienen [un modelo publicado comparado](RESULTADOS.md#modelos-publicados-de-las-arquitecturas-nuevas). Uno con un `pre` que no esté en la fase 2 no se abre.
 
 - **Comprobado:** logits de transformers en `f64` (a menos de 1e-4), con caché, en varios trozos, varios textos a la vez, y también con el GGUF que escribe el convertidor de llama.cpp de esos mismos pesos (a 1,6e-5 o menos).
 - **`internlm2`, `exaone`, `orion` y `xverse`** saldrían con las piezas de hoy, pero transformers 5.27 no tiene su clase y no hay con qué compararlas.

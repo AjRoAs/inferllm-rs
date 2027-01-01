@@ -23,11 +23,11 @@ A 1 de enero de 2027. La columna de llama.cpp sale de leer sus fuentes (las de l
 | Phi | 🟡 Phi 2, Phi 3 (hasta 4K o 16K) | | Phi 3 de 128K, Phi MoE |
 | Cohere | 🟡 Command R, Command R7B (`cohere2`) | `cohere2moe` | |
 | AllenAI | ✅ OLMo 2 · 🟡 OLMo, OLMo 3 | OLMoE | |
-| IBM Granite | 🟡 Granite 3 y 4 densos | Granite MoE, Granite 4 híbrido | Granite Switch y SWA |
+| IBM Granite | ✅ Granite 4 denso · 🟡 Granite 3 | Granite MoE, Granite 4 híbrido | Granite Switch y SWA |
 | Baidu ERNIE 4.5 | ✅ denso | con expertos | |
 | NVIDIA | ✅ Dory 2.0 (llama.cpp, en un pull request) · 🟡 Nemotron | | Nemotron-H |
 | LG EXAONE | 🟡 EXAONE 4 | | EXAONE 3, MoE |
-| Stability y EleutherAI | ✅ Pythia (`gptneox`) · 🟡 StableLM 2 | | |
+| Stability y EleutherAI | ✅ Pythia (`gptneox`), StableLM 2 | | |
 | Código | 🟡 StarCoder 2 | | StarCoder 1, CodeShell, Refact |
 | Otras densas | 🟡 SmolLM 3, Seed-OSS, Arcee, Hunyuan (Hy-MT2) | | InternLM 2, Baichuan, Bloom, MPT, Orion... |
 | Otros expertos | | dots.llm1 | MiniMax, Kimi, Grok, DBRX, Hunyuan MoE... |

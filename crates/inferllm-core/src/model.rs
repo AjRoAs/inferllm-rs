@@ -282,6 +282,11 @@ impl Config {
                 "rope.scaling.attn_factor and yarn_truncate = false are not supported".into(),
             ));
         }
+        for key in ["attention.head_count", "attention.head_count_kv", "attention.key_length"] {
+            if k.get(key).is_some() && num(key).is_none() {
+                return Err(Error::Format(format!("{}.{key} is not the same in all the layers", k.arch.name)));
+            }
+        }
         let guessing = num("nextn_predict_layers").map_or(0, |n| n as usize);
         let (embd, heads, layers) = (
             int("embedding_length")?,
@@ -2674,6 +2679,38 @@ mod tests {
                 assert!(got == run(&model, &mut |_| ()), "what it read before changes the logits");
             }
             assert!(split(each - 1, each).copies.is_empty(), "no room for one");
+        }
+    }
+
+    /// Some files write the heads of each layer: Granite 4.0, for one.
+    #[test]
+    fn heads_of_each_layer() {
+        let dir = format!("{}/../../tests/data/small-granite", env!("CARGO_MANIFEST_DIR"));
+        let setup = forja::Setup::from_args(&mut vec!["--device=cpu".to_string()]).unwrap();
+        let mut all = Source::open(dir, &setup).unwrap().metadata;
+        let one = super::Config::from_metadata(&all).unwrap();
+        assert!(one.kv_heads != one.heads);
+        let heads = |n: usize| super::Value::U32(n as u32);
+        all.insert("granite.attention.head_count_kv".into(), super::Value::Array(vec![heads(one.kv_heads); one.layers]));
+        assert_eq!(super::Config::from_metadata(&all).unwrap().kv_heads, one.kv_heads);
+        all.insert("granite.attention.head_count_kv".into(), super::Value::Array(vec![heads(1), heads(2)]));
+        assert!(super::Config::from_metadata(&all).unwrap_err().to_string().contains("head_count_kv is not the same"));
+    }
+
+    /// The published GGUF of StableLM 2 say that it goes in parallel, and it does not.
+    #[test]
+    fn stablelm_in_series() {
+        let setup = forja::Setup::from_args(&mut vec!["--device=cpu".to_string()]).unwrap();
+        for (name, flow) in [("small-stablelm", super::Flow::Serial), ("small-stablelm-parallel", super::Flow::Parallel)] {
+            let dir = format!("{}/../../tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
+            let mut source = Source::open(dir, &setup).unwrap();
+            source.metadata.insert("stablelm.use_parallel_residual".into(), super::Value::Bool(true));
+            let file = std::env::temp_dir().join(format!("{name}-{}.gguf", std::process::id()));
+            source.save(&file).unwrap();
+            let source = Source::open(&file, &setup).unwrap();
+            assert_eq!(source.config().unwrap().flow, flow, "{name}");
+            drop((source.load().unwrap(), source));
+            std::fs::remove_file(&file).unwrap();
         }
     }
 
