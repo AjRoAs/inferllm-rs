@@ -18,11 +18,11 @@ const RUN: &[&str] =
     &["generate", "chat", "serve", "margin", "logprobs", "bench", "perplexity", "imatrix", "gptq", "awq"];
 /// Not `gptq` and `awq`, which copy the tensors that they do not quantize from the files.
 const ADAPT: &[&str] =
-    &["generate", "chat", "serve", "embed", "rerank", "margin", "logprobs", "bench", "perplexity", "imatrix", "convert"];
+    &["generate", "chat", "serve", "embed", "rerank", "classify", "margin", "logprobs", "bench", "perplexity", "imatrix", "convert"];
 /// Those that take a GGUF file, which is what `-hf` downloads.
 const HUB: &[&str] = &[
     "generate", "chat", "serve", "margin", "logprobs", "bench", "perplexity", "imatrix", "convert", "tokenize", "template",
-    "embed", "rerank",
+    "embed", "rerank", "classify",
 ];
 const ALL: &[&str] = &[];
 
@@ -62,10 +62,10 @@ const OPTIONS: &[Opt] = &[
     with(&["--lora"], ADAPT),
     with(&["--lora-scaled"], ADAPT),
     with(&["-t", "--threads"], ALL),
-    with(&["-p", "--prompt"], &["generate", "chat", "margin", "logprobs", "tokenize", "bench", "embed", "rerank"]),
+    with(&["-p", "--prompt"], &["generate", "chat", "margin", "logprobs", "tokenize", "bench", "embed", "rerank", "classify"]),
     with(
         &["-f", "--file"],
-        &["generate", "chat", "margin", "logprobs", "tokenize", "perplexity", "imatrix", "gptq", "awq", "embed", "rerank"],
+        &["generate", "chat", "margin", "logprobs", "tokenize", "perplexity", "imatrix", "gptq", "awq", "embed", "rerank", "classify"],
     ),
     flag(&["-e", "--escape"], &["generate", "chat", "tokenize"]),
     flag(&["--no-escape"], &["generate", "chat", "tokenize"]),

@@ -35,7 +35,7 @@ pub(super) const ARCH: Arch = Arch {
 };
 
 /// The names of the files of Nomic, which transformers changes when it reads them.
-const PUBLISHED: Names = &[
+pub(super) const PUBLISHED: Names = &[
     ("attn.Wqkv", "attn_qkv"),
     ("attn.out_proj", "attn_output"),
     ("mlp.fc11", "ffn_up"),

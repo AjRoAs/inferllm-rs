@@ -657,6 +657,23 @@ Contra transformers 5.27.1 en `f32`, con `scripts/compare_embeddings.py`. Difere
 | bge-reranker-base | puntuación | 5,8e-6 |
 | gte-reranker-modernbert-base | puntuación | 9,9e-6 |
 
+Clasificadores, con cinco textos. Diferencia máxima en una probabilidad:
+
+| Modelo | Clases | Contra transformers | Su GGUF de `convert`, en llama.cpp |
+|---|---|---:|---:|
+| nli-MiniLM2-L6-H768 (RoBERTa), con pares | 3 | 5,4e-7 | 8,0e-4, sin pares |
+| toxic-bert | 6, varias a la vez | 4,2e-9 | 3,6e-4 |
+| ModernFinBERT (ModernBERT) | 3 | 9,5e-8 | sin probar |
+
+Contra el código que publican sus autores, en PyTorch y `f32`, con ocho textos:
+
+| Modelo | Da | Diferencia |
+|---|---|---:|
+| NeoBERT, hasta 257 tokens | vector, `cls` | 3,0e-7 |
+| nomic-embed-text-v2-moe, hasta 254 tokens | vector, `mean` | 1,3e-7 |
+
+El SwiGLU de NeoBERT, que toma de `xformers`, está reescrito para la prueba.
+
 Contra el ONNX que publica Jina, con ONNX Runtime:
 
 | Modelo | Da | Diferencia |
@@ -670,6 +687,7 @@ Contra llama.cpp, con GGUF publicados:
 | Modelo | Resultado |
 |---|---|
 | bge-small-en-v1.5 `f16`, nomic-embed-text-v1.5 `f16` | Coseno de 0,999999 o más |
+| nomic-embed-text-v2-moe `Q8_0` | Coseno de 0,9997 o más; 0,999995 o más con los pesos en `f32`. Con el modelo original, [menos](ARQUITECTURAS.md#nomic-v2) |
 | embeddinggemma-300M `Q8_0` | Coseno de 0,9996 o más; 1,000000 con los mismos pesos pasados a `f32` |
 | jina-embeddings-v2-base-code `f16` | Coseno de 1,000000 |
 | jina-embeddings-v3 | Coseno de 0,99999 o más, y de 0,99995 o más con el adaptador de una tarea: llama.cpp usa la GELU aproximada |
@@ -677,7 +695,7 @@ Contra llama.cpp, con GGUF publicados:
 | Qwen3-Reranker-0.6B `Q8_0` | Misma probabilidad a 0,0005, y a 0,00005 con los pesos en `f32` |
 | bge-reranker-v2-m3 `Q8_0` | Hasta 0,14 en la puntuación. Con los pesos en `f32`, 0,023, y 0,0016 si aquí se usa también la GELU aproximada |
 
-Los GGUF que escribe `convert` de all-MiniLM-L6-v2, multilingual-e5-small, gte-modernbert-base y nomic-embed-text-v1.5 abren en llama.cpp y dan los mismos vectores: coseno de 0,999999 o más. Los de jina-embeddings-v2-small-en y v2-base-zh, de 0,999995 o más.
+Los GGUF que escribe `convert` de all-MiniLM-L6-v2, multilingual-e5-small, gte-modernbert-base y nomic-embed-text-v1.5 abren en llama.cpp y dan los mismos vectores: coseno de 0,999999 o más. El de NeoBERT, de 1,000000. Los de jina-embeddings-v2-small-en y v2-base-zh, de 0,999995 o más.
 
 **Sin probar:** los pesos oficiales de jina-embeddings-v3, de v2-base-es, v2-base-de, v2-base-code y de reranker-v2, que estaban en un servidor inaccesible.
 

@@ -1,5 +1,6 @@
 //! The vector of a text and the scores of several for a question: `/v1/embeddings` of OpenAI, `/embedding` of llama.cpp, and
-//! `/v1/rerank` of Jina and llama.cpp, which also answers as Text Embeddings Inference if it is asked as there.
+//! `/v1/rerank` of Jina and llama.cpp, which also answers as Text Embeddings Inference if it is asked as there. And the
+//! classes of a text: `/classify` of vLLM.
 
 use super::*;
 use crate::{Model, normalize};
@@ -14,6 +15,7 @@ const TURN: usize = 512;
 pub(super) enum Wanted {
     Vectors,
     Scores,
+    Classes,
 }
 
 impl Wanted {
@@ -24,13 +26,14 @@ impl Wanted {
                 let all = model.vectors(texts, model.config.pooling.unwrap_or(Pooling::None))?;
                 Ok(all.into_iter().map(|t| t.to_vec()).collect())
             }
+            Wanted::Classes => model.classes_of(texts),
             Wanted::Scores => Ok(model.scores(texts)?.into_iter().map(|x| vec![x]).collect()),
         }
     }
 }
 
 pub(super) fn is(path: &str) -> bool {
-    ["/embedding", "/embeddings", "/v1/embeddings"].contains(&path) || ranks(path)
+    ["/embedding", "/embeddings", "/v1/embeddings", "/classify"].contains(&path) || ranks(path)
 }
 
 fn ranks(path: &str) -> bool {
@@ -43,10 +46,18 @@ impl Server<'_> {
         if self.adapter.is_some() || self.face.wish.loras.iter().zip(&now).any(|(l, s)| l.strength != *s) {
             return Err(Refusal(501, "only with the adapters that the model was loaded with, and their strengths".into(), None));
         }
-        if ranks(path) { self.rank(body, gone) } else { self.embed(path == "/v1/embeddings", body, gone) }
+        if path == "/classify" {
+            self.classify(body, gone)
+        } else if ranks(path) {
+            self.rank(body, gone)
+        } else { self.embed(path == "/v1/embeddings", body, gone)
+        }
     }
 
     fn embed(&self, openai: bool, body: &Map<String, Json>, gone: &dyn Fn() -> bool) -> Result<Json, Refusal> {
+        if !self.face.classes.is_empty() && self.face.pooling.is_none() {
+            return Err(Refusal(501, "this model says which class a text is of: see /classify".into(), None));
+        }
         if self.face.ranks && self.face.pooling.is_none() {
             return Err(Refusal(501, "this model gives scores to pairs of texts: see /v1/rerank".into(), None));
         }
@@ -116,6 +127,41 @@ impl Server<'_> {
         };
         let data: Vec<Json> = vectors.into_iter().enumerate().map(one).collect();
         Ok(json!({"object": "list", "model": self.name, "data": data, "usage": {"prompt_tokens": tokens, "total_tokens": tokens}}))
+    }
+
+    fn classify(&self, body: &Map<String, Json>, gone: &dyn Fn() -> bool) -> Result<Json, Refusal> {
+        let classes = &self.face.classes;
+        if classes.is_empty() {
+            return Err(Refusal(501, "this model does not tell classes apart".into(), None));
+        }
+        let pair = |v: &Json| match v.as_array().map(Vec::as_slice) {
+            Some([Json::String(a), Json::String(b)]) => {
+                self.measure(a)?;
+                self.measure(b)?;
+                self.short(self.tokenizer.pair(a, b, None))
+            }
+            _ => self.passage(v),
+        };
+        let texts = match body.get("input") {
+            Some(Json::Array(all)) if all.first().is_some_and(|v| !v.is_number()) => {
+                if all.len() > MOST {
+                    return bad(format!("more than {MOST} texts in a request"));
+                }
+                all.iter().map(pair).collect::<Result<Vec<_>, _>>()?
+            }
+            None | Some(Json::Null) => return bad("input is required"),
+            Some(one) => vec![self.passage(one)?],
+        };
+        let tokens: usize = texts.iter().map(|t| t.tokens.len()).sum();
+        let all = self.turns(texts, Wanted::Classes, gone)?;
+        let one = |(index, probs): (usize, Vec<f32>)| {
+            let best = (0..probs.len()).max_by(|&a, &b| probs[a].total_cmp(&probs[b])).unwrap_or(0);
+            json!({"index": index, "label": classes[best], "num_classes": probs.len(), "probs": probs})
+        };
+        let data: Vec<Json> = all.into_iter().enumerate().map(one).collect();
+        let id = format!("classify-{:x}-{:x}", self.started, self.answers.fetch_add(1, Relaxed));
+        Ok(json!({"id": id, "object": "list", "created": now(), "model": self.name, "data": data, "labels": classes,
+            "usage": {"prompt_tokens": tokens, "total_tokens": tokens, "completion_tokens": 0}}))
     }
 
     fn rank(&self, body: &Map<String, Json>, gone: &dyn Fn() -> bool) -> Result<Json, Refusal> {

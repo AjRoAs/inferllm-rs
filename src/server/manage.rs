@@ -87,6 +87,8 @@ pub(super) struct Face {
     /// What the vector of a text is made of, and whether it gives scores to pairs of them.
     pub pooling: Option<Pooling>,
     pub ranks: bool,
+    /// See [`Model::classes`].
+    pub classes: Vec<String>,
     /// What it reads for one of those pairs, for [`Tokenizer::pair`].
     pub pairs: Option<String>,
     /// Whether it goes back only to some positions: see [`Text::mark`].
@@ -250,6 +252,7 @@ impl Options {
             answers: model.answers(),
             pooling: model.config.pooling,
             ranks: model.ranks(),
+            classes: model.classes().to_vec(),
             pairs,
             linear: !model.session(None).can_rewind(),
             drafts: draft.is_some() || self.ngram.is_some(),

@@ -58,6 +58,30 @@ impl After {
             }),
         })
     }
+
+    /// Leaves in `labels` the names of the classes that it tells apart, and none if it gives only a score.
+    pub fn name(&self, labels: &mut Vec<String>) -> Result<()> {
+        let rows = self.scores.as_ref().map_or(0, |l| l.weight.shape()[0]);
+        match rows {
+            0 | 1 => labels.clear(),
+            _ if labels.is_empty() => *labels = (0..rows).map(|i| format!("LABEL_{i}")).collect(),
+            _ if labels.len() != rows => return bad(format!("the file names {} classes, and its classifier has {rows}", labels.len())),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The logits of the classifier for the state that a text leaves.
+    fn logits(&self, x: Tensor, c: &Config, scores: &Linear) -> Tensor {
+        let mut x = x;
+        if let Some(hidden) = &self.hidden {
+            x = c.classifier.activation.of(&hidden.forward(&x.to_device(hidden.weight.device())));
+        }
+        if let Some(norm) = &self.norm {
+            x = forja::nn::layer_norm_scaled(&x.to_device(norm.device()), c.eps, norm, None);
+        }
+        scores.forward(&x.to_device(scores.weight.device())).to_dtype(DType::F32)
+    }
 }
 
 /// A text to read whole.
@@ -92,16 +116,27 @@ impl Model {
     /// An error that says why if it cannot write: each token sees those after it, or the file has a classifier and not the
     /// matrix of the output.
     pub fn writes(&self) -> Result<()> {
-        if (self.config.causal || self.config.writer.is_some()) && !self.ranks() {
+        if (self.config.causal || self.config.writer.is_some()) && self.after.scores.is_none() {
             return Ok(());
         }
-        let what = if self.ranks() { "it gives a score to a pair of texts" } else { "it only reads, and gives the vector of a text" };
+        let what = self.scorer().unwrap_or("it only reads, and gives the vector of a text");
         bad(format!("this model ({}) does not write: {what}", self.config.arch))
     }
 
     /// Whether it can tell how well a text answers another: [`Model::scores`].
     pub fn ranks(&self) -> bool {
-        self.after.scores.is_some()
+        self.after.scores.is_some() && (self.config.classifier.yes_no || self.config.labels.is_empty())
+    }
+
+    /// The classes that it tells apart: see [`Model::classes_of`]. None if it does something else.
+    pub fn classes(&self) -> &[String] {
+        if self.config.classifier.yes_no { &[] } else { &self.config.labels }
+    }
+
+    /// What its classifier does, if it has one.
+    fn scorer(&self) -> Option<&'static str> {
+        let what = if self.ranks() { "it gives a score to a pair of texts" } else { "it says which class a text is of" };
+        self.after.scores.is_some().then_some(what)
     }
 
     /// The values of each vector of [`Model::vectors`].
@@ -112,8 +147,8 @@ impl Model {
     /// The vector of each text, `[1, size]`, or one for each of its tokens with [`Pooling::None`]. As the model gives them:
     /// see [`normalize`]. It is an error if a text has no tokens or more than the model takes.
     pub fn vectors(&self, texts: &[Passage], pooling: Pooling) -> Result<Vec<Tensor>> {
-        if self.ranks() && self.config.pooling.is_none() {
-            return bad(format!("this model ({}) gives a score to a pair of texts, and not the vector of one", self.config.arch));
+        if let Some(what) = self.scorer().filter(|_| self.config.pooling.is_none()) {
+            return bad(format!("this model ({}) does not give the vector of a text: {what}", self.config.arch));
         }
         let dense = |x| self.after.dense.iter().fold(x, |x: Tensor, l| l.forward(&x.to_device(l.weight.device())));
         no_grad(|| Ok(self.read_whole(texts, pooling)?.into_iter().map(dense).collect()))
@@ -126,22 +161,27 @@ impl Model {
         let Some(scores) = &after.scores else {
             return bad(format!("this model ({}) gives no scores: it has no classifier", self.config.arch));
         };
-        let labels = scores.weight.shape()[0];
-        if labels != if c.yes_no { 2 } else { 1 } {
-            return bad(format!("this model tells {labels} classes apart, and does not give a score"));
+        if !self.ranks() {
+            return bad(format!("this model ({}) tells {} classes apart, and does not give a score", self.config.arch, self.classes().len()));
         }
         let one = |x: Tensor| {
-            let mut x = x;
-            if let Some(hidden) = &after.hidden {
-                x = c.activation.of(&hidden.forward(&x.to_device(hidden.weight.device())));
-            }
-            if let Some(norm) = &after.norm {
-                x = forja::nn::layer_norm_scaled(&x.to_device(norm.device()), self.config.eps, norm, None);
-            }
-            let x = scores.forward(&x.to_device(scores.weight.device()));
+            let x = after.logits(x, &self.config, scores);
             if c.yes_no { x.softmax(-1).to_vec()[0] } else { x.to_vec()[0] }
         };
         no_grad(|| Ok(self.read_whole(pairs, c.pooling)?.into_iter().map(one).collect()))
+    }
+
+    /// How likely each text, or pair of them, is of each of [`Model::classes`].
+    pub fn classes_of(&self, texts: &[Passage]) -> Result<Vec<Vec<f32>>> {
+        let (c, after) = (self.config.classifier, &self.after);
+        let Some(scores) = after.scores.as_ref().filter(|_| !self.classes().is_empty()) else {
+            return bad(format!("this model ({}) does not tell classes apart", self.config.arch));
+        };
+        let one = |x: Tensor| {
+            let x = after.logits(x, &self.config, scores);
+            if c.multi_label { x.sigmoid().to_vec() } else { x.softmax(-1).to_vec() }
+        };
+        no_grad(|| Ok(self.read_whole(texts, c.pooling)?.into_iter().map(one).collect()))
     }
 
     /// The states of each text after the last norm, already pooled.

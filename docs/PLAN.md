@@ -29,7 +29,7 @@ Igual se leyeron, sin ejecutarlos, los que dicen ser más rápidos: [RustingStra
 | 4 | Servidor: lo que falta | — | Cada ruta tiene test contra la respuesta de la referencia |
 | 4b | Velocidad: lanzar el paso de una vez y repartir los prompts | — | Mismos logits, y medido contra lo de hoy en Windows |
 | 5 | LoRA | 1 | Mismos logits que PEFT y llama.cpp |
-| 6 | Hecha en parte: embeddings y rerank, con `bert`, `nomic-bert`, `modern-bert`, `eurobert`, `jina-bert-v2`, `jina-bert-v3`, `t5encoder`, `t5` y `gemma-embedding`. Faltan `neo-bert`, `nomic-bert-moe`, los de difusión y la clasificación en varias clases | 1, 2 | Mismos vectores que transformers |
+| 6 | Hecha en parte: embeddings, rerank y clasificación en varias clases, con `bert`, `neo-bert`, `nomic-bert`, `nomic-bert-moe`, `modern-bert`, `eurobert`, `jina-bert-v2`, `jina-bert-v3`, `t5encoder`, `t5` y `gemma-embedding`. Faltan los de difusión | 1, 2 | Mismos vectores que transformers |
 | 7 | Empezada: `deepseek2` con MLA, `mamba2`, `rwkv7`, `granitehybrid`, `falcon-h1` y `jamba`. Oleadas 5, 6 y 7: MLA, recurrentes, por capa y en bucle | 3 | Como la 3 |
 | 8 | Decodificación especulativa completa | 3, 4 | Con temperatura 0, el mismo texto que sin ella, también con prompts de más de 512 tokens |
 | 9 | Imagen, audio y vídeo | 1, 4 | Mismos embeddings que la referencia, y el mismo texto greedy |
@@ -99,7 +99,7 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 |---|---|---|
 | Beam search, embeddings como prompt | vLLM | Al final: poco uso |
 | Embeddings y rerank | llama.cpp, vLLM | Hecho |
-| Clasificación en varias clases | vLLM | Fase 6 |
+| Clasificación en varias clases | vLLM | Hecho |
 | `/v1/audio/*`, `/v1/realtime`, `/tts`, `/v1/images/generations` | según el motor | Fase 9 |
 
 ## Fase 4b: velocidad

@@ -167,6 +167,8 @@ pub struct Classifier {
     pub activation: Activation,
     /// Its two outputs are the logits of `yes` and `no`, and the score is the probability of the first (Qwen3-Reranker).
     pub yes_no: bool,
+    /// A text can be of several classes: each one has its probability, and they do not add up to 1.
+    pub multi_label: bool,
 }
 
 impl Activation {
@@ -240,6 +242,8 @@ pub struct Config {
     /// What the vector of a text is made of, if the file says it.
     pub pooling: Option<Pooling>,
     pub classifier: Classifier,
+    /// The classes that it tells apart, if it does.
+    pub labels: Vec<String>,
     /// The file calls the norm before the feed-forward layer `post_attention_norm`, by the place it has (Qwen3.5).
     pub named_by_place: bool,
     pub flow: Flow,
@@ -363,7 +367,8 @@ impl Config {
             writer: None,
             causal: true,
             pooling: None,
-            classifier: Classifier { pooling: Pooling::First, activation: Activation::Tanh, yes_no: false },
+            classifier: Classifier { pooling: Pooling::First, activation: Activation::Tanh, yes_no: false, multi_label: false },
+            labels: Vec::new(),
             named_by_place: false,
             flow: Flow::Serial,
             activation: Activation::Silu,
@@ -464,6 +469,8 @@ impl Config {
             Some(other) => Err(Error::Format(format!("{key} {other} is not supported"))),
         };
         let causal = !k.arch.both_ways && k.get("attention.causal").and_then(Value::as_bool) != Some(false);
+        let labels = k.get("classifier.output_labels").and_then(Value::as_array).into_iter().flatten();
+        let labels: Vec<String> = labels.map(|l| l.as_str().unwrap_or_default().to_string()).collect();
         let classifier = Classifier {
             pooling: pooling("classifier.pooling_type")?.unwrap_or(if causal { Pooling::Last } else { Pooling::First }),
             activation: match k.get("classifier.activation").and_then(Value::as_str) {
@@ -472,9 +479,8 @@ impl Config {
                 Some("silu") => Activation::Silu,
                 Some(other) => return Err(Error::Format(format!("classifier.activation {other} is not supported"))),
             },
-            yes_no: k.get("classifier.output_labels").and_then(Value::as_array).is_some_and(|labels| {
-                labels.iter().map(Value::as_str).eq([Some("yes"), Some("no")])
-            }),
+            yes_no: labels == ["yes", "no"],
+            multi_label: k.get("classifier.multi_label").and_then(Value::as_bool) == Some(true),
         };
         let growth = num("attention.temperature_scale").filter(|&b| b != 0.0);
         let mut config = Config {
@@ -489,6 +495,7 @@ impl Config {
             causal,
             pooling: pooling("pooling_type")?,
             classifier,
+            labels,
             yarn,
             yarn_weight: num("rope.scaling.yarn_log_multiplier").unwrap_or(0.0) as f32,
             ..Config::plain(k.arch.name, layers, embd, context)
@@ -809,7 +816,9 @@ impl Mixer {
 #[derive(Clone)]
 pub(crate) struct MoeLayer {
     pub gate: Linear,
-    pub experts: Vec<[Linear; 3]>,
+    pub experts: Vec<Expert>,
+    /// One for all the experts.
+    pub shift: Option<Tensor>,
     pub shared: Option<([Linear; 3], Option<Linear>)>,
     pub about: MoeConfig,
     /// What is added to the scores to choose the experts, which does not change their weights.
@@ -825,14 +834,17 @@ pub(crate) struct MoeLayer {
     pub copies: Option<(Arc<Copies>, usize)>,
 }
 
+/// The matrices of an expert: gate, up and down, or the last two without a gate.
+type Expert = Vec<Linear>;
+
 /// An expert that a GPU has a copy of.
-type Copied = Option<Arc<[Linear; 3]>>;
+type Copied = Option<Arc<Expert>>;
 
 /// The experts of the CPU that are used the most, copied on the GPU that has the rest of their layers. Which ones only
 /// depends on what the model has read since it was loaded and on the memory that is free.
 pub(crate) struct Copies {
     device: Device,
-    experts: Vec<[Linear; 3]>,
+    experts: Vec<Expert>,
     state: Mutex<Copying>,
 }
 
@@ -867,7 +879,7 @@ impl Copies {
         let (gone, come) = s.uses.change(s.step, LENT as f64);
         gone.into_iter().for_each(|i| s.copied[i] = None);
         for i in come {
-            s.copied[i] = Some(Arc::new(self.experts[i].each_ref().map(|l| l.to_device(&self.device))));
+            s.copied[i] = Some(Arc::new(self.experts[i].iter().map(|l| l.to_device(&self.device)).collect()));
         }
     }
 
@@ -899,7 +911,7 @@ impl Copies {
 const ASKED: usize = 64 << 20;
 
 impl MoeLayer {
-    fn load(w: &Reader, i: usize, c: MoeConfig) -> Result<MoeLayer> {
+    fn load(w: &Reader, i: usize, c: MoeConfig, gated: bool) -> Result<MoeLayer> {
         let p = |s: &str| format!("blk.{i}.{s}");
         let gate = Linear::load(w, i, "ffn_gate_inp")?;
         let mk = |name: String, t: Tensor| Linear { name, weight: Weight::Tensor(t), bias: None };
@@ -912,30 +924,21 @@ impl MoeLayer {
             (0..c.experts)
                 .map(|e| {
                     let ge = part(&gu, e);
-                    [
+                    vec![
                         mk(p(&format!("ffn_gate.{e}.weight")), ge.narrow_stored(0, inter)),
                         mk(p(&format!("ffn_up.{e}.weight")), ge.narrow_stored(inter, inter)),
                         mk(p(&format!("ffn_down.{e}.weight")), part(&dn, e)),
                     ]
                 })
                 .collect()
-        } else if w.contains(&p("ffn_gate_exps.weight")) {
-            let g = w.tensor(&p("ffn_gate_exps.weight"))?;
-            let u = w.tensor(&p("ffn_up_exps.weight"))?;
-            let d = w.tensor(&p("ffn_down_exps.weight"))?;
-            (0..c.experts)
-                .map(|e| {
-                    [
-                        mk(p(&format!("ffn_gate.{e}.weight")), part(&g, e)),
-                        mk(p(&format!("ffn_up.{e}.weight")), part(&u, e)),
-                        mk(p(&format!("ffn_down.{e}.weight")), part(&d, e)),
-                    ]
-                })
-                .collect()
+        } else if w.contains(&p("ffn_up_exps.weight")) {
+            let parts = ["ffn_gate", "ffn_up", "ffn_down"][usize::from(!gated)..].iter();
+            let parts = parts.map(|name| Ok((name, w.tensor(&p(&format!("{name}_exps.weight")))?))).collect::<Result<Vec<_>>>()?;
+            (0..c.experts).map(|e| parts.iter().map(|(name, t)| mk(p(&format!("{name}.{e}.weight")), part(t, e))).collect()).collect()
         } else {
             (0..c.experts)
                 .map(|e| {
-                    Ok([
+                    Ok(vec![
                         Linear::load(w, i, &format!("ffn_gate.{e}"))?,
                         Linear::load(w, i, &format!("ffn_up.{e}"))?,
                         Linear::load(w, i, &format!("ffn_down.{e}"))?,
@@ -943,10 +946,13 @@ impl MoeLayer {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
-        let mut experts = experts;
+        let mut experts: Vec<Expert> = experts;
         // With a row for each expert, as gpt-oss has them.
         for (name, which) in [("ffn_gate_up_exps", &[0, 1][..]), ("ffn_gate_exps", &[0]), ("ffn_up_exps", &[1]), ("ffn_down_exps", &[2])] {
             let Some(all) = w.find(&p(&format!("{name}.bias")))? else { continue };
+            if !gated {
+                return Err(Error::Format(format!("{}: experts without a gate and with a bias each are not supported", p(name))));
+            }
             let all = all.to_dtype(DType::F32);
             for (e, expert) in experts.iter_mut().enumerate() {
                 let row = all.narrow(0, e, 1).squeeze(&[0]);
@@ -983,8 +989,10 @@ impl MoeLayer {
         } else {
             None
         };
+        let shift = w.find(&p("ffn_moe.bias"))?.map(|t| t.to_dtype(DType::F32));
         Ok(MoeLayer {
             gate,
+            shift,
             experts,
             shared,
             about: c,
@@ -1021,8 +1029,12 @@ impl MoeLayer {
         routing
     }
 
-    fn run_expert(ex: &[Linear; 3], h: &Tensor, activation: Activation) -> Tensor {
-        let [gate, up, down] = ex;
+    fn run_expert(ex: &[Linear], h: &Tensor, activation: Activation) -> Tensor {
+        let (gate, up, down) = match ex {
+            [gate, up, down] => (gate, up, down),
+            [up, down] => return down.forward(&activation.of(&up.forward(h))),
+            _ => unreachable!("an expert has two or three matrices"),
+        };
         let both = [gate, up];
         if activation == Activation::Silu && both.iter().all(|l| l.bias.is_none()) {
             both.iter().for_each(|l| seen(&l.name, h));
@@ -1071,11 +1083,11 @@ impl MoeLayer {
                 ends.push(at + buckets[e].1.len());
             }
             let compute = |n: usize| {
-                let expert = copied[mine[n]].as_deref().unwrap_or(&self.experts[mine[n]]);
+                let expert = copied[mine[n]].as_ref().map_or(&self.experts[mine[n]], |e| &**e);
                 let x = gathered.narrow(0, ends[n], ends[n + 1] - ends[n]);
                 let y = match expert[0].weight.device() == device {
                     true => MoeLayer::run_expert(expert, &x, activation),
-                    false => MoeLayer::run_expert(&expert.each_ref().map(|l| l.to_device(device)), &x, activation),
+                    false => MoeLayer::run_expert(&expert.iter().map(|l| l.to_device(device)).collect::<Vec<_>>(), &x, activation),
                 };
                 y.to_dtype(DType::F32)
             };
@@ -1133,6 +1145,9 @@ impl MoeLayer {
             if self.about.mean {
                 out = &out * 0.5;
             }
+        }
+        if let Some(shift) = &self.shift {
+            out = &out + shift;
         }
         out
     }
@@ -1287,7 +1302,7 @@ impl Layer {
         };
         // Jamba has experts only in some layers. In the others a file without them has no `ffn_down` either.
         let feed = if let Some(moe) = c.moe.filter(|m| m.has(like) && w.contains(&p("ffn_gate_inp.weight"))) {
-            Feed::Moe(Box::new(MoeLayer::load(w, i, moe)?))
+            Feed::Moe(Box::new(MoeLayer::load(w, i, moe, c.gated)?))
         } else {
             let down = linear("ffn_down")?;
             let (gate, up) = if !c.gated {
@@ -1321,7 +1336,7 @@ impl Layer {
         self.mixer.out().weight.device()
     }
     /// Its experts, if they are on the CPU.
-    fn apart(&self) -> &[[Linear; 3]] {
+    fn apart(&self) -> &[Expert] {
         match &self.feed {
             Feed::Moe(m) if *m.experts[0][0].weight.device() == Device::cpu() => &m.experts,
             _ => &[],
@@ -1330,7 +1345,7 @@ impl Layer {
     /// The most that lending it takes at once: its matrices, or one of its experts.
     fn lent_bytes(&self) -> usize {
         let bytes = |all: &[&Linear]| all.iter().map(|l| l.weight.bytes()).sum::<usize>();
-        let experts = self.apart().iter().map(|e| bytes(&e.each_ref()));
+        let experts = self.apart().iter().map(|e| bytes(&e.iter().collect::<Vec<_>>()));
         let all = if *self.device() == Device::cpu() { bytes(&self.linears()) } else { 0 };
         all.saturating_sub(experts.clone().sum()).max(experts.max().unwrap_or(0))
     }
@@ -1345,6 +1360,7 @@ impl Layer {
         if let Feed::Moe(m) = &mut all.feed {
             m.experts = experts;
             m.bias = m.bias.take().map(|t| t.to_device(device));
+            m.shift = m.shift.take().map(|t| t.to_device(device));
         }
         let there = |t: &mut Tensor| *t = t.to_device(device);
         match &mut all.mixer {
@@ -2220,18 +2236,21 @@ impl Model {
             true => w.tensor_on(TABLE, &Device::cpu())?,
             false => w.tensor(TABLE)?,
         };
-        if config.moe.is_some() && !(config.gated && matches!(config.activation, Activation::Silu | Activation::Gelu | Activation::Oss)) {
-            return Err(Error::Format("experts without a gate, or with other activation than SiLU, GELU and that of gpt-oss, are not supported".into()));
+        if config.moe.is_some() && config.gated && !(matches!(config.activation, Activation::Silu | Activation::Gelu | Activation::Oss)) {
+            return Err(Error::Format("experts with a gate and other activation than SiLU, GELU and that of gpt-oss, are not supported".into()));
         }
         let head = if w.contains(HEAD) { Some(w.weight(HEAD)?) } else { None };
         let device = head.as_ref().map_or(embd.device(), Weight::device);
         let norm = match config.norm_last {
+            // NeoBERT has it there and the rest outside.
+            true if w.contains("enc.output_norm.weight") => Norm::load(w, "enc.output_norm", &config, device)?,
             true => Norm::load(&w.within(config.within), "output_norm", &config, device)?,
             // Only for its device.
             false => Norm { scale: Tensor::ones(&[1], device), shift: None },
         };
         let first = First::load(w, &config)?;
         let after = After::load(w)?;
+        after.name(&mut config.labels)?;
         // Tied embeddings when there is no separate output matrix.
         let (name, weight) = match head {
             Some(head) => (HEAD, head),
@@ -2377,7 +2396,7 @@ impl Model {
     fn copy_to(&mut self, gpu: &Device, most: usize, step: usize) -> usize {
         let of = |l: &&mut Layer| l.device() == gpu && !l.apart().is_empty();
         let mut layers: Vec<&mut Layer> = self.layers.iter_mut().filter(of).collect();
-        let experts: Vec<[Linear; 3]> = layers.iter().flat_map(|l| l.apart()).cloned().collect();
+        let experts: Vec<Expert> = layers.iter().flat_map(|l| l.apart()).cloned().collect();
         let sizes: Vec<usize> = experts.iter().map(|e| e.iter().map(|l| l.weight.bytes()).sum()).collect();
         let all = sizes.iter().sum();
         if sizes.iter().min().is_none_or(|&least| least > most) {
@@ -2989,7 +3008,10 @@ mod tests {
         let tensors = all.iter().chain(&both).chain(&gates).cloned().collect();
         forja::io::gguf::save(&file, &Default::default(), &tensors).unwrap();
         let weights = forja::io::Weights::open(&file).unwrap();
-        let load = |i| MoeLayer::load(&Reader::new(&weights), i, MoeConfig::new(5, 2, true)).unwrap();
+        let load = |i| MoeLayer::load(&Reader::new(&weights), i, MoeConfig::new(5, 2, true), true).unwrap();
+        // A model without gates takes two of its three.
+        let ungated = MoeLayer::load(&Reader::new(&weights), 0, MoeConfig::new(5, 2, true), false).unwrap();
+        assert!(ungated.experts.iter().all(|e| e.len() == 2 && e[0].name.contains("ffn_up")));
         let halves = [0, 32].map(|at| (String::new(), both[0].1.to_dtype(DType::F32).narrow(1, at, 32)));
         for (i, want) in [&all, &[halves[0].clone(), halves[1].clone(), both[1].clone()]].into_iter().enumerate() {
             for (e, expert) in load(i).experts.iter().enumerate() {
@@ -3169,7 +3191,7 @@ mod tests {
                 let model = split(usize::MAX, 0);
                 let copies = &model.copies[0];
                 for &i in &fixed {
-                    copies.state().copied[i] = Some(copies.experts[i].each_ref().map(|l| l.to_device(&device)).into());
+                    copies.state().copied[i] = Some(std::sync::Arc::new(copies.experts[i].iter().map(|l| l.to_device(&device)).collect()));
                 }
                 let got = run(&model, &mut |now| assert_eq!(now, fixed));
                 same(&got, &format!("{fixed:?}"));

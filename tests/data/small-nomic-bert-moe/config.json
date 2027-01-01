@@ -1,0 +1,27 @@
+{
+  "activation_function": "gelu",
+  "architectures": [
+    "NomicBertModel"
+  ],
+  "layer_norm_epsilon": 1e-05,
+  "mlp_fc1_bias": true,
+  "mlp_fc2_bias": true,
+  "model_type": "nomic_bert",
+  "moe_every_n_layers": 2,
+  "moe_normalize_expert_weights": false,
+  "moe_top_k": 2,
+  "n_embd": 48,
+  "n_head": 4,
+  "n_inner": 64,
+  "n_layer": 4,
+  "n_positions": 2048,
+  "num_experts": 6,
+  "num_shared_experts": 0,
+  "pad_token_id": 1,
+  "prenorm": false,
+  "qkv_proj_bias": true,
+  "rotary_emb_base": 10000,
+  "transformers_version": "5.27.1",
+  "type_vocab_size": 1,
+  "vocab_size": 320
+}

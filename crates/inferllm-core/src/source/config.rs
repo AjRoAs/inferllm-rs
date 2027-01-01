@@ -55,6 +55,9 @@ fn arch_of(config: &Json) -> Option<&'static Arch> {
         Some("rotary") if roberta() => return arch::named("jina-bert-v3"),
         _ => {}
     }
+    if kind == "nomic_bert" && int(config, "moe_every_n_layers").is_some_and(|n| n > 0) {
+        return arch::named("nomic-bert-moe");
+    }
     if kind == "t5" && arch::reads_only(config) {
         return arch::named("t5encoder");
     }
@@ -218,8 +221,14 @@ pub(crate) fn usual(arch: &Arch, config: &Json) -> Result<Metadata> {
         let labels = config["id2label"].as_object().map(|all| all.iter().map(|(i, v)| (i.parse().unwrap_or(0u32), v)).collect());
         let mut labels: Vec<(u32, &Json)> = labels.unwrap_or_default();
         labels.sort_by_key(|(i, _)| *i);
-        let labels = labels.into_iter().filter_map(|(_, v)| value(v)).collect();
+        let labels: Vec<Value> = labels.into_iter().map(|(_, v)| Value::String(v.as_str().map_or_else(|| v.to_string(), str::to_string))).collect();
+        if config["problem_type"] == "regression" && labels.len() > 1 {
+            return refuse("a classifier that gives several numbers and not classes");
+        }
         put("classifier.output_labels", Value::Array(labels));
+        if config["problem_type"] == "multi_label_classification" {
+            put("classifier.multi_label", Value::Bool(true));
+        }
     }
     for (key, v) in (arch.extra)(&settings)? {
         put(key, v);

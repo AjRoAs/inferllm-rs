@@ -200,7 +200,7 @@ MODELS = {
 # Those that read a whole text at once, and what gives its states. Their case has the states of a pair of texts and, if they
 # have a classifier, its score.
 def encoder(**more):
-    return usual(pad_token_id=1, num_labels=1, **{"num_key_value_heads": 4, **more})
+    return usual(pad_token_id=1, **{"num_labels": 1, "num_key_value_heads": 4, **more})
 
 
 class JinaBertModel(torch.nn.Module):
@@ -276,6 +276,106 @@ def jina(**more):
     return t.BertConfig(**encoder(position_embedding_type="alibi", feed_forward_type="geglu", num_attention_heads=6, num_key_value_heads=6, **more))
 
 
+class Parts(torch.nn.Module):
+    """For those that transformers does not have: a model whose modules have the names of its files."""
+
+    def part(self, **named):
+        return torch.nn.ModuleDict({k: v if isinstance(v, torch.nn.Module) else self.part(**v) for k, v in named.items()})
+
+    def base_model(self, ids, **kinds):
+        return t.modeling_outputs.BaseModelOutput(last_hidden_state=self.states(ids[0])[None])
+
+    @staticmethod
+    def attention(q, k, v, base=10000.0):
+        """Of [heads, tokens, size], with positions that rotate each value with its neighbour."""
+        n, size = q.shape[1:]
+        angles = torch.arange(n)[:, None] * base ** (-torch.arange(0, size, 2).double() / size)
+        turn = torch.polar(torch.ones_like(angles), angles)
+        turned = lambda x: torch.view_as_real(torch.view_as_complex(x.double().unflatten(-1, (-1, 2))) * turn).flatten(-2).to(x.dtype)
+        seen = (turned(q) @ turned(k).transpose(1, 2) / size**0.5).softmax(-1) @ v
+        return seen.transpose(0, 1).reshape(n, -1)
+
+
+class NeoBertConfig(t.PretrainedConfig):
+    model_type = "neobert"
+
+
+class NeoBERTForSequenceClassification(Parts):
+    """NeoBERT, after the code that comes with it."""
+
+    def __init__(self, c):
+        super().__init__()
+        nn, size, self.config = torch.nn, c.hidden_size, c
+        linear, norm = lambda a, b: nn.Linear(a, b, bias=False), lambda: nn.RMSNorm(size, c.norm_eps)
+        inner = (2 * c.intermediate_size // 3 + 7) // 8 * 8
+        layer = lambda: self.part(attention_norm=norm(), qkv=linear(size, 3 * size), wo=linear(size, size), ffn_norm=norm(),
+                                  ffn=dict(w12=linear(size, 2 * inner), w3=linear(inner, size)))
+        self.model = self.part(encoder=nn.Embedding(c.vocab_size, size), layer_norm=norm(),
+                               transformer_encoder=nn.ModuleList(layer() for _ in range(c.num_hidden_layers)))
+        self.dense, self.classifier = nn.Linear(size, size), nn.Linear(size, c.num_labels)
+
+    def states(self, ids):
+        x = self.model["encoder"](ids)
+        for layer in self.model["transformer_encoder"]:
+            qkv = layer["qkv"](layer["attention_norm"](x)).unflatten(-1, (self.config.num_attention_heads, -1)).transpose(0, 1)
+            x = x + layer["wo"](self.attention(*qkv.chunk(3, -1)))
+            gate, up = layer["ffn"]["w12"](layer["ffn_norm"](x)).chunk(2, -1)
+            x = x + layer["ffn"]["w3"](torch.nn.functional.silu(gate) * up)
+        return self.model["layer_norm"](x)
+
+    def forward(self, ids):
+        return t.modeling_outputs.SequenceClassifierOutput(logits=self.classifier(self.dense(self.states(ids[0])[:1]).tanh()))
+
+
+class NomicMoeConfig(t.PretrainedConfig):
+    model_type = "nomic_bert"
+
+
+class NomicBertModel(Parts):
+    """Nomic Embed v2, after the code that comes with it: experts without a gate in the second layer of every two, and one bias
+    for all of them."""
+
+    def __init__(self, c):
+        super().__init__()
+        nn, size, self.config = torch.nn, c.n_embd, c
+        norm = lambda: nn.LayerNorm(size, eps=c.layer_norm_epsilon)
+
+        def layer(i):
+            mlp = dict(fc1=nn.Linear(size, c.n_inner), fc2=nn.Linear(c.n_inner, size))
+            if i % c.moe_every_n_layers == 1:
+                stacked = lambda: nn.Parameter(torch.zeros(c.num_experts * c.n_inner, size))
+                experts = nn.ModuleDict(dict(mlp=nn.ParameterDict(dict(w1=stacked(), w2=stacked()))))
+                experts.bias = nn.Parameter(torch.zeros(size))
+                mlp = dict(router=dict(layer=nn.Linear(size, c.num_experts, bias=False)), experts=experts)
+            return self.part(attn=dict(Wqkv=nn.Linear(size, 3 * size), out_proj=nn.Linear(size, size)), mlp=mlp, norm1=norm(), norm2=norm())
+
+        self.embeddings = self.part(word_embeddings=nn.Embedding(c.vocab_size, size), token_type_embeddings=nn.Embedding(1, size))
+        self.emb_ln = norm()
+        self.encoder = self.part(layers=nn.ModuleList(layer(i) for i in range(c.n_layer)))
+
+    def experts(self, mlp, x):
+        c, gelu = self.config, torch.nn.functional.gelu
+        weight, chosen = mlp["router"]["layer"](x).softmax(-1).topk(c.moe_top_k)
+        ups, downs = (mlp["experts"]["mlp"][k].reshape(c.num_experts, c.n_inner, -1) for k in ("w1", "w2"))
+        out = [sum(w * (gelu(ups[e] @ row) @ downs[e]) for w, e in zip(*pair)) for row, *pair in zip(x, weight, chosen)]
+        return torch.stack(out) + mlp["experts"].bias
+
+    def states(self, ids):
+        x = self.emb_ln(self.embeddings["word_embeddings"](ids) + self.embeddings["token_type_embeddings"].weight[0])
+        for layer in self.encoder["layers"]:
+            own, mlp = layer["attn"], layer["mlp"]
+            q, k, v = (y.unflatten(-1, (self.config.n_head, -1)).transpose(0, 1) for y in own["Wqkv"](x).chunk(3, -1))
+            # Here the first half of each head rotates with the second.
+            q, k = (y.unflatten(-1, (2, -1)).transpose(-1, -2).flatten(-2) for y in (q, k))
+            x = layer["norm1"](x + own["out_proj"](self.attention(q, k, v)))
+            y = self.experts(mlp, x) if "experts" in mlp else mlp["fc2"](torch.nn.functional.gelu(mlp["fc1"](x)))
+            x = layer["norm2"](x + y)
+        return x
+
+
+CLASSES = dict(num_labels=3, id2label={0: "bad", 1: "so so", 2: "good"}, label2id={"bad": 0, "so so": 1, "good": 2})
+
+
 def t5(**more):
     return t.T5Config(vocab_size=VOCABULARY, d_model=48, d_ff=64, d_kv=16, num_layers=2, num_decoder_layers=3, num_heads=4,
                       eos_token_id=300, pad_token_id=302, decoder_start_token_id=302, **more)
@@ -291,6 +391,15 @@ ENCODERS = {
     "eurobert": (t.EuroBertModel, lambda: t.EuroBertConfig(**encoder(num_key_value_heads=2))),
     "gemma-embedding": (t.Gemma3TextModel, lambda: t.Gemma3TextConfig(**encoder(
         **{**GEMMA, "sliding_window": 8}, num_key_value_heads=1, num_hidden_layers=7, use_bidirectional_attention=True))),
+    "neo-bert": (NeoBERTForSequenceClassification, lambda: NeoBertConfig(
+        vocab_size=VOCABULARY, hidden_size=48, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, norm_eps=1e-5,
+        pad_token_id=1, **CLASSES)),
+    "nomic-bert-moe": (NomicBertModel, lambda: NomicMoeConfig(
+        vocab_size=VOCABULARY, n_embd=48, n_inner=64, n_layer=4, n_head=4, n_positions=2048, layer_norm_epsilon=1e-5, rotary_emb_base=10000,
+        activation_function="gelu", type_vocab_size=1, num_experts=6, moe_top_k=2, moe_every_n_layers=2, moe_normalize_expert_weights=False,
+        num_shared_experts=0, prenorm=False, qkv_proj_bias=True, mlp_fc1_bias=True, mlp_fc2_bias=True, pad_token_id=1)),
+    # A text can be of several classes.
+    "bert-classes": (t.BertForSequenceClassification, lambda: t.BertConfig(**encoder(**CLASSES, problem_type="multi_label_classification"))),
     "jina-bert-v2": (JinaBertModel, jina),
     "jina-reranker": (JinaReranker, jina),
     "jina-bert-v3": (t.JinaEmbeddingsV3Model, lambda: t.JinaEmbeddingsV3Config(**encoder(type_vocab_size=1))),
@@ -368,7 +477,7 @@ def fill(name, key, p):
     elif "norm" in key or "LayerNorm" in key:
         zero = name.startswith(("gemma", "nemotron")) or name == "qwen35" and "linear_attn.norm" not in key
         p.copy_((0.0 if zero else 1.0) + (0.3 if first else 0.2) * torch.randn_like(p))
-    elif "gate" in key and name == "mixtral" or key.endswith(("mlp.gate.weight", "router.weight")):
+    elif "gate" in key and name == "mixtral" or key.endswith(("mlp.gate.weight", "router.weight", "router.layer.weight")):
         # Well-separated router weights so top-k never ties between f32 and f64.
         p.normal_(0.0, 0.8)
     elif key.endswith("sinks"):
@@ -502,13 +611,22 @@ def write_encoder(name, out):
             logits = widely(lambda: model(input_ids=torch.tensor([ids]), decoder_input_ids=torch.tensor([start])).logits[0])
             case["logits"] = [[round(x, 5) for x in row] for row in logits.tolist()]
         if "Classification" in cls.__name__ or hasattr(model, "classifier"):
-            case["score"] = round(widely(lambda: model(torch.tensor([ids]), **kinds).logits[0, 0]).item(), 5)
+            logits = widely(lambda: model(torch.tensor([ids]), **kinds).logits[0])
+            if len(logits) == 1:
+                case["score"] = round(logits.item(), 5)
+            else:
+                probabilities = logits.sigmoid() if config.problem_type else logits.softmax(-1)
+                case["classes"] = [round(x, 5) for x in probabilities.tolist()]
     target = out / f"small-{name}"
     target.mkdir(parents=True, exist_ok=True)
     save_file(tensors, target / "model.safetensors", metadata={"format": "pt"})
     # That of Jina does not say that it classifies.
     config.architectures = [cls.__name__.replace("Reranker", "BertModel")]
     config.save_pretrained(target)
+    if name == "neo-bert":
+        # transformers takes it for an option to write, and leaves it out.
+        written = json.loads((target / "config.json").read_text())
+        (target / "config.json").write_text(json.dumps(written | dict(max_length=512), indent=2) + "\n")
     if name == "flan-t5":
         # As the files that there are.
         written = json.loads((target / "config.json").read_text())

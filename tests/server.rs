@@ -2085,6 +2085,26 @@ fn vectors_of_tokens() {
 }
 
 #[test]
+fn classes_of_texts() {
+    let address = reader("small-neo-bert", None);
+    let ask = |input: Json| post(address, "/classify", json!({"input": input}));
+    let answer = ask(json!(["hello", "the end", ["hello", "the end"]])).json();
+    assert_eq!((&answer["labels"], answer["data"].as_array().unwrap().len()), (&json!(["bad", "so so", "good"]), 3), "{answer}");
+    for one in answer["data"].as_array().unwrap() {
+        let probs = numbers(&one["probs"]);
+        let best = answer["labels"].as_array().unwrap().iter().position(|l| *l == one["label"]).unwrap();
+        assert!(one["num_classes"] == 3 && (probs.iter().sum::<f32>() - 1.0).abs() < 1e-5 && probs.iter().all(|&p| p <= probs[best]), "{one}");
+    }
+    assert_eq!(ask(json!("hello")).json()["data"][0]["label"], answer["data"][0]["label"]);
+    for wrong in [json!(null), json!([]), json!([""]), json!([["a", 1]]), json!("a".repeat(513)), json!([["a".repeat(300), "a".repeat(300)]])] {
+        assert_eq!(ask(wrong.clone()).status, 400, "{wrong}");
+    }
+    for path in ["/v1/embeddings", "/rerank", "/completion"] {
+        assert_eq!(post(address, path, json!({"input": "a", "query": "a", "documents": ["b"], "prompt": "a"})).status, 501, "{path}");
+    }
+}
+
+#[test]
 fn scores_of_pairs() {
     let address = reader("small-bert", None);
     let documents = ["the end", "hello there", "42"];
@@ -2103,4 +2123,5 @@ fn scores_of_pairs() {
         assert_eq!(post(address, "/rerank", wrong.clone()).status, 400, "{wrong}");
     }
     assert_eq!(post(address, "/v1/embeddings", json!({"input": "a"})).status, 501);
+    assert_eq!(post(address, "/classify", json!({"input": "a"})).status, 501);
 }

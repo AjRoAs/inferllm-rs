@@ -59,6 +59,9 @@
 //!
 //! `inferllm-rs rerank -m MODEL -p QUESTION -f LINES.txt`: the lines that answer the question best, with their scores.
 //!
+//! `inferllm-rs classify -m MODEL -p TEXT` or `-f LINES.txt`: how likely the text, or each line, is of each class of a model
+//! that tells them apart, as a list of JSON in a line, the first the most likely. With both, each line is read after the text.
+//!
 //! `inferllm-rs translate --from es --to en TEXT`: translates without a connection. It has its own options,
 //! which `inferllm-rs translate --help` lists.
 //!
@@ -92,12 +95,12 @@ use serde_json::{Map, Value as Json};
 use std::io::{BufRead, IsTerminal, Write};
 use std::time::Instant;
 
-const COMMANDS: [&str; 15] = [
+const COMMANDS: [&str; 16] = [
     "generate", "chat", "serve", "template", "tokenize", "margin", "logprobs", "bench", "convert", "perplexity",
-    "imatrix", "gptq", "awq", "embed", "rerank",
+    "imatrix", "gptq", "awq", "embed", "rerank", "classify",
 ];
 const USAGE: &str = "usage: inferllm-rs \
-    generate|chat|serve|template|tokenize|margin|logprobs|bench|convert|perplexity|imatrix|gptq|awq|embed|rerank -m MODEL ...\n\
+    generate|chat|serve|template|tokenize|margin|logprobs|bench|convert|perplexity|imatrix|gptq|awq|embed|rerank|classify -m MODEL ...\n\
     or completion|cli|server, the same as the first three with the defaults of llama.cpp\n\
     or translate --from es --to en TEXT, with its own options: see translate --help";
 
@@ -108,19 +111,19 @@ fn main() {
     }
 }
 
-/// `embed` and `rerank`.
+/// `embed`, `rerank` and `classify`.
 fn read(args: &Args, setup: &Setup, source: Source) -> Result<(), Box<dyn std::error::Error>> {
     let file = args.get("-f").map(std::fs::read_to_string).transpose()?;
     let lines = || file.iter().flat_map(|text| text.lines()).filter(|line| !line.trim().is_empty());
     let tokenizer = source.tokenizer()?;
-    let ranks = args.command == "rerank";
+    let (ranks, classifies) = (args.command == "rerank", args.command == "classify");
     let pairs = source.pairs().map(str::to_string);
     let texts: Vec<Passage> = match (args.get("-p"), &file) {
-        (Some(question), Some(_)) if ranks => lines().map(|line| tokenizer.pair(question, line, pairs.as_deref())).collect(),
+        (Some(question), Some(_)) if ranks || classifies => lines().map(|line| tokenizer.pair(question, line, pairs.as_deref())).collect(),
         _ if ranks => return Err("rerank needs -p QUESTION and -f LINES.txt".into()),
         (Some(text), None) => vec![tokenizer.passage(text)],
         (None, Some(_)) => lines().map(|line| tokenizer.passage(line)).collect(),
-        _ => return Err("embed needs -p TEXT or -f LINES.txt".into()),
+        _ => return Err(format!("{} needs -p TEXT or -f LINES.txt", args.command).into()),
     };
     let norm = args.number("--embd-normalize")?.unwrap_or(2);
     let given = args.get("--pooling").map(str::parse).transpose()?;
@@ -131,6 +134,14 @@ fn read(args: &Args, setup: &Setup, source: Source) -> Result<(), Box<dyn std::e
         let mut all: Vec<(f32, &str)> = scores.into_iter().zip(lines()).collect();
         all.sort_by(|a, b| b.0.total_cmp(&a.0));
         all.iter().for_each(|(score, line)| println!("{score:.6}\t{line}"));
+        return Ok(());
+    }
+    if classifies {
+        for each in setup.run(|| model.classes_of(&texts))? {
+            let mut all: Vec<(&String, f32)> = model.classes().iter().zip(each).collect();
+            all.sort_by(|a, b| b.1.total_cmp(&a.1));
+            println!("{}", serde_json::to_string(&all)?);
+        }
         return Ok(());
     }
     let pooling = given.or(model.config.pooling).ok_or("the model does not say what the vector of a text is made of: see --pooling")?;
@@ -636,7 +647,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
-    if matches!(command, "embed" | "rerank") {
+    if matches!(command, "embed" | "rerank" | "classify") {
         return read(&args, &setup, source);
     }
     if command == "bench" {

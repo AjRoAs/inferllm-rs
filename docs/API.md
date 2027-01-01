@@ -36,6 +36,7 @@ inferllm-rs serve -m modelo.gguf --device cuda:0 --parallel 4 -c 8192   # http:/
 | `/v1/embeddings` | POST | [Vectores de textos](#vectores-de-textos), forma de OpenAI |
 | `/embedding`, `/embeddings` | POST | Lo mismo, forma de llama.cpp |
 | `/v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking` | POST | [Ordenar textos](#ordenar-textos) según lo que responden a una pregunta |
+| `/classify` | POST | [De qué clase es un texto](#clasificar-textos), forma de vLLM |
 | `/slots/N` | | 501 |
 
 `/completions` es la ruta de llama.cpp y `/v1/completions` la de OpenAI: no responden lo mismo.
@@ -388,7 +389,7 @@ Rellena entre `input_prefix` e `input_suffix`, los dos obligatorios. `prompt` se
 
 ## Vectores de textos
 
-`/v1/embeddings`, con un modelo de embeddings (BERT, Jina, Nomic Embed, ModernBERT, Sentence-T5, EmbeddingGemma, Qwen3-Embedding...):
+`/v1/embeddings`, con un modelo de embeddings (BERT, NeoBERT, Jina, Nomic Embed, ModernBERT, Sentence-T5, EmbeddingGemma, Qwen3-Embedding...):
 
 ```sh
 curl http://127.0.0.1:8080/v1/embeddings -d '{"input": ["hola", "adiós"]}'
@@ -421,6 +422,20 @@ Responde `results`, de más a menos `relevance_score`, con el `index` de cada do
 
 - **La puntuación es la del modelo, sin pasar por una sigmoide**, como en llama.cpp. En Qwen3-Reranker es una probabilidad.
 - **El par se escribe como en transformers:** con el separador del final y, en BERT, con el segundo texto marcado como tal. llama.cpp omite las dos cosas si el GGUF no trae plantilla, así que puntúa distinto.
+
+## Clasificar textos
+
+`/classify`, con un modelo que distingue varias clases (sentimiento, toxicidad, NLI...):
+
+```sh
+curl http://127.0.0.1:8080/classify -d '{"input": ["Me encanta", "Es horrible"]}'
+```
+
+`input` es como en `/v1/embeddings`. En una lista, un elemento `["premisa", "hipótesis"]` es un par de textos. Responde `data`, con `index`, `label` (la clase más probable), `num_classes` y `probs` para cada texto, y `labels`, con los nombres en el orden de `probs`.
+
+- **Las probabilidades suman 1**, salvo si el modelo admite varias clases a la vez (`problem_type: multi_label_classification`): ahí cada una va por su cuenta.
+- **Los GGUF de llama.cpp no dicen si admite varias a la vez,** y se leen como de una sola. Los de `convert` sí lo guardan.
+- `/v1/embeddings` y `/v1/rerank` responden 501 con estos modelos, y `/classify` con los demás.
 
 ## Tokens
 

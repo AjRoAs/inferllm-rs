@@ -63,7 +63,10 @@ const MODELS: [&str; 50] = [
 ];
 
 /// Those that give the vector of a text or the score of a pair.
-const ENCODERS: [&str; 13] = [
+const ENCODERS: [&str; 16] = [
+    "small-neo-bert",
+    "small-nomic-bert-moe",
+    "small-bert-classes",
     "small-jina-bert-v2",
     "small-jina-reranker",
     "small-jina-bert-v3",
@@ -239,7 +242,7 @@ fn whole_texts_are_those_of_transformers() {
         Source::open(dir(name), &Setup::default()).unwrap().save(&path).unwrap();
         if name.contains("bert") && !name.contains("modern") && !name.contains("euro") || name == "small-jina-reranker" {
             // llama.cpp does not open it without this.
-            let kinds = if ["small-xlm-roberta", "small-jina-bert-v3"].contains(&name) { 1 } else { 2 };
+            let kinds = if ["small-xlm-roberta", "small-jina-bert-v3", "small-neo-bert", "small-nomic-bert-moe"].contains(&name) { 1 } else { 2 };
             let count = Source::open(&path, &setup()).unwrap().metadata.get("tokenizer.ggml.token_type_count").and_then(gguf::Value::as_u64);
             assert_eq!(count, Some(kinds), "{name}");
         }
@@ -253,9 +256,18 @@ fn whole_texts_are_those_of_transformers() {
                 for pairs in [&[pair.clone()][..], &[other.clone(), pair.clone()]] {
                     close(&model.scores(pairs).unwrap()[pairs.len() - 1..], &[want as f32], &format!("{name}, score"));
                 }
-                assert!(model.vectors(std::slice::from_ref(&pair), Pooling::Mean).is_err(), "{name}");
             } else {
                 assert!(model.scores(std::slice::from_ref(&pair)).is_err(), "{name}");
+            }
+            if case["classes"].is_array() {
+                let want: Vec<f32> = serde_json::from_value(case["classes"].clone()).unwrap();
+                close(&model.classes_of(&[other.clone(), pair.clone()]).unwrap()[1], &want, &format!("{name}, classes"));
+                assert_eq!(model.classes(), ["bad", "so so", "good"]);
+            } else {
+                assert!(model.classes().is_empty() && model.classes_of(std::slice::from_ref(&pair)).is_err(), "{name}");
+            }
+            if ranks || case["classes"].is_array() {
+                assert!(model.vectors(std::slice::from_ref(&pair), Pooling::Mean).is_err(), "{name}");
             }
             // The file does not say how to make vectors, as it has a classifier.
             model.config.pooling = Some(Pooling::Mean);

@@ -32,7 +32,7 @@ A 1 de enero de 2027. La columna de llama.cpp sale de leer sus fuentes (las de l
 | Otros expertos | 🟡 dots.llm1 | MiniMax, Kimi, Grok, DBRX, Hunyuan MoE... |
 | Recurrentes | ✅ Mamba, Mamba 2, RWKV 7 | RWKV 6, LFM 2, Kimi Linear |
 | Híbridas | ✅ Falcon-H1, Jamba | Plamo 2, Zaya |
-| Encoders y embeddings | ✅ BERT, RoBERTa, XLM-R, ModernBERT, Nomic Embed, EuroBERT, Jina v2 y v3, Sentence-T5, EmbeddingGemma, Qwen3-Embedding | NeoBERT, Nomic con expertos |
+| Encoders y embeddings | ✅ BERT, RoBERTa, XLM-R, ModernBERT, NeoBERT, Nomic Embed v1.5 y v2, EuroBERT, Jina v2 y v3, Sentence-T5, EmbeddingGemma, Qwen3-Embedding | |
 | Lee un texto y escribe otro | ✅ T5 (FLAN-T5) | mT5 y MADLAD, sin probar |
 | Difusión de texto | | Dream, LLaDA |
 | **Una que el programa no trae** | ✅ `--arch ARCHIVO.json`, sin recompilar; llama.cpp no lo tiene | |
@@ -113,6 +113,8 @@ Proporción frente a llama.cpp: más de 1, gana inferllm-rs. Son medidas de fech
 | Herramientas y razonamiento: Qwen, GLM, DeepSeek, Kimi, MiniMax, Mistral, Gemma, LLaMA | ✅ contra sus plantillas | ✅ |
 | Los de gpt-oss | 🟡 contra su plantilla, sin el modelo | ✅ |
 | Embeddings y rerank | ✅ | ✅ |
+| Clasificadores de varias clases | ✅ `/classify`, con nombres y probabilidades | 🟡 `llama-embedding`, sin normalizar; en `/rerank`, solo la primera clase |
+| Modelos de decisión (Lev, OpenJev, LFM2-D1...) | ❌ | ✅ |
 | Imagen, sonido y voz | ❌ | ✅ |
 | HTTPS, servidores MCP | ❌ | ✅ |
 | Traducción sin conexión (OPUS-MT, MADLAD, Hy-MT2) | ✅ `translate` | ❌ |

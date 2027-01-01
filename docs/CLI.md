@@ -19,6 +19,7 @@ Las opciones van como `--nombre valor` o `--nombre=valor`; repetidas, cuenta la 
 | `bench` | Tokens por segundo, como `llama-bench` |
 | `embed` | El vector del texto de `-p`, o de cada línea de `-f`, como una lista JSON por línea |
 | `rerank` | Ordena las líneas de `-f` según lo que responden a la pregunta de `-p`, con su puntuación |
+| `classify` | La probabilidad de cada clase para el texto de `-p`, o para cada línea de `-f`, de más a menos, como una lista JSON por línea. Con los dos, cada línea se lee tras el texto de `-p` |
 | `perplexity`, `imatrix` | Como `llama-perplexity` y `llama-imatrix` |
 | `convert` | Escribe un GGUF, cuantizado o no |
 | `gptq`, `awq` | Calibra un directorio de Hugging Face |
