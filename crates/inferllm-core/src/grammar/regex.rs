@@ -9,12 +9,15 @@ use forja::Result;
 /// Groups one inside another. Each can keep two rules open, and those of a text are limited: [`super::MAX_DEPTH`].
 const MAX_GROUPS: usize = 50;
 
-enum Node {
+pub(super) enum Node {
     /// One character of these ranges.
     Char(Vec<(u32, u32)>),
     Sequence(Vec<Node>),
     Any(Vec<Node>),
-    Repeat(Box<Node>, usize, Option<usize>),
+    /// So many times, and whether it prefers the fewest, which changes where a match ends but not whether there is one.
+    Repeat(Box<Node>, usize, Option<usize>, bool),
+    /// `(...)`, whose place counts in a [`search`](super::search).
+    Group(Box<Node>),
     /// `^` and `$`.
     Start,
     End,
@@ -26,12 +29,17 @@ struct Parser {
     groups: usize,
 }
 
-pub(super) fn parse(src: &str) -> Result<Grammar> {
+pub(super) fn tree(src: &str) -> Result<Node> {
     let mut parser = Parser { src: src.chars().collect(), pos: 0, groups: 0 };
     let node = parser.any()?;
     if parser.pos < parser.src.len() {
         return parser.fail("')' without its '('");
     }
+    Ok(node)
+}
+
+pub(super) fn parse(src: &str) -> Result<Grammar> {
+    let node = tree(src)?;
     let mut builder = Builder::new();
     let root = builder.reserve("root");
     let body = builder.node(&node, true, true)?;
@@ -136,12 +144,11 @@ impl Parser {
             _ => return Ok(node),
         };
         self.pos += 1;
-        // To take as few as possible matches the same whole texts.
-        self.eat("?");
+        let lazy = self.eat("?");
         if let Some('*' | '+' | '?' | '{') = self.peek() {
             return self.fail("a repetition of a repetition needs a group");
         }
-        Ok(Node::Repeat(node.into(), min, max))
+        Ok(Node::Repeat(node.into(), min, max, lazy))
     }
 
     fn number(&mut self) -> Result<Option<usize>> {
@@ -161,7 +168,8 @@ impl Parser {
 
     fn group(&mut self) -> Result<Node> {
         self.pos += 1;
-        if self.eat("?") && !self.eat(":") {
+        let plain = self.eat("?:");
+        if !plain && self.eat("?") {
             // The name of a group changes nothing.
             self.eat("P");
             let named = self.eat("<") && self.peek().is_some_and(|c| c.is_alphabetic() || c == '_');
@@ -181,7 +189,7 @@ impl Parser {
         if !self.eat(")") {
             return self.fail("'(' without its ')'");
         }
-        Ok(inside)
+        Ok(if plain { inside } else { Node::Group(inside.into()) })
     }
 
     /// The characters of a `\` and what follows.
@@ -276,6 +284,7 @@ impl Builder {
             Node::Start => return Err(err("regex: ^ can only be at the start (as a character it is \\^)")),
             Node::End => return Err(err("regex: $ can only be at the end (as a character it is \\$)")),
             Node::Char(ranges) => self.chars(ranges),
+            Node::Group(inside) => self.node(inside, first, last)?,
             Node::Sequence(all) => {
                 let mut out = Vec::new();
                 for (i, node) in all.iter().enumerate() {
@@ -290,7 +299,7 @@ impl Builder {
                 self.set(id, alts);
                 vec![Elem::Rule(id)]
             }
-            Node::Repeat(node, min, max) => {
+            Node::Repeat(node, min, max, _) => {
                 let one = self.node(node, false, false)?;
                 self.repeat(one, *min, *max)?
             }

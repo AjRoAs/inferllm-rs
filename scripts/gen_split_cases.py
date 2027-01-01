@@ -80,7 +80,16 @@ for t in TEXTS + MORE:
 
 GPT2 = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
 CJK = r"[一-龥ࠀ-一가-퟿]+"
+DEFAULT = [r"[\p{P}$+<=>^~|]+", GPT2, r"\p{N}+", r"[0-9][0-9][0-9]"]
+CONTRACTIONS = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+GPT_4O = TEKKEN.replace("]+|[^", "]+" + CONTRACTIONS + "[^", 1).replace("]*|\\p{N}", "]*" + CONTRACTIONS + "\\p{N}{1,3}")
 STEPS = {
+    "default": DEFAULT,
+    # Its `tokenizer.json`, which has a sign more than llama.cpp, and cuts the digits once they are bytes: only those of ASCII.
+    "falcon": [r"[\p{P}$+<=>^~|`]+", GPT2, r"[0-9]+", r"[0-9][0-9][0-9]"],
+    "falcon-h1": [r"[\p{P}$+<=>^`|~]+", TEKKEN],
+    "gpt-4o": [GPT_4O],
+    "bloom": [r" ?[^(\s|.,!?…。，、।۔،)]+"],
     "gpt-2": [GPT2],
     "smollm": [r"\p{N}", GPT2],
     "falcon3": [r"[\p{P}$+<=>^`|~]+", GPT2],
@@ -92,8 +101,10 @@ STEPS = {
     # The letters of DeepSeek LLM are a list, of which these texts only have these.
     "deepseek-llm": [r"[\r\n]", r"\s?[A-Za-zÀ-ÖØ-öø-ƺ]+", r"\s?[!-/:-~！-／：-～‘-‟　-。]+", r"\s+$", CJK, r"\p{N}"],
 }
+# Digits in threes, contractions and words with both cases.
+DIGITS = ["123456 1234 ½123 12½ `x` $5 a=b", "I'LLbe It'Sx don't HTTP're 'RE x's/y"]
 for name, steps in STEPS.items():
-    for t in TEXTS + MORE:
+    for t in TEXTS + MORE + (DIGITS + CASES if name in ("default", "falcon", "falcon-h1", "gpt-4o") else []):
         words = [t]
         for pattern in steps:
             words = isolate(pattern, words)

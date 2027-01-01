@@ -3,7 +3,7 @@
 mod small;
 
 use inferllm_rs::Source;
-use inferllm_rs::grammar::Grammar;
+use inferllm_rs::grammar::{Grammar, Trigger};
 use small::{Dir, setup, write};
 
 /// Tokens by themselves, with those of a model whose 256 is `he`, 257 `hel` and 258 ends the text.
@@ -92,7 +92,12 @@ fn lazy_grammars() {
     let vocab: Vec<Vec<u8>> = (0..tokenizer.vocab_size() as u32).map(|id| tokenizer.bytes(id, false)).collect();
     let id = |b: u8| vocab.iter().position(|x| *x == [b]).unwrap() as u32;
     let start = |src: &str, words: &[&str], tokens: &[u32]| {
-        let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+        // Those between two `/` are regular expressions.
+        let of = |w: &&str| match w.strip_prefix('/').and_then(|w| w.strip_suffix('/')) {
+            Some(src) => Trigger::Regex(src.to_string()),
+            None => Trigger::Text(w.to_string()),
+        };
+        let words: Vec<Trigger> = words.iter().map(of).collect();
         Grammar::gbnf_of(src, &tokenizer).unwrap().lazy(&tokenizer, &words, tokens).unwrap().state()
     };
     // The trigger can start and end inside a token: 256 is "he" and 257 "hel".
@@ -110,6 +115,19 @@ fn lazy_grammars() {
     st.accept(id(b'x'), b"x");
     st.accept(id(b'7'), b"7");
     assert!(st.is_over());
+    // By a regular expression, from its group on, in the middle of a token.
+    let mut st = start("root ::= \"lhx\"", &["zzz", "/z[^z]*?e(l+)h/"], &[]);
+    for id in [257, id(b'z'), 257] {
+        st.accept(id, &vocab[id as usize]);
+        assert!(st.is_waiting());
+    }
+    st.accept(256, b"he");
+    assert!(!st.is_waiting() && st.is_dead());
+    let mut st = start("root ::= \"lhx\"", &["/z[^z]*?e(l+)h/"], &[]);
+    for id in [id(b'z'), 257, id(b'h'), id(b'x')] {
+        st.accept(id, &vocab[id as usize]);
+    }
+    assert!(st.is_over());
     // What the token of the trigger brings and the grammar does not take.
     let mut st = start("root ::= \"hh\"", &["h"], &[]);
     st.accept(256, b"he");
@@ -122,7 +140,9 @@ fn lazy_grammars() {
     }
     st.accept(256, b"he");
     assert!(!st.is_waiting() && st.allowed_tokens(&vocab, |_| false)[id(b'!') as usize]);
-    let lazy = |words: &[String], tokens: &[u32]| Grammar::json_object().lazy(&tokenizer, words, tokens);
-    assert!(lazy(&[], &[]).is_err() && lazy(&[String::new()], &[]).is_err());
+    let lazy = |words: &[Trigger], tokens: &[u32]| Grammar::json_object().lazy(&tokenizer, words, tokens);
+    assert!(lazy(&[], &[]).is_err() && lazy(&[Trigger::Text(String::new())], &[]).is_err());
+    let large = Trigger::WholeRegex("a{3000}".into());
+    assert!(lazy(std::slice::from_ref(&large), &[]).is_ok() && lazy(&[large.clone(), large], &[]).is_err());
     assert!(lazy(&[], &[258]).is_err() && lazy(&[], &[99_999]).is_err());
 }

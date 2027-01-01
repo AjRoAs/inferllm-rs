@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 mod regex;
+mod search;
 
 /// The last character of Unicode.
 const LAST_CHAR: u32 = 0x10ffff;
@@ -185,16 +186,40 @@ pub struct Grammar {
 /// What the text has to have before the grammar counts: see [`Grammar::lazy`].
 #[derive(Debug)]
 struct Lazy {
-    words: Vec<Vec<u8>>,
+    /// The first one that the text has counts.
+    looks: Vec<Look>,
+    /// The bytes of the longest word, if all are words.
+    longest: Option<usize>,
     tokens: Vec<u32>,
     /// The text of all the tokens of control.
     control: BTreeMap<u32, Vec<u8>>,
 }
 
-/// The end of a text without a trigger, where one can have started.
+/// A text that makes a [lazy grammar](Grammar::lazy) start to count.
+#[derive(Clone, Debug)]
+pub enum Trigger {
+    Text(String),
+    /// A regular expression somewhere in the text. The grammar counts from its first group that is not empty on, or
+    /// from the start of the match if there is none. It takes the same as [`Grammar::regex`], with `^` and `$` anywhere,
+    /// up to some size.
+    Regex(String),
+    /// One that has to match all the text so far.
+    WholeRegex(String),
+}
+
+#[derive(Debug)]
+enum Look {
+    Word(Vec<u8>),
+    Regex(search::Search),
+}
+
+/// The end of a text without a trigger, where one can have started. All of it, with regular expressions.
 #[derive(Clone, Debug, Default)]
 struct Waiting {
     text: Vec<u8>,
+    /// How far each regular expression is, and how much of the text they have read: whole characters.
+    searches: Vec<search::Searching>,
+    read: usize,
     /// Each token and where it starts.
     tokens: Vec<(u32, usize)>,
 }
@@ -526,22 +551,37 @@ impl Grammar {
         Ok(self)
     }
 
-    /// The same, but any text is good until one of `words` or of `tokens` comes. The grammar counts from the start of
+    /// The same, but any text is good until one of `triggers` or of `tokens` comes. The grammar counts from the start of
     /// it on, so its rules have to take it too.
-    pub fn lazy(mut self, tokenizer: &Tokenizer, words: &[String], tokens: &[u32]) -> Result<Grammar> {
-        if words.is_empty() && tokens.is_empty() {
+    pub fn lazy(mut self, tokenizer: &Tokenizer, triggers: &[Trigger], tokens: &[u32]) -> Result<Grammar> {
+        if triggers.is_empty() && tokens.is_empty() {
             return Err(err("it waits for a trigger and there is none"));
         }
-        if words.iter().any(String::is_empty) {
-            return Err(err("an empty trigger"));
+        let mut looks = Vec::new();
+        for trigger in triggers {
+            looks.push(match trigger {
+                Trigger::Text(text) | Trigger::Regex(text) | Trigger::WholeRegex(text) if text.is_empty() => {
+                    return Err(err("an empty trigger"));
+                }
+                Trigger::Text(text) => Look::Word(text.clone().into_bytes()),
+                Trigger::Regex(src) => Look::Regex(search::Search::new(src, false)?),
+                Trigger::WholeRegex(src) => Look::Regex(search::Search::new(src, true)?),
+            });
+        }
+        // Each character goes through all of them.
+        let sizes = looks.iter().map(|look| if let Look::Regex(search) = look { search.size() } else { 0 });
+        if sizes.sum::<usize>() > search::MAX_SIZE {
+            return Err(err("the regular expressions of the triggers are too large together"));
         }
         let count = tokenizer.vocab_size() as u32;
         if let Some(id) = tokens.iter().find(|&&id| id >= count || tokenizer.is_end(id)) {
             return Err(err(format!("the token {id} cannot be a trigger: the model does not have it, or it ends the text")));
         }
         let control = |id| Some((id, tokenizer.bytes(id, true))).filter(|x| !x.1.is_empty() && tokenizer.bytes(id, false).is_empty());
+        let words: Option<Vec<usize>> = looks.iter().map(|look| if let Look::Word(w) = look { Some(w.len()) } else { None }).collect();
         self.lazy = Some(Arc::new(Lazy {
-            words: words.iter().map(|w| w.clone().into_bytes()).collect(),
+            longest: words.map(|all| all.into_iter().max().unwrap_or(1)),
+            looks,
             tokens: tokens.to_vec(),
             control: (0..count).filter_map(control).collect(),
         }));
@@ -570,13 +610,45 @@ impl Grammar {
             lost: false,
             kept: 0,
             now: 0,
-            waiting: self.lazy.as_ref().map(|_| Waiting::default()),
+            waiting: self.lazy.as_ref().map(|lazy| Waiting { searches: lazy.searches().map(search::Search::start).collect(), ..Waiting::default() }),
         };
         state.keep(NONE);
         let first = (0..self.shape.rules[0].len()).map(|alt| (Pos { rule: 0, alt, elem: 0 }, DONE)).collect();
         let first = state.expand(first);
         state.now = state.keep(first);
         state
+    }
+}
+
+impl Lazy {
+    fn searches(&self) -> impl Iterator<Item = &search::Search> {
+        self.looks.iter().filter_map(|look| if let Look::Regex(search) = look { Some(search) } else { None })
+    }
+}
+
+impl Waiting {
+    /// Where the grammar starts to count, if what is new in the text has a trigger.
+    fn look(&mut self, lazy: &Lazy) -> Option<usize> {
+        if lazy.longest.is_none() {
+            // A character that is not whole waits for the rest.
+            while let Some(rest) = self.text.get(self.read..).filter(|rest| !rest.is_empty()) {
+                let next = match std::str::from_utf8(&rest[..rest.len().min(4)]) {
+                    Ok(text) => text.chars().next().map(|c| (c, c.len_utf8())),
+                    Err(e) if e.valid_up_to() > 0 => {
+                        String::from_utf8_lossy(&rest[..e.valid_up_to()]).chars().next().map(|c| (c, c.len_utf8()))
+                    }
+                    Err(e) => e.error_len().map(|len| ('\u{fffd}', len)),
+                };
+                let Some((c, len)) = next else { break };
+                lazy.searches().zip(&mut self.searches).for_each(|(search, now)| search.read(now, c, len));
+                self.read += len;
+            }
+        }
+        let mut searches = self.searches.iter();
+        lazy.looks.iter().find_map(|look| match look {
+            Look::Word(word) => self.text.windows(word.len()).position(|w| w == word),
+            Look::Regex(search) => search.found(searches.next()?),
+        })
     }
 }
 
@@ -627,8 +699,7 @@ impl GrammarState {
         }
         had.tokens.push((id, had.text.len()));
         had.text.extend_from_slice(bytes);
-        let found = |word: &Vec<u8>| had.text.windows(word.len()).position(|w| w == word);
-        if let Some(start) = lazy.words.iter().find_map(found) {
+        if let Some(start) = had.look(&lazy) {
             let ends = had.tokens.iter().skip(1).map(|x| x.1).chain([had.text.len()]);
             for (&(id, from), to) in had.tokens.iter().zip(ends).filter(|x| x.1 > start) {
                 self.read(id, &had.text[from.max(start)..to]);
@@ -636,7 +707,10 @@ impl GrammarState {
             return;
         }
         // Only the start of a word can be of use.
-        let longest = lazy.words.iter().map(Vec::len).max().unwrap_or(1);
+        let Some(longest) = lazy.longest else {
+            self.waiting = Some(had);
+            return;
+        };
         let old = (had.text.len() + 1).saturating_sub(longest);
         let gone = had.tokens.partition_point(|x| x.1 <= old).saturating_sub(1);
         let from = had.tokens[gone].1;

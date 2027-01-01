@@ -53,6 +53,10 @@ pub struct Loop {
     pub length: usize,
     pub previous: Value,
     pub next: Value,
+    /// How many loops of a recursive one are around this one.
+    pub depth0: usize,
+    /// Which loop a call repeats, if it is recursive.
+    pub recursive: Option<usize>,
 }
 
 #[derive(PartialEq, Eq, Hash)]

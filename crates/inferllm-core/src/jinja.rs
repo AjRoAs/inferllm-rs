@@ -6,15 +6,15 @@
 //! is done, which bounds both its time and its memory; expressions, calls and values have a
 //! maximum depth.
 //!
-//! It has what real templates use: `if`, `for`, `set`, `macro`, `filter`, `break`, `continue`,
-//! namespaces and the filters, tests and methods of [`builtins`]. There is no inheritance, no
-//! `include`, no `call` blocks and no recursive loops.
+//! It has what real templates use: `if`, `for`, `set`, `macro`, `call`, `filter`, `break`,
+//! `continue`, namespaces and the filters, tests and methods of [`builtins`]. What names another
+//! template (`include`, `import`, `extends`) is an error: a model has only one.
 
 mod builtins;
 mod parse;
 mod value;
 
-use parse::{Args, Block, Expr, Macro, Node, Stmt, Target};
+use parse::{Args, Block, Expr, For, Macro, Node, Stmt, Target};
 use serde_json::{Map, Value as Json};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -91,9 +91,9 @@ impl Jinja {
     pub fn render(&self, vars: &Map<String, Json>) -> Result<String, Fail> {
         deep(|| {
             let mut run = Run {
-                scopes: vec![HashMap::new()],
-                base: 0,
+                scope: Rc::default(),
                 macros: Vec::new(),
+                loops: Vec::new(),
                 out: String::new(),
                 left: Cell::new(BUDGET),
                 nesting: Cell::new(0),
@@ -102,7 +102,7 @@ impl Jinja {
                 let v = Value::from_json(v)?;
                 let given = 16u64.saturating_mul(v.size());
                 run.left.set(run.left.get().saturating_add(given));
-                run.scopes[0].insert(name, v);
+                run.scope.vars.borrow_mut().insert(name, v);
             }
             run.block(&self.body)?;
             Ok(run.out)
@@ -124,11 +124,20 @@ struct Given<'t> {
     named: Vec<(&'t str, Value)>,
 }
 
+/// Variables, and the scope around them in the text of the template.
+#[derive(Default)]
+struct Scope<'t> {
+    vars: RefCell<HashMap<&'t str, Value>>,
+    above: Option<Rc<Scope<'t>>>,
+}
+
 struct Run<'t> {
-    scopes: Vec<HashMap<&'t str, Value>>,
-    /// A macro sees the scopes from this one on, and the first.
-    base: usize,
-    macros: Vec<&'t Macro>,
+    scope: Rc<Scope<'t>>,
+    /// Each with the scope where it was defined, which is the one it sees. Values have only its
+    /// index, so that no scope holds itself.
+    macros: Vec<(&'t Macro, Rc<Scope<'t>>)>,
+    /// The same for the recursive loops.
+    loops: Vec<(&'t For, Rc<Scope<'t>>)>,
     out: String,
     left: Cell<u64>,
     nesting: Cell<usize>,
@@ -173,9 +182,14 @@ impl<'t> Run<'t> {
         result
     }
 
-    fn find(&self, name: &str) -> Option<&Value> {
-        let own = self.scopes[self.base..].iter().rev();
-        own.chain(&self.scopes[..1]).find_map(|s| s.get(name))
+    fn find(&self, name: &str) -> Option<Value> {
+        let all = std::iter::successors(Some(&self.scope), |s| s.above.as_ref());
+        all.map(|s| s.vars.borrow().get(name).cloned()).find_map(|v| v)
+    }
+
+    /// Sets a variable in the innermost scope.
+    fn define(&mut self, name: &'t str, value: Value) {
+        self.scope.vars.borrow_mut().insert(name, value);
     }
 
     fn block(&mut self, body: &'t [Stmt]) -> Result<Flow, Fail> {
@@ -202,10 +216,7 @@ impl<'t> Run<'t> {
 
     fn assign(&mut self, target: &'t Target, value: Value) -> Result<(), Fail> {
         match target {
-            Target::Name(name) => {
-                let scope = self.scopes.last_mut().expect("one at least");
-                scope.insert(name, value);
-            }
+            Target::Name(name) => self.define(name, value),
             Target::Attribute(name, field) => {
                 let Some(Value::Namespace(ns)) = self.find(name) else {
                     return fail(format!("{name} is not a namespace"));
@@ -248,13 +259,14 @@ impl<'t> Run<'t> {
                 }
                 return self.block(other);
             }
-            Block::For {
-                target,
-                list,
-                only,
-                body,
-                empty,
-            } => return self.repeat(target, list, only.as_ref(), body, empty),
+            Block::For(f) => {
+                let list = self.eval(&f.list)?;
+                let again = f.recursive.then(|| {
+                    self.loops.push((f, self.scope.clone()));
+                    self.loops.len() - 1
+                });
+                return self.repeat(f, &list, again, 0);
+            }
             Block::Set(target, e) => {
                 let v = self.eval(e)?;
                 self.assign(target, v)?;
@@ -264,16 +276,21 @@ impl<'t> Run<'t> {
                 self.assign(target, v)?;
             }
             Block::Macro(m) => {
-                let v = Value::Macro(self.macros.len());
-                self.macros.push(m);
-                let scope = self.scopes.last_mut().expect("one at least");
-                scope.insert(&m.name, v);
+                let v = self.make_macro(m);
+                self.define(&m.name, v);
+            }
+            Block::Call(f, args, body) => {
+                let f = self.eval(f)?;
+                let mut args = self.args(args)?;
+                args.named.push(("caller", self.make_macro(body)));
+                let v = self.call(&f, args)?;
+                self.spend(v.size())?;
+                v.write(&mut self.out);
             }
             Block::Filter(chain, body) => {
                 let v = self.scoped(|run| {
                     let text = run.capture(body)?;
-                    let scope = run.scopes.last_mut().expect("just made");
-                    scope.insert(parse::FILTERED, text);
+                    run.define(parse::FILTERED, text);
                     run.eval(chain)
                 })?;
                 self.spend(v.size())?;
@@ -286,23 +303,37 @@ impl<'t> Run<'t> {
         Ok(Flow::Next)
     }
 
-    /// Runs `f` with a scope of its own.
+    /// Runs `f` with a scope of its own, inside the present one.
     fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, Fail>) -> Result<T, Fail> {
-        self.scopes.push(HashMap::new());
+        self.within(self.scope.clone(), f)
+    }
+
+    /// Runs `f` with a scope of its own, inside `above`.
+    fn within<T>(
+        &mut self,
+        above: Rc<Scope<'t>>,
+        f: impl FnOnce(&mut Self) -> Result<T, Fail>,
+    ) -> Result<T, Fail> {
+        let new = Rc::new(Scope { vars: RefCell::default(), above: Some(above) });
+        let before = std::mem::replace(&mut self.scope, new);
         let result = f(self);
-        self.scopes.pop();
+        self.scope = before;
         result
+    }
+
+    fn make_macro(&mut self, m: &'t Macro) -> Value {
+        self.macros.push((m, self.scope.clone()));
+        Value::Macro(self.macros.len() - 1)
     }
 
     fn repeat(
         &mut self,
-        target: &'t Target,
-        list: &'t Expr,
-        only: Option<&'t Expr>,
-        body: &'t [Stmt],
-        empty: &'t [Stmt],
+        f: &'t For,
+        list: &Value,
+        recursive: Option<usize>,
+        depth0: usize,
     ) -> Result<Flow, Fail> {
-        let list = self.eval(list)?;
+        let For { target, only, body, empty, .. } = f;
         self.spend(list.len()? as u64)?;
         let mut items = list.elements()?;
         if let Some(only) = only {
@@ -333,11 +364,12 @@ impl<'t> Run<'t> {
                 length: items.len(),
                 previous: beside(i.checked_sub(1)),
                 next: beside(Some(i + 1)),
+                depth0,
+                recursive,
             };
             let flow = self.scoped(|run| {
                 run.assign(target, items[i].clone())?;
-                let scope = run.scopes.last_mut().expect("just made");
-                scope.insert("loop", Value::Loop(Rc::new(info)));
+                run.define("loop", Value::Loop(Rc::new(info)));
                 run.block(body)
             })?;
             if flow == Flow::Break {
@@ -372,7 +404,7 @@ impl<'t> Run<'t> {
         Ok(match node {
             Node::Literal(l) => l.value(),
             Node::Name(name) => match self.find(name) {
-                Some(v) => v.clone(),
+                Some(v) => v,
                 None => builtins::global(name).map_or(Value::Undefined, Value::Global),
             },
             Node::List(all) => {
@@ -671,46 +703,59 @@ impl<'t> Run<'t> {
 
     fn call(&mut self, f: &Value, args: Given<'t>) -> Result<Value, Fail> {
         match f {
-            Value::Macro(i) => self.call_macro(self.macros[*i], args),
+            Value::Macro(i) => {
+                let (m, scope) = &self.macros[*i];
+                self.call_macro(m, scope.clone(), args)
+            }
+            Value::Loop(l) => {
+                let Some(i) = l.recursive else {
+                    return fail("a call to a loop that is not recursive");
+                };
+                let ([list], []) = (&args.plain[..], &args.named[..]) else {
+                    return fail("a recursive loop takes one list");
+                };
+                let (f, scope) = &self.loops[i];
+                let (f, scope) = (*f, scope.clone());
+                let before = std::mem::take(&mut self.out);
+                let result = self.within(scope, |run| run.repeat(f, list, l.recursive, l.depth0 + 1));
+                let text = std::mem::replace(&mut self.out, before);
+                result?;
+                self.text(text)
+            }
             Value::Global(name) => self.call_global(name, args),
             Value::Method(m) => self.call_method(&m.0, m.1, args),
             other => fail(format!("{} is not a function", other.kind())),
         }
     }
 
-    fn call_macro(&mut self, m: &'t Macro, args: Given<'t>) -> Result<Value, Fail> {
+    fn call_macro(&mut self, m: &'t Macro, above: Rc<Scope<'t>>, args: Given<'t>) -> Result<Value, Fail> {
         if args.plain.len() > m.params.len() {
             return fail(format!("too many arguments for {}", m.name));
         }
-        let mut scope = HashMap::new();
-        for ((name, _), v) in m.params.iter().zip(args.plain) {
-            scope.insert(name.as_str(), v);
-        }
-        for (name, v) in args.named {
-            if !m.params.iter().any(|(p, _)| p == name) {
-                return fail(format!("{} has no argument {name}", m.name));
+        self.within(above, |run| {
+            if m.calls && m.params.iter().all(|(p, _)| p != "caller") {
+                run.define("caller", Value::Undefined);
             }
-            scope.insert(name, v);
-        }
-        let base = std::mem::replace(&mut self.base, self.scopes.len());
-        self.scopes.push(scope);
-        let result = self.macro_body(m);
-        self.scopes.truncate(self.base);
-        self.base = base;
-        result
-    }
-
-    fn macro_body(&mut self, m: &'t Macro) -> Result<Value, Fail> {
-        for (name, default) in &m.params {
-            if !self.scopes[self.base].contains_key(name.as_str()) {
-                let v = match default {
-                    Some(e) => self.eval(e)?,
-                    None => Value::Undefined,
-                };
-                self.scopes[self.base].insert(name, v);
+            for ((name, _), v) in m.params.iter().zip(args.plain) {
+                run.define(name, v);
             }
-        }
-        self.capture(&m.body)
+            for (name, v) in args.named {
+                if !(m.calls && name == "caller") && !m.params.iter().any(|(p, _)| p == name) {
+                    return fail(format!("{} has no argument {name}", m.name));
+                }
+                run.define(name, v);
+            }
+            for (name, default) in &m.params {
+                if !run.scope.vars.borrow().contains_key(name.as_str()) {
+                    let v = match default {
+                        Some(e) => run.eval(e)?,
+                        None => Value::Undefined,
+                    };
+                    run.define(name, v);
+                }
+            }
+            run.capture(&m.body)
+        })
     }
 }
 
@@ -737,6 +782,8 @@ fn attribute(a: &Value, name: &str) -> Result<Value, Fail> {
             "length" => Value::Int(l.length as i64),
             "previtem" => l.previous.clone(),
             "nextitem" => l.next.clone(),
+            "depth0" => Value::Int(l.depth0 as i64),
+            "depth" => Value::Int(l.depth0 as i64 + 1),
             _ => Value::Undefined,
         },
         _ => method(a, name),

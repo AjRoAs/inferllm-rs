@@ -1,7 +1,8 @@
-//! `tokenizer.json` of Hugging Face in the keys of GGUF: byte-level BPE, and the BPE of SentencePiece
-//! (LLaMA 2, Mistral and Gemma).
+//! `tokenizer.json` of Hugging Face in the keys of GGUF: byte-level BPE, the BPE of SentencePiece
+//! (LLaMA 2, Mistral and Gemma), its Unigram (T5, XLM-RoBERTa) and WordPiece (BERT).
 
 use super::{Metadata, bad, read_json};
+use crate::tokenizer::MASKS;
 use forja::Result;
 use forja::io::gguf::Value;
 use forja::io::{Piece, PieceKind, sentence_pieces};
@@ -62,7 +63,7 @@ fn tokenizer_json(dir: &Path, about: &Json) -> Result<Json> {
 
 /// The regular expressions that cut text into words, and llama.cpp's names for them. Where there are
 /// several, one in each line, each one cuts what the ones before left.
-pub(super) const SPLITS: [(&str, &str); 14] = [
+pub(super) const SPLITS: [(&str, &str); 20] = [
     (
         r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
         "qwen2",
@@ -136,6 +137,33 @@ pub(super) const SPLITS: [(&str, &str); 14] = [
          \\p{N}",
         "deepseek-llm",
     ),
+    // The same as `qwen2`, in other words.
+    (
+        "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+",
+        "stablelm2",
+    ),
+    (
+        r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+",
+        "bailingmoe",
+    ),
+    (
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        "gpt-4o",
+    ),
+    (
+        "punctuation\n\
+         [^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+\n\
+         [0-9]",
+        "falcon-h1",
+    ),
+    (
+        "punctuation\n\
+         's|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+\n\
+         \\p{N}+\n\
+         [0-9][0-9][0-9]",
+        "falcon",
+    ),
+    (" ?[^(\\s|[.,!?…。，、।۔،])]+", "bloom"),
 ];
 
 /// The regular expression that a step of byte-level BPE cuts text by, as in [`SPLITS`].
@@ -143,11 +171,9 @@ fn cut(step: &Json) -> Result<Option<&str>> {
     let kind = step["type"].as_str();
     Ok(match kind {
         Some("Split") if step["pattern"]["Regex"].is_string() => step["pattern"]["Regex"].as_str(),
-        Some("Digits") if step["individual_digits"] == true => Some(r"\p{N}"),
+        Some("Digits") => Some(if step["individual_digits"] == true { r"\p{N}" } else { r"\p{N}+" }),
         Some("Punctuation") if step["behavior"] == "Contiguous" => Some("punctuation"),
-        Some("ByteLevel") if step["add_prefix_space"] != true => {
-            (step["use_regex"] != false).then_some(SPLITS[5].0)
-        }
+        Some("ByteLevel") => (step["use_regex"] != false).then_some(SPLITS[5].0),
         _ => return Err(wrong(format!("pre-tokenizer {step} is not supported"))),
     })
 }
@@ -264,11 +290,18 @@ pub(super) fn tokenizer_metadata(
     pieces: &[Piece],
 ) -> Result<Metadata> {
     let model = &file["model"];
+    // Files of older versions do not say which it is.
+    if model["type"] == "WordPiece" || model["max_input_chars_per_word"].is_number() {
+        return wordpiece(file, about, config);
+    }
+    if model["type"] == "Unigram" || model["vocab"].is_array() {
+        return unigram(file, about, config);
+    }
     let bytes = steps(&file["pre_tokenizer"], "pretokenizers");
     let byte_level = bytes.iter().any(|p| p["type"] == "ByteLevel");
     let sentencepiece = !byte_level && model["byte_fallback"] == true;
     if model["type"] != "BPE" || !(byte_level || sentencepiece) {
-        return Err(wrong("only byte-level BPE and that of SentencePiece are supported"));
+        return Err(wrong("only byte-level BPE, that of SentencePiece, Unigram and WordPiece are supported"));
     }
 
     let merges = model["merges"].as_array().ok_or_else(|| wrong("no merges"))?;
@@ -370,17 +403,24 @@ pub(super) fn tokenizer_metadata(
         ids.insert(text, id);
     }
 
-    // A template that starts with a special token is what adds BOS.
-    let first = steps(&file["post_processor"], "processors")
-        .into_iter()
-        .find_map(|p| p["single"][0]["SpecialToken"]["id"].as_str())
-        .and_then(|token| ids.get(token).copied());
     // As text, or as an object that describes it.
     let named = |key: &str| {
         let token = &about[key];
         let text = token.as_str().or(token["content"].as_str())?;
         ids.get(text).copied()
     };
+    // A template that starts with a special token is what adds BOS. Models that read whole texts, such as RoBERTa,
+    // close them with their separator.
+    let (mut first, mut closing) = (None, None);
+    for step in steps(&file["post_processor"], "processors") {
+        let special = |part: Option<&Json>| ids.get(part?["SpecialToken"]["id"].as_str()?).copied();
+        if step["type"] == "RobertaProcessing" {
+            (first, closing) = (step["cls"][1].as_u64(), step["sep"][1].as_u64());
+        } else if let Some(all) = step["single"].as_array() {
+            first = first.or(special(all.first()));
+            closing = closing.or(special(all.last()).filter(|&id| Some(id) == named("sep_token")));
+        }
+    }
     // Several in LLaMA 3. The tokenizer knows the others by their names.
     let number = |key: &str| config[key].as_u64().or(config[key][0].as_u64());
     let special = [
@@ -388,10 +428,12 @@ pub(super) fn tokenizer_metadata(
         ("eos_token_id", named("eos_token").or(number("eos_token_id"))),
         ("unknown_token_id", named("unk_token")),
         ("padding_token_id", named("pad_token").or(number("pad_token_id"))),
+        ("seperator_token_id", closing),
     ];
 
     let mut out = Metadata::new();
     let mut put = |key: &str, v: Value| out.insert(format!("tokenizer.ggml.{key}"), v);
+    put("add_sep_token", Value::Bool(closing.is_some()));
     if sentencepiece {
         let (prefix, scheme) = space_prefix(file, about, config)?;
         put("model", Value::String("llama".into()));
@@ -403,10 +445,19 @@ pub(super) fn tokenizer_metadata(
         }
     } else {
         let normalizers = steps(&file["normalizer"], "normalizers");
-        if let Some(step) = normalizers.iter().find(|step| step["type"] != "NFC") {
+        if let Some(step) = normalizers.iter().find(|step| step["type"] != "NFC" && step["type"] != "NFKC") {
             return Err(wrong(format!("normalizer {step} is not supported")));
         }
         put("normalizer.nfc", Value::Bool(!normalizers.is_empty()));
+        put("normalizer.nfkc", Value::Bool(normalizers.iter().any(|step| step["type"] == "NFKC")));
+        put("ignore_merges", Value::Bool(model["ignore_merges"] == true));
+        // It goes before each word that another step leaves, so only alone is it before the text.
+        let space = bytes.iter().any(|p| p["type"] == "ByteLevel" && p["add_prefix_space"] == true);
+        if space && bytes.len() > 1 {
+            return Err(wrong("spaces added to words that are already cut are not supported"));
+        }
+        put("add_prefix_space", Value::Bool(space));
+        put("mask_lstrip", Value::Bool(mask_strips(&added)));
         let cuts = bytes.iter().filter_map(|p| cut(p).transpose()).collect::<Result<Vec<_>>>()?.join("\n");
         let split = SPLITS.iter().find(|(r, _)| *r == cuts);
         let (_, pre) = split.ok_or_else(|| wrong(format!("words cut by {cuts:?} are not supported")))?;
@@ -427,6 +478,203 @@ pub(super) fn tokenizer_metadata(
         out.insert("tokenizer.chat_template".into(), Value::String(template.into()));
     }
     Ok(out)
+}
+
+/// The tokens of a file whose texts need no merges, for [`whole_text`].
+struct Listed<'a> {
+    /// The model in GGUF.
+    model: &'a str,
+    tokens: Vec<(String, i32, f32)>,
+    /// What stands for text that no token covers.
+    unknown: u64,
+}
+
+/// Whether the blanks before the mask are part of it.
+fn mask_strips(added: &[Json]) -> bool {
+    added.iter().any(|t| t["lstrip"] == true && t["content"].as_str().is_some_and(|t| MASKS.contains(&t)))
+}
+
+/// What Unigram and WordPiece share: added tokens, and those that go first and last.
+fn whole_text(file: &Json, about: &Json, config: &Json, listed: Listed) -> Result<Metadata> {
+    let Listed { model, mut tokens, unknown } = listed;
+    // Rows of the table of embeddings without a token.
+    let size = (config["vocab_size"].as_u64().unwrap_or(0)).min(1 << 24) as usize;
+    for i in tokens.len()..size {
+        tokens.push((format!("[PAD{i}]"), UNUSED, -10000.0));
+    }
+    let added = file["added_tokens"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut ids = HashMap::new();
+    for t in added {
+        let (id, text) = (t["id"].as_u64(), t["content"].as_str());
+        let (Some(id), Some(text)) = (id, text) else { return Err(wrong(format!("added token {t}"))) };
+        if id > 1 << 24 {
+            return Err(wrong("numbers of tokens too large"));
+        }
+        for i in tokens.len()..=id as usize {
+            tokens.push((format!("[PAD{i}]"), UNUSED, -10000.0));
+        }
+        let kind = if t["special"] == true || looks_special(text) { CONTROL } else { USER_DEFINED };
+        tokens[id as usize] = (text.into(), kind, 0.0);
+        ids.insert(text, id);
+    }
+    if model == "t5" {
+        tokens[unknown as usize].1 = UNKNOWN;
+    }
+    // Only the tokens around the text: `$A` alone, or with one before, one after or both.
+    let posts = steps(&file["post_processor"], "processors");
+    let single = match &posts[..] {
+        [] => &[][..],
+        [p] if p["type"] == "TemplateProcessing" => p["single"].as_array().map(Vec::as_slice).unwrap_or_default(),
+        _ => return Err(wrong(format!("post-processor {} is not supported", file["post_processor"]))),
+    };
+    let special = |p: &Json| {
+        let id = p["SpecialToken"]["id"].as_str().and_then(|t| ids.get(t));
+        id.copied().ok_or_else(|| wrong(format!("post-processor {} is not supported", file["post_processor"])))
+    };
+    let (first, last) = match single {
+        [] => (None, None),
+        [t] if t["Sequence"].is_object() => (None, None),
+        [a, t] if t["Sequence"].is_object() => (Some(special(a)?), None),
+        [t, b] if t["Sequence"].is_object() => (None, Some(special(b)?)),
+        [a, _, b] => (Some(special(a)?), Some(special(b)?)),
+        _ => return Err(wrong(format!("post-processor {} is not supported", file["post_processor"]))),
+    };
+    let named = |key: &str| {
+        let token = &about[key];
+        ids.get(token.as_str().or(token["content"].as_str())?).copied()
+    };
+
+    let mut out = Metadata::new();
+    let mut put = |key: &str, v: Value| out.insert(format!("tokenizer.ggml.{key}"), v);
+    put("model", Value::String(model.into()));
+    put("pre", Value::String("default".into()));
+    put("token_type", Value::Array(tokens.iter().map(|t| Value::I32(t.1)).collect()));
+    put("scores", Value::Array(tokens.iter().map(|t| Value::F32(t.2)).collect()));
+    put("tokens", Value::Array(tokens.into_iter().map(|t| Value::String(t.0)).collect()));
+    put("add_bos_token", Value::Bool(first.is_some()));
+    let (end, add_end) = if model == "t5" { ("eos_token_id", "add_eos_token") } else { ("seperator_token_id", "add_sep_token") };
+    put(add_end, Value::Bool(last.is_some()));
+    put("mask_lstrip", Value::Bool(mask_strips(added)));
+    for (key, id) in [
+        ("unknown_token_id", Some(unknown)),
+        ("padding_token_id", named("pad_token")),
+        ("mask_token_id", named("mask_token")),
+        ("bos_token_id", first.or(named("bos_token")).or(named("cls_token"))),
+        (end, last.or(named("eos_token")).or(named("sep_token"))),
+    ] {
+        if let Some(id) = id {
+            put(key, Value::U32(id as u32));
+        }
+    }
+    if let Some(template) = about["chat_template"].as_str() {
+        out.insert("tokenizer.chat_template".into(), Value::String(template.into()));
+    }
+    Ok(out)
+}
+
+fn wordpiece(file: &Json, about: &Json, config: &Json) -> Result<Metadata> {
+    let (model, how) = (&file["model"], &file["normalizer"]);
+    if how["type"] != "BertNormalizer" || how["clean_text"] != true || how["handle_chinese_chars"] != true {
+        return Err(wrong(format!("normalizer {how} is not supported with WordPiece")));
+    }
+    if file["pre_tokenizer"]["type"] != "BertPreTokenizer" {
+        return Err(wrong(format!("pre-tokenizer {} is not supported with WordPiece", file["pre_tokenizer"])));
+    }
+    if model["continuing_subword_prefix"] != "##" || model["max_input_chars_per_word"] != crate::tokenizer::LONGEST_WORD {
+        return Err(wrong("only WordPiece with \"##\" and words of up to 100 characters is supported"));
+    }
+    let vocabulary = model["vocab"].as_object().ok_or_else(|| wrong("no vocabulary"))?;
+    let mut tokens: Vec<(String, i32, f32)> =
+        (0..vocabulary.len()).map(|i| (format!("[PAD{i}]"), UNUSED, 0.0)).collect();
+    for (text, id) in vocabulary {
+        let id = id.as_u64().and_then(|id| tokens.get_mut(id as usize));
+        // As llama.cpp's converter: the mark goes on those that start a word.
+        let text = text.strip_prefix("##").map_or_else(|| format!("{SPACE}{text}"), str::to_string);
+        *id.ok_or_else(|| wrong("numbers of tokens with holes"))? = (text, NORMAL, 0.0);
+    }
+    let unknown = model["unk_token"].as_str().and_then(|t| vocabulary[t].as_u64());
+    let unknown = unknown.ok_or_else(|| wrong("no unknown token"))?;
+    let mut out = whole_text(file, about, config, Listed { model: "bert", tokens, unknown })?;
+    let lowercase = how["lowercase"] == true;
+    let accents = how["strip_accents"].as_bool().unwrap_or(lowercase);
+    out.insert("tokenizer.ggml.normalizer.lowercase".into(), Value::Bool(lowercase));
+    out.insert("tokenizer.ggml.normalizer.strip_accents".into(), Value::Bool(accents));
+    Ok(out)
+}
+
+fn unigram(file: &Json, about: &Json, config: &Json) -> Result<Metadata> {
+    let model = &file["model"];
+    let vocabulary = model["vocab"].as_array().ok_or_else(|| wrong("no vocabulary"))?;
+    let unknown = model["unk_id"].as_u64().filter(|&id| id < vocabulary.len() as u64);
+    let unknown = unknown.ok_or_else(|| wrong("no unknown token"))?;
+    let bytes = model["byte_fallback"] == true;
+    let token = |t: &Json| {
+        let (text, score) = (t[0].as_str()?, t[1].as_f64()?);
+        let byte = bytes && crate::tokenizer::byte_of(text).is_some();
+        Some((text.to_string(), if byte { BYTE } else { NORMAL }, score as f32))
+    };
+    let tokens: Option<Vec<_>> = vocabulary.iter().map(token).collect();
+    let tokens = tokens.ok_or_else(|| wrong("a token without text or score"))?;
+
+    // The normalizer of SentencePiece, which also joins spaces and takes out those at the ends. Files of some
+    // versions keep one at the end, which transformers does not do either: it makes both again from their class.
+    let (mut map, mut joined) = (None, false);
+    for step in steps(&file["normalizer"], "normalizers") {
+        match step["type"].as_str() {
+            Some("Precompiled") if map.is_none() && !joined => {
+                let text = step["precompiled_charsmap"].as_str().unwrap_or_default();
+                map = Some(base64(text).ok_or_else(|| wrong("the character map is damaged"))?);
+            }
+            Some("Replace") if step["pattern"]["Regex"] == " {2,}" && step["content"] == " " => joined = true,
+            _ => return Err(wrong(format!("normalizer {step} is not supported with Unigram"))),
+        }
+    }
+    let mut spaced = false;
+    for step in steps(&file["pre_tokenizer"], "pretokenizers") {
+        let always = step["prepend_scheme"] == "always" || step["add_prefix_space"] == true;
+        match step["type"].as_str() {
+            Some("WhitespaceSplit") if !spaced => joined = true,
+            Some("Metaspace") if step["replacement"] == SPACE && always && step["split"] != false => spaced = true,
+            _ => return Err(wrong(format!("pre-tokenizer {step} is not supported with Unigram"))),
+        }
+    }
+    if !(joined && spaced) {
+        return Err(wrong("Unigram without the spaces of SentencePiece is not supported"));
+    }
+    let mut out = whole_text(file, about, config, Listed { model: "t5", tokens, unknown })?;
+    out.insert("tokenizer.ggml.add_space_prefix".into(), Value::Bool(true));
+    out.insert("tokenizer.ggml.remove_extra_whitespaces".into(), Value::Bool(true));
+    if let Some(map) = map {
+        let map = map.into_iter().map(Value::U8).collect();
+        out.insert("tokenizer.ggml.precompiled_charsmap".into(), Value::Array(map));
+    }
+    Ok(out)
+}
+
+/// The bytes of a text in base64, with or without its `=`.
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(text.len() / 4 * 3 + 2);
+    for group in text.chunks(4) {
+        if group.len() == 1 {
+            return None;
+        }
+        let mut all = 0u32;
+        for &c in group {
+            let six = match c {
+                b'A'..=b'Z' => c - b'A',
+                b'a'..=b'z' => c - b'a' + 26,
+                b'0'..=b'9' => c - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            };
+            all = all << 6 | six as u32;
+        }
+        let bytes = (all << (6 * (4 - group.len()))).to_be_bytes();
+        out.extend(&bytes[1..group.len()]);
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -523,22 +771,122 @@ pub(super) mod tests {
         plain["pre_tokenizer"] = json!({"type": "ByteLevel", "add_prefix_space": false});
         let g = tokenizer_metadata(&plain, &about, &config, &[]).unwrap();
         assert_eq!(g["tokenizer.ggml.pre"].as_str(), Some("gpt-2"));
-        plain["normalizer"] = json!({"type": "NFKC"});
+        plain["normalizer"] = json!({"type": "Lowercase"});
         assert!(read(&plain, &about, &config).is_err());
         plain["model"]["vocab"]["Ã©"] = json!(6);
         plain["model"]["vocab"]["Ã"] = json!(10);
         plain["model"]["vocab"]["©"] = json!(11);
         plain["model"]["merges"] = json!(["Ã ©"]);
-        for (normalizer, want) in [(json!({"type": "NFC"}), &[6][..]), (Json::Null, &[])] {
+        for (normalizer, want) in [(json!({"type": "NFC"}), &[6][..]), (json!({"type": "NFKC"}), &[6]), (Json::Null, &[])] {
             plain["normalizer"] = normalizer;
             let t = read(&plain, &about, &json!({"vocab_size": 12})).unwrap();
             assert_eq!(t.encode_raw("e\u{301}", false), want);
         }
+        // RoBERTa: a space before the text, and a token at each end, which only whole texts have.
+        plain["pre_tokenizer"]["add_prefix_space"] = json!(true);
+        plain["post_processor"] = json!({"type": "RobertaProcessing", "cls": ["<s>", 9], "sep": ["</s>", 8]});
+        let t = read(&plain, &about, &config).unwrap();
+        assert_eq!((t.encode("a", false), t.encode(" a", false)), (vec![9, 2, 0, 8], vec![9, 2, 0, 8]));
+        assert_eq!((t.encode_raw("a", false), t.encode_chat("a")), (vec![2, 0], vec![9, 2, 0]));
+        let mask = json!({"id": 12, "content": "<mask>", "lstrip": true, "special": true});
+        plain["added_tokens"].as_array_mut().unwrap().push(mask);
+        let t = read(&plain, &about, &json!({"vocab_size": 13})).unwrap();
+        assert_eq!(t.encode_raw("a  <mask> a", true), [2, 0, 12, 2, 0]);
         for (step, key, value) in [(0, "individual_digits", false), (1, "add_prefix_space", true), (1, "use_regex", false), (0, "type", true)] {
             let mut other = smollm.clone();
             other["pre_tokenizer"]["pretokenizers"][step][key] = json!(value);
             assert!(read(&other, &about, &config).is_err(), "{key}");
         }
+    }
+
+    /// Written by scripts/gen_vocabularies.py: the ids are those of `tokenizers`, and for RWKV those of its original.
+    #[test]
+    fn vocabularies_without_merges() {
+        let all: Json = serde_json::from_str(include_str!("../../../../tests/data/vocabularies.json")).unwrap();
+        for (name, one) in all.as_object().unwrap() {
+            let t = match one["tokens"].as_array() {
+                Some(tokens) => {
+                    let text = |t: &Json| Value::String(t.as_str().unwrap().into());
+                    let kinds = (0..tokens.len()).map(|i| Value::I32(if i == 0 { CONTROL } else { NORMAL }));
+                    Tokenizer::from_metadata(&Metadata::from([
+                        ("tokenizer.ggml.model".into(), Value::String("rwkv".into())),
+                        ("tokenizer.ggml.token_type".into(), Value::Array(kinds.collect())),
+                        ("tokenizer.ggml.tokens".into(), Value::Array(tokens.iter().map(text).collect())),
+                    ]))
+                }
+                None => read(&one["tokenizer"], &Json::Null, &Json::Null),
+            };
+            let t = t.unwrap();
+            for case in one["cases"].as_array().unwrap() {
+                let (text, ids) = (case[0].as_str().unwrap(), |i: usize| -> Vec<u64> {
+                    case[i].as_array().unwrap().iter().map(|id| id.as_u64().unwrap()).collect()
+                });
+                let got = |ids: Vec<u32>| -> Vec<u64> { ids.into_iter().map(u64::from).collect() };
+                assert_eq!(got(t.encode_raw(text, true)), ids(1), "{name} {text:?}");
+                assert_eq!(got(t.encode(text, true)), ids(2), "{name} {text:?}");
+                if name == "rwkv" {
+                    assert_eq!(t.decode(&t.encode(text, false), false), text);
+                }
+            }
+        }
+        let t = read(&all["wordpiece"]["tokenizer"], &Json::Null, &Json::Null).unwrap();
+        assert_eq!(t.decode(&t.encode("The QUICK foxes", false), false), " the quick foxes");
+        let t = read(&all["unigram"]["tokenizer"], &Json::Null, &Json::Null).unwrap();
+        assert_eq!(t.decode(&t.encode(" The  quick foxes", false), false), " The quick foxes");
+        // What would cut in another way.
+        for (name, part, key, value) in [
+            ("wordpiece", "normalizer", "type", json!("Lowercase")),
+            ("wordpiece", "normalizer", "handle_chinese_chars", json!(false)),
+            ("wordpiece", "pre_tokenizer", "type", json!("Whitespace")),
+            ("wordpiece", "model", "continuing_subword_prefix", json!("@@")),
+            ("wordpiece", "model", "max_input_chars_per_word", json!(50)),
+            ("wordpiece", "post_processor", "type", json!("Other")),
+            ("unigram", "normalizer", "normalizers", json!([{"type": "NFKC"}])),
+            ("unigram", "pre_tokenizer", "pretokenizers", json!([{"type": "WhitespaceSplit"}])),
+            ("unigram", "model", "unk_id", Json::Null),
+        ] {
+            let mut file = all[name]["tokenizer"].clone();
+            file[part][key] = value;
+            assert!(read(&file, &Json::Null, &Json::Null).is_err(), "{name} {part} {key}");
+        }
+        // Without a token for some byte.
+        let tokens = ["a", "b", "\\x0"].map(|t| Value::String(t.into())).to_vec();
+        for n in [2, 3] {
+            let few = Metadata::from([
+                ("tokenizer.ggml.model".into(), Value::String("rwkv".into())),
+                ("tokenizer.ggml.tokens".into(), Value::Array(tokens[..n].to_vec())),
+            ]);
+            assert!(Tokenizer::from_metadata(&few).is_err());
+        }
+    }
+
+    /// A map of characters that says `A` is `b`, in the file as in base64.
+    #[test]
+    fn unigram_with_a_map_of_characters() {
+        let mut units = [0u32; 256];
+        units[0x41] = 0x41 | 1 << 8 | 0x80 << 10;
+        let map = [&1024u32.to_le_bytes()[..], &units.map(u32::to_le_bytes).concat(), b"b\0"].concat();
+        const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let text = map.chunks(3).map(|c| {
+            let all = c.iter().chain(&[0, 0]).take(3).fold(0, |all, &b| all << 8 | b as usize);
+            let digit = |i: usize| if i <= c.len() { DIGITS[all >> (18 - 6 * i) & 63] as char } else { '=' };
+            (0..4).map(digit).collect::<String>()
+        });
+        let text: String = text.collect();
+        assert_eq!(base64(&text), Some(map));
+        assert_eq!((base64("YWI"), base64("YWI="), base64("Y"), base64("Y*==")), (Some(b"ab".to_vec()), Some(b"ab".to_vec()), None, None));
+        let mut file = json!({
+            "normalizer": {"type": "Precompiled", "precompiled_charsmap": text},
+            "pre_tokenizer": {"type": "Metaspace", "replacement": SPACE, "prepend_scheme": "always"},
+            "model": {"type": "Unigram", "unk_id": 0, "vocab": [["<unk>", 0], ["\u{2581}", -1], ["b", -2], ["\u{2581}b", -2.5]]},
+        });
+        assert!(read(&file, &Json::Null, &Json::Null).is_err());
+        file["pre_tokenizer"] = json!([{"type": "WhitespaceSplit"}, file["pre_tokenizer"]]);
+        file["pre_tokenizer"] = json!({"type": "Sequence", "pretokenizers": file["pre_tokenizer"]});
+        let t = read(&file, &Json::Null, &Json::Null).unwrap();
+        assert_eq!(t.encode(" A  Ab x", false), [3, 3, 2, 1, 0]);
+        file["normalizer"]["precompiled_charsmap"] = json!("AAAA");
+        assert!(read(&file, &Json::Null, &Json::Null).is_err());
     }
 
     /// Ids 0-2 special, the bytes of a line break and of `é`, and pieces.

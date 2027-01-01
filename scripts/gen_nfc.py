@@ -15,6 +15,10 @@ for c in chars:
     # Hangul is computed.
     if parts and "<" not in parts and not "가" <= c <= "힣":
         lines.append(f"{ord(c):X} {parts}" + ("" if u.normalize("NFC", c) == c else " !"))
+lines.append("# Character, `~`, what it also becomes in NFKC.")
+for c in chars:
+    if u.normalize("NFKD", c) != u.normalize("NFD", c):
+        lines.append(f"{ord(c):X} ~ " + " ".join(f"{ord(d):X}" for d in u.normalize("NFKD", c)))
 lines.append("# First and last character, combining class.")
 marks = [(ord(c), u.combining(c)) for c in chars if u.combining(c)]
 start = 0
