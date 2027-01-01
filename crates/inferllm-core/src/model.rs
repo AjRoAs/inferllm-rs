@@ -16,7 +16,7 @@ use crate::dory::{LoopShape, Looped};
 use crate::mamba::{MambaLayer, MambaShape, MambaState};
 use crate::source::{Metadata, ROPE_FACTORS};
 use forja::io::gguf::{Gguf, Value};
-use forja::io::{LowRank, Pager, Weight, Weights};
+use forja::io::{LowRank, Pager, Residents, Weight, Weights};
 use forja::nn::{AttentionOptions, KvCache, KvPool, PoolStep, Projected, Rope, Yarn, route};
 use forja::{DType, Device, Error, Result, Tensor};
 use std::cell::RefCell;
@@ -469,7 +469,14 @@ pub(crate) struct MoeLayer {
     pub normalize: bool,
     /// Whether the device of the rest of the layer computes the experts that get many tokens: see [`Model::lend`].
     pub lend: bool,
+    /// With experts that the memory does not hold: which ones it has, and the number of the first one of this layer there.
+    pub kept: Option<(Arc<Residents>, usize)>,
+    /// Bytes that the rest of the model reads from the file.
+    pub rest: usize,
 }
+
+/// The bytes of experts that are asked to the disk before they are used: enough for it to have several reads to do.
+const ASKED: usize = 64 << 20;
 
 impl MoeLayer {
     fn load(w: &Reader, i: usize, c: MoeConfig) -> Result<MoeLayer> {
@@ -549,6 +556,8 @@ impl MoeLayer {
             top_k: c.top_k,
             normalize: c.normalize,
             lend: false,
+            kept: None,
+            rest: 0,
         })
     }
 
@@ -569,6 +578,12 @@ impl MoeLayer {
         let &[tokens, embd] = h.shape() else {
             panic!("MoE expects [tokens, embd], got {:?}", h.shape());
         };
+        // Once per pass: the caches take memory as the text grows, and other programs too.
+        if let Some((kept, 0)) = &self.kept
+            && let Some(memory) = Device::cpu().free_memory()
+        {
+            kept.resize((memory.free as usize).saturating_sub(self.rest + ASKED));
+        }
         let logits = self.gate.forward(h).to_dtype(DType::F32);
         let routing = route(&logits, self.top_k, self.normalize);
         let assigned = routing.indices.to_vec_i32();
@@ -583,12 +598,22 @@ impl MoeLayer {
         // What the experts of some buckets add, computed on `device`.
         // As `forja::nn::Moe`: all are gathered and put back at once, because adding those of each expert copies the output.
         let run = |device: &Device, h: &Tensor, shares: &Tensor, mine: &dyn Fn(usize) -> bool| {
-            let mine = || self.experts.iter().zip(&buckets).filter(|(_, b)| !b.0.is_empty() && mine(b.0.len()));
-            let gathered: Vec<u32> = mine().flat_map(|(_, b)| b.0.iter().copied()).collect();
+            let mine: Vec<usize> = (0..buckets.len()).filter(|&e| !buckets[e].0.is_empty() && mine(buckets[e].0.len())).collect();
+            let gathered: Vec<u32> = mine.iter().flat_map(|&e| buckets[e].0.iter().copied()).collect();
             let count = gathered.len();
             let (mut at, mut parts, mut back) = (0, Vec::new(), vec![count as u32; tokens * k]);
             let gathered = h.select(&gathered);
-            for (expert, (toks, slots)) in mine() {
+            let (mut asked, mut coming) = (0, 0);
+            for (n, &e) in mine.iter().enumerate() {
+                let (expert, (toks, slots)) = (&self.experts[e], &buckets[e]);
+                while let (Some((kept, first)), Some(next)) = (&self.kept, mine.get(asked)) {
+                    let bytes = kept.bytes(first + next);
+                    if asked > n && coming + bytes > ASKED {
+                        break;
+                    }
+                    kept.ask(first + next);
+                    (asked, coming) = (asked + 1, coming + bytes);
+                }
                 let x = gathered.narrow(0, at, toks.len());
                 let y = match expert[0].weight.device() == device {
                     true => MoeLayer::run_expert(expert, &x, gelu),
@@ -597,6 +622,10 @@ impl MoeLayer {
                 parts.push(y.to_dtype(DType::F32));
                 slots.iter().zip(at..).for_each(|(&slot, i)| back[slot as usize] = i as u32);
                 at += toks.len();
+                if let Some((kept, first)) = &self.kept {
+                    kept.used(first + e);
+                    coming -= kept.bytes(first + e);
+                }
             }
             if count < tokens * k {
                 // For the slots of the experts that are not here.
@@ -873,6 +902,18 @@ pub struct Model {
 
 /// The tokens from which a GPU computes a layer of the CPU, as in llama.cpp: the weights go there once for all of them.
 const LENT: usize = 32;
+
+/// The tensor that a matrix is read from.
+fn matrix(l: &Linear) -> Option<&Tensor> {
+    match &l.weight {
+        Weight::Lora(w) => match w.base() {
+            Weight::Tensor(t) => Some(t),
+            _ => None,
+        },
+        Weight::Tensor(t) => Some(t),
+        _ => None,
+    }
+}
 
 /// A LoRA adapter that a model was loaded with.
 #[derive(Clone, Debug, Default)]
@@ -1505,26 +1546,40 @@ impl Model {
         })
     }
 
+    /// Keeps in `room` bytes, with the rest of what the CPU has, the experts that are used the most, and has the others read
+    /// from their file when they are used. The room is measured again in every pass. Says the bytes of the experts that it
+    /// keeps, and those of all.
+    pub(crate) fn keep_experts(&mut self, room: usize) -> Option<(usize, usize)> {
+        fn of<'a>(all: impl IntoIterator<Item = &'a Linear>) -> Vec<&'a Tensor> {
+            all.into_iter().filter_map(matrix).collect()
+        }
+        let parts: Vec<Vec<&Tensor>> = self.layers.iter().flat_map(Layer::apart).map(of).collect();
+        let bytes = |all: &[&Tensor]| all.iter().filter(|t| t.is_mapped()).map(|t| t.dtype().bytes(t.len())).sum::<usize>();
+        let whole = self.layers.iter().flat_map(Layer::linears).chain([&self.output]);
+        let rest = bytes(&of(whole)).saturating_sub(parts.iter().map(|p| bytes(p)).sum());
+        let kept = Arc::new(Residents::new(&parts, room.saturating_sub(rest))?);
+        let mut first = 0;
+        for l in &mut self.layers {
+            let count = l.apart().len();
+            if let (Feed::Moe(m), true) = (&mut l.feed, count > 0) {
+                m.kept = Some((kept.clone(), first));
+                m.rest = rest;
+            }
+            first += count;
+        }
+        Some(kept.room())
+    }
+
     /// Reads in every step, from their file, the layers of the CPU that do not fit in `room` bytes with the rest. Says how
-    /// many they are, and their bytes. The system does better by itself with layers of experts, of which a step uses a few.
+    /// many they are, and their bytes. Not with experts, of which a step uses a few: see [`Model::keep_experts`].
     pub(crate) fn page(&mut self, room: usize) -> Option<(usize, usize)> {
         let experts = self.layers.iter().any(|l| matches!(l.feed, Feed::Moe(_)));
         if experts || self.looped.is_some() {
             return None;
         }
-        fn stored(l: &Linear) -> Option<&Tensor> {
-            match &l.weight {
-                Weight::Lora(w) => match w.base() {
-                    Weight::Tensor(t) => Some(t),
-                    _ => None,
-                },
-                Weight::Tensor(t) => Some(t),
-                _ => None,
-            }
-        }
-        let blocks: Vec<Vec<&Tensor>> = self.layers.iter().map(|l| l.linears().into_iter().filter_map(stored).collect()).collect();
+        let blocks: Vec<Vec<&Tensor>> = self.layers.iter().map(|l| l.linears().into_iter().filter_map(matrix).collect()).collect();
         // Every step reads the whole matrix of the output.
-        let output = stored(&self.output).filter(|t| t.is_mapped()).map_or(0, |t| t.dtype().bytes(t.len()));
+        let output = matrix(&self.output).filter(|t| t.is_mapped()).map_or(0, |t| t.dtype().bytes(t.len()));
         self.pager = Pager::new(&blocks, room.saturating_sub(output)).map(Arc::new);
         self.pager.as_ref().map(|p| (p.blocks(), p.bytes()))
     }
@@ -2007,6 +2062,10 @@ mod tests {
             let (model, mut lending) = (source.load().unwrap(), source.load().unwrap());
             assert!(model.lender.is_none());
             lending.lend_to(device.clone());
+            // With almost no room for its experts, which are read from the file again and again.
+            let few = lending.layers.iter().flat_map(|l| l.apart()).map(|e| e[0].weight.bytes()).max();
+            let kept = few.is_some_and(|most| lending.keep_experts(6 * most).is_some());
+            assert_eq!(kept, source.weights.is_mapped() && model.config.moe.is_some(), "{name}");
             // Experts on two sides are added in another order.
             let sums = if model.config.moe.is_some() { 2e-5 } else { sums };
             let text: Vec<u32> = (0..210).map(|t| ((t * t * 7 + t) % model.vocabulary()) as u32).collect();

@@ -488,8 +488,14 @@ impl Source {
         model.attach(&self.adapters);
         if let Some(memory) = Device::cpu().free_memory() {
             let room = (memory.free as usize).saturating_sub(self.state + WORK);
+            let gib = |bytes: usize| bytes as f64 / (1u64 << 30) as f64;
+            if let Some((_, all)) = model.keep_experts(room) {
+                eprintln!(
+                    "the memory does not hold the model with a full cache: of its {:.1} GiB of experts, those used the most stay there while they fit, and the others are read from the file",
+                    gib(all)
+                );
+            }
             if let Some((layers, bytes)) = model.page(room) {
-                let gib = |bytes: usize| bytes as f64 / (1u64 << 30) as f64;
                 eprintln!(
                     "the memory does not hold the model: {layers} of its layers, {:.1} GiB, are read from the file in every step",
                     gib(bytes)

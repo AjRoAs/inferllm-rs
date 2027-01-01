@@ -548,6 +548,25 @@ Tokens por segundo al escribir. El texto es el mismo que con memoria de sobra. C
 
 Sin probar: una GPU real. Con Vulkan por software y los expertos en la CPU, el texto es el mismo con `--no-op-offload` y sin ella.
 
+## Expertos que no caben en la RAM
+
+1 de enero de 2027. El mismo Qwen3-0.6B-MoE `Q4_K_M` (392 MiB, de cada capa usa 16 de 32 expertos por token), 4 hilos, memoria limitada con un `cgroup` y el archivo fuera de la caché. 32 tokens generados, en tokens/s; entre paréntesis, MiB leídos del disco.
+
+| Límite, MiB | Antes | Ahora | llama.cpp |
+|---:|---:|---:|---:|
+| 350 | 1,0 (12.108) | 3,1 a 3,4 (3.450) | 1,9 a 2,0 (8.025) |
+| 400 | 1,0 (12.106) | 4,1 a 4,5 (2.790) | 1,9 a 2,1 (7.450) |
+| 450 | 0,9 a 1,7 (5.787 a 12.109) | 5,8 a 5,9 (1.860) | 2,0 a 2,1 (7.130) |
+| 490 | 7,4 a 10,9 (681 a 1.062) | 9,2 a 9,8 (1.080) | 6,4 a 26,7 (708 a 2.258) |
+| 600, cabe todo | 24,4 a 25,4 (397) | 24,0 a 24,7 (394) | sin medir |
+
+- **Qué cambia:** se quedan en la RAM los expertos más usados, los demás se piden al disco en cuanto se sabe cuáles tocan y se sueltan al acabar. Antes el sistema echaba los usados hace más tiempo, que son los siguientes de la pasada.
+- **El texto es el mismo**, byte a byte, con límite y sin él.
+- **Cuando casi cabe todo** (490 MiB) no se gana nada, y llama.cpp llegó a ser más rápido en una de dos rondas.
+- **Los prompts largos no ganan:** usan casi todos los expertos una sola vez. Con 850 MiB y 370 tokens, 3,0 s antes y ahora.
+
+Las filas de 350 y 450 MiB son de una versión anterior al último ajuste, que solo afecta cuando cabe todo. Sin probar: un modelo de muchos GiB, otros discos, Windows y macOS.
+
 ## Un archivo por arquitectura
 
 31-12-2026. El cambio de la [fase 1](PLAN.md#fase-1-un-archivo-por-arquitectura) no cambia ningún resultado:
