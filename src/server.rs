@@ -22,7 +22,7 @@ mod responses;
 pub use manage::{Loaded, Wish, from_hub};
 
 use crate::batch::{self, Batch, Event, Extra, Request as Text, Working};
-use crate::grammar::Grammar;
+use crate::grammar::{Grammar, Trigger};
 use crate::http::{Bad, Connection, Request};
 use crate::sample::random_seed;
 use crate::{Model, Sampler, Source, Template, TextStream, TokenLogprob, Tokenizer};
@@ -1654,7 +1654,7 @@ fn triggered(grammar: Grammar, body: &Map<String, Json>, tokenizer: &Tokenizer) 
     let Some(triggers) = body.get("grammar_triggers").and_then(Json::as_array) else {
         return bad("grammar_lazy needs grammar_triggers, a list");
     };
-    let (mut words, mut tokens) = (Vec::new(), Vec::new());
+    let (mut texts, mut tokens) = (Vec::new(), Vec::new());
     for trigger in triggers {
         match (trigger["type"].as_u64(), trigger["value"].as_str(), trigger["token"].as_u64()) {
             (Some(0), _, Some(id)) => tokens.push(u32::try_from(id).unwrap_or(u32::MAX)),
@@ -1664,13 +1664,14 @@ fn triggered(grammar: Grammar, body: &Map<String, Json>, tokenizer: &Tokenizer) 
                     return bad(format!("the trigger {word:?} is one token: put it in preserved_tokens too"));
                 }
                 [id] => tokens.push(id),
-                _ => words.push(word.to_string()),
+                _ => texts.push(Trigger::Text(word.to_string())),
             },
-            (Some(2 | 3), ..) => return bad("grammar_triggers of types 2 and 3, regular expressions, are not supported"),
-            _ => return bad("each of grammar_triggers must be {\"type\": 0, \"token\": number} or {\"type\": 1, \"value\": text}"),
+            (Some(2), Some(src), _) => texts.push(Trigger::Regex(src.to_string())),
+            (Some(3), Some(src), _) => texts.push(Trigger::WholeRegex(src.to_string())),
+            _ => return bad("each of grammar_triggers must be {\"type\": 0, \"token\": number} or {\"type\": 1, 2 or 3, \"value\": text}"),
         }
     }
-    grammar.lazy(tokenizer, &words, &tokens).map_err(|e| Refusal(400, e.to_string(), None))
+    grammar.lazy(tokenizer, &texts, &tokens).map_err(|e| Refusal(400, e.to_string(), None))
 }
 
 /// vLLM's option: `structured_outputs` with one of `choice`, `regex`, `json`, `grammar` and `json_object`.

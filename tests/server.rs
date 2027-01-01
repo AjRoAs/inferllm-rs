@@ -1137,7 +1137,7 @@ fn completions_of_llama() {
         json!({"grammar": "root ::= \"a\"", "grammar_lazy": true}),
         json!({"grammar": "root ::= \"a\"", "grammar_lazy": true, "grammar_triggers": []}),
         json!({"grammar": "root ::= \"a\"", "grammar_lazy": true, "grammar_triggers": [{"type": 1, "value": "a"}]}),
-        json!({"grammar": "root ::= \"a\"", "grammar_lazy": true, "grammar_triggers": [{"type": 2, "value": "a+"}]}),
+        json!({"grammar": "root ::= \"a\"", "grammar_lazy": true, "grammar_triggers": [{"type": 2, "value": "a(?=b)"}]}),
         json!({"preserved_tokens": "a"}),
         json!({"reasoning_budget_tokens": -2}),
         json!({"reasoning_budget_message": 1}),
@@ -1430,6 +1430,17 @@ fn lazy_grammar() {
         let before = post(address, "/v1/completions", json!({"prompt": prompt, "max_tokens": at + 1})).json()["choices"][0]["text"].clone();
         assert_eq!(*text, format!("{}{}", before.as_str().unwrap(), " done"), "{said}");
     }
+    // By a regular expression: from the letter on, whatever is before it.
+    let letter = post(address, "/detokenize", json!({"tokens": [ids[at]]})).json()["content"].as_str().unwrap().to_string();
+    let quoted: String = letter.chars().map(|c| format!("\\u{:04x}", c as u32)).collect();
+    for (kind, src) in [(2, format!("({quoted})")), (3, format!("[\\s\\S]*?({quoted})[\\s\\S]*"))] {
+        let body = json!({"prompt": prompt, "n_predict": 12, "grammar": format!("root ::= {} \" done\"", json!(letter)),
+            "grammar_lazy": true, "grammar_triggers": [{"type": kind, "value": src}]});
+        let said = post(address, "/completion", body).json()["content"].as_str().unwrap().to_string();
+        assert!(said.ends_with(&format!("{letter} done")) && said.matches(&letter).count() == 1, "{said}");
+    }
+    let bad = json!({"prompt": "a", "grammar": "root ::= \"a\"", "grammar_lazy": true, "grammar_triggers": [{"type": 2, "value": "a(?=b)"}]});
+    assert!(post(address, "/completion", bad).json()["error"]["message"].as_str().unwrap().contains("lookaround"));
     // Without it, the text is free.
     let never = json!({"prompt": "hello", "grammar": "root ::= \"zzzzzz\"", "grammar_lazy": true,
         "grammar_triggers": [{"type": 1, "value": "zzzzzz"}]});

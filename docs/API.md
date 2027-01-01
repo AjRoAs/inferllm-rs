@@ -221,8 +221,10 @@ Con `grammar_lazy`, el texto es libre hasta que aparece un disparador. Desde el 
 |---|---|
 | 0 | El token de número `token` |
 | 1 | El texto `value`, aunque empiece o acabe dentro de un token. Si es un solo token, tiene que estar también en `preserved_tokens`, y entonces solo dispara ese token |
-| 2 y 3 | Expresiones regulares: son un error |
+| 2 | La expresión regular `value` en cualquier sitio del texto. La gramática cuenta desde su primer grupo que no esté vacío, o desde el principio de lo encontrado si no hay ninguno |
+| 3 | Lo mismo, si la expresión admite todo el texto hasta ahí |
 
+- **Las expresiones regulares** admiten lo mismo que [las que fijan el texto](#listas-de-opciones-y-expresiones-regulares), con hasta 16 grupos `(...)` y cierto tamaño; lo demás es un 400. Su tiempo crece con el texto, nunca más deprisa.
 - **`preserved_tokens`** hace además que los tokens de control de la lista salgan en la respuesta y valgan como caracteres en la gramática.
 - **Si el disparador no aparece, el texto es libre** hasta el final.
 - **Vale con cualquier gramática o esquema** de la petición, en todas las rutas. En `/v1/chat/completions`, llama.cpp ignora estos tres campos.

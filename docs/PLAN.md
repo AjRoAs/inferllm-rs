@@ -97,7 +97,6 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
 
 | Falta | Lo tienen | Notas |
 |---|---|---|
-| `grammar_triggers` con expresiones regulares (tipos 2 y 3) | llama.cpp | Hoy son un error. Hace falta un motor de búsqueda, como `regex-lite` |
 | Beam search, embeddings como prompt | vLLM | Al final: poco uso |
 | Embeddings, rerank y clasificación | llama.cpp, vLLM | Fase 6 |
 | `/v1/audio/*`, `/v1/realtime`, `/tts`, `/v1/images/generations` | según el motor | Fase 9 |
