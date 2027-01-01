@@ -1146,8 +1146,10 @@ impl Server<'_> {
     fn signs(&self, calls: bool) -> Vec<u32> {
         let thinking = formats::THINKING.iter().flat_map(|(open, close)| [open.trim_end(), close]).chain(["<|channel>"]);
         let tools = formats::MARKS.into_iter().chain(formats::SIGNS).filter(|_| calls);
+        let sections = formats::SECTIONS.iter().filter(|(_, _, kind)| calls || *kind != formats::Section::Calls);
+        let sections = sections.flat_map(|(open, close, _)| [*open, *close]);
         let messages = formats::MESSAGES.into_iter().filter(|_| self.tokenizer.has_channels());
-        one_token(thinking.chain(tools).chain(messages), self.tokenizer)
+        one_token(thinking.chain(tools).chain(messages).chain(sections), self.tokenizer)
     }
 
     /// Where each token of `prompt` starts in `echo`. What the text does not have, a token or a space, is at the start.
@@ -1273,6 +1275,10 @@ impl Server<'_> {
         };
         if !tools.is_empty() && *choice != ToolChoice::None {
             vars.entry("tools".to_string()).or_insert_with(|| Json::Array(tools.to_vec()));
+        }
+        // The name that North's template gives it.
+        if let Some(on) = vars.get("enable_thinking").filter(|on| on.is_boolean()).cloned() {
+            vars.entry("reasoning").or_insert(on);
         }
         let answer = match body.get("add_generation_prompt") {
             None | Some(Json::Null) => true,

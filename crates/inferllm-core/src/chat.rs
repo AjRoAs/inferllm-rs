@@ -155,6 +155,11 @@ impl<'a> Chat<'a> {
         if let Some((_, last)) = text.rsplit_once("<|message|>").filter(|_| channels) {
             text = last.into();
         }
+        for (open, close) in [("<|START_TEXT|>", "<|END_TEXT|>"), ("<|START_RESPONSE|>", "<|END_RESPONSE|>")] {
+            if let Some((_, last)) = text.rsplit_once(open).filter(|_| channels) {
+                text = last.strip_suffix(close).unwrap_or(last).into();
+            }
+        }
         let turn = Turn {
             text,
             prompt: ids.len(),

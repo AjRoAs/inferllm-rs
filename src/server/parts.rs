@@ -1,6 +1,6 @@
 //! What a text has inside: thinking, answer and calls to tools, for the APIs that give them apart.
 
-use super::formats::{self, CHANNELS, Channel, MARKS, MESSAGES, Stop, THINKING};
+use super::formats::{self, CHANNELS, Channel, MARKS, MESSAGES, SECTIONS, Section, Stop, THINKING};
 use super::*;
 
 /// Those that the model can call, and whether it can call only one.
@@ -25,6 +25,8 @@ enum Stage {
     Answer,
     /// Messages of gpt-oss, and what the one that has started is.
     Messages(Option<Channel>),
+    /// The answer of Cohere, and which of [`SECTIONS`] is open.
+    Sections(Option<usize>),
 }
 
 pub(super) const TOOL_CALL: &str = "<tool_call>";
@@ -106,7 +108,11 @@ impl<'a> Parts<'a> {
             tools,
             forced,
             live,
-            stage: if open.is_some() { Stage::Thinking } else { Stage::Start },
+            stage: match open {
+                Some(close) if close == SECTIONS[0].1 => Stage::Sections(Some(0)),
+                Some(_) => Stage::Thinking,
+                None => Stage::Start,
+            },
             gate: TextStream::new(vec![open.unwrap_or_default().into()]),
             read: 0,
             answer: 0,
@@ -139,12 +145,14 @@ impl<'a> Parts<'a> {
     pub fn take(&mut self, text: &str, end: bool) -> Vec<Piece> {
         if self.stage == Stage::Start {
             let start = text.trim_start();
-            if let Some((rest, close)) = THINKING.iter().find_map(|(open, close)| Some((start.strip_prefix(open)?, close))) {
+            if SECTIONS.iter().any(|(open, ..)| start.starts_with(open)) {
+                self.stage = Stage::Sections(None);
+            } else if let Some((rest, close)) = THINKING.iter().find_map(|(open, close)| Some((start.strip_prefix(open)?, close))) {
                 (self.stage, self.read, self.close) = (Stage::Thinking, text.len() - rest.len(), close);
                 self.gate = TextStream::new(vec![close.to_string()]);
             } else if CHANNELS.iter().any(|mark| start.starts_with(mark)) {
                 self.stage = Stage::Messages(None);
-            } else if !end && THINKING.iter().map(|(open, _)| open).chain(&CHANNELS).any(|mark| mark.starts_with(start)) {
+            } else if !end && THINKING.iter().map(|(open, _)| open).chain(SECTIONS.iter().map(|(open, ..)| open)).chain(&CHANNELS).any(|mark| mark.starts_with(start)) {
                 return Vec::new();
             } else {
                 self.start_answer(0, false);
@@ -181,6 +189,7 @@ impl<'a> Parts<'a> {
             }
         }
         while matches!(self.stage, Stage::Messages(_)) && self.message(text, end) {}
+        while matches!(self.stage, Stage::Sections(_)) && self.section(text, end) {}
         std::mem::take(&mut self.out)
     }
 
@@ -203,10 +212,7 @@ impl<'a> Parts<'a> {
         };
         let channel = channel.clone();
         let stop = MESSAGES.iter().filter_map(|mark| Some((rest.find(mark)?, *mark))).min();
-        // What may be the start of a mark waits.
-        let held = rest.char_indices().rev().map(|(at, _)| at).take("<|constrain|>".len());
-        let held = held.filter(|&at| !end && MESSAGES.iter().any(|mark| mark.starts_with(&rest[at..]))).last();
-        let new = &rest[..stop.map(|(at, _)| at).or(held).unwrap_or(rest.len())];
+        let new = &rest[..stop.map_or_else(|| sure(rest, &MESSAGES, end), |(at, _)| at)];
         if let Channel::Call(name) = channel {
             if stop.is_none() && !end {
                 return false;
@@ -217,13 +223,7 @@ impl<'a> Parts<'a> {
                 None => self.out.extend((!new.is_empty()).then(|| Piece::Text(new.into()))),
             }
         } else if !new.is_empty() {
-            // The texts of two messages are not one.
-            let apart = if std::mem::take(&mut self.blank) && self.said && channel == Channel::Text { "\n\n" } else { "" };
-            self.said |= channel == Channel::Text;
-            self.out.push(match channel {
-                Channel::Text => Piece::Text(format!("{apart}{new}")),
-                _ => Piece::Thinking(new.into()),
-            });
+            self.tell(new, channel == Channel::Text);
         }
         self.read += new.len();
         let Some((_, mark)) = stop else { return false };
@@ -232,9 +232,53 @@ impl<'a> Parts<'a> {
         true
     }
 
+    /// More of a message or a section.
+    fn tell(&mut self, new: &str, text: bool) {
+        // The texts of two are not one.
+        let apart = if std::mem::take(&mut self.blank) && self.said && text { "\n\n" } else { "" };
+        self.said |= text;
+        self.out.push(if text { Piece::Text(format!("{apart}{new}")) } else { Piece::Thinking(new.into()) });
+    }
+
+    /// Takes what there is until a section of Cohere starts or ends. False if there is nothing more to take for now.
+    fn section(&mut self, text: &str, end: bool) -> bool {
+        let Stage::Sections(open) = self.stage else { return false };
+        let rest = &text[self.read..];
+        let kind = open.map(|i| SECTIONS[i].2);
+        // A thought may not have its end, and the others can talk of these marks.
+        let mut marks: Vec<(&str, Option<usize>)> = open.iter().map(|&i| (SECTIONS[i].1, None)).collect();
+        if matches!(kind, None | Some(Section::Thinking)) {
+            marks.extend(SECTIONS.iter().enumerate().map(|(i, (mark, ..))| (*mark, Some(i))));
+        }
+        let stop = marks.iter().filter_map(|&(mark, next)| Some((rest.find(mark)?, mark, next))).min();
+        let sure = || sure(rest, &marks.iter().map(|(mark, _)| *mark).collect::<Vec<_>>(), end);
+        let new = &rest[..stop.map_or_else(sure, |(at, ..)| at)];
+        match kind {
+            Some(Section::Calls) if stop.is_none() && !end => return false,
+            Some(Section::Calls) => match self.tools.and_then(|(defs, _)| formats::actions(new, defs)) {
+                Some(calls) => calls.into_iter().for_each(|call| self.call(call)),
+                None if new.is_empty() => {}
+                None => self.tell(new, true),
+            },
+            // Between two sections only blanks are nothing.
+            None if stop.is_none() && !end && new.trim().is_empty() => return false,
+            None if new.trim().is_empty() => {}
+            _ if new.is_empty() => {}
+            _ => self.tell(new, kind != Some(Section::Thinking)),
+        }
+        self.read += new.len();
+        let Some((_, mark, next)) = stop else { return false };
+        self.read += mark.len();
+        (self.stage, self.blank) = (Stage::Sections(next), true);
+        true
+    }
+
     /// Whether the answer has started.
     pub fn answering(&self) -> bool {
-        matches!(self.stage, Stage::Answer | Stage::Messages(Some(Channel::Text | Channel::Call(_))))
+        match self.stage {
+            Stage::Sections(Some(i)) => SECTIONS[i].2 != Section::Thinking,
+            _ => matches!(self.stage, Stage::Answer | Stage::Messages(Some(Channel::Text | Channel::Call(_)))),
+        }
     }
 
     /// Whether the text ended with calls, all of them whole.
@@ -512,6 +556,13 @@ impl Block {
     }
 }
 
+/// How much of `rest` is not what may be the start of one of `marks`, which waits.
+fn sure(rest: &str, marks: &[&str], end: bool) -> usize {
+    let longest = marks.iter().map(|mark| mark.len()).max().unwrap_or(0);
+    let held = rest.char_indices().rev().map(|(at, _)| at).take(longest);
+    held.filter(|&at| !end && marks.iter().any(|mark| mark.starts_with(&rest[at..]))).last().unwrap_or(rest.len())
+}
+
 /// The name of the tool, if `head` is all that a call has before the value of its arguments.
 fn before_arguments(head: &str, defs: &[ToolDef]) -> Option<String> {
     let key = head.trim_end().strip_suffix(':')?.trim_end();
@@ -549,8 +600,8 @@ pub(super) fn object(input: Json) -> Option<Json> {
     input.is_object().then_some(input)
 }
 
-/// The same for OpenAI's conversations, whose answers have the thinking inside as the model wrote it. That of gpt-oss
-/// goes apart: its template refuses an answer with the marks of a channel.
+/// The same for OpenAI's conversations, whose answers have the thinking inside as the model wrote it. Those of gpt-oss
+/// and Cohere go apart: their templates put marks of their own around an answer.
 pub(super) struct Mixed<'a> {
     parts: Parts<'a>,
     /// How much of the text before the answer has come out.
@@ -561,7 +612,7 @@ impl Mixed<'_> {
     /// As [`Parts::take`], without [`Piece::Thinking`].
     pub fn take(&mut self, text: &str, end: bool) -> Vec<Piece> {
         let mut pieces = self.parts.take(text, end);
-        if matches!(self.parts.stage, Stage::Messages(_)) {
+        if matches!(self.parts.stage, Stage::Messages(_) | Stage::Sections(_)) {
             return pieces;
         }
         pieces.retain(|piece| !matches!(piece, Piece::Thinking(_)));
@@ -569,7 +620,7 @@ impl Mixed<'_> {
             Stage::Start => 0,
             Stage::Thinking => text.len(),
             Stage::Answer => self.parts.answer,
-            Stage::Messages(_) => unreachable!("seen above"),
+            Stage::Messages(_) | Stage::Sections(_) => unreachable!("seen above"),
         };
         if self.told < known {
             pieces.insert(0, Piece::Text(text[self.told..known].to_string()));
@@ -750,7 +801,7 @@ mod tests {
         for case in &all[1..] {
             let (name, text) = (&case["name"], case["text"].as_str().unwrap());
             // Its thoughts go apart also in OpenAI's conversations.
-            let channels = name == "openai-gpt-oss-120b";
+            let channels = ["openai-gpt-oss-120b", "Cohere2MoE", "CohereForAI-c4ai-command-r7b-12-2024-tool_use"].iter().any(|n| name == n);
             let tail = case["tail"].as_str().unwrap().trim_end();
             let open = THINKING.iter().find(|(open, _)| tail.ends_with(open.trim_end())).map(|(_, close)| *close);
             let run = |to: &[usize], text: &str, live: bool| {
@@ -794,6 +845,45 @@ mod tests {
             let mut mixed = Mixed { parts: Parts::new(open, Some((&other[..], false)), false, false), told: 0 };
             if !channels {
                 assert_eq!(joined(mixed.take(text, true)), [format!("={text}")], "{name}");
+            }
+        }
+    }
+
+    /// The sections of Cohere, cut anywhere.
+    #[test]
+    fn sections() {
+        let defs = [ToolDef { name: "f".into(), parameters: json!({"type": "object"}) }];
+        let call = r#"<|START_ACTION|>[
+    {"tool_call_id": "0", "tool_name": "f", "parameters": {"a": "<|END"}},
+    {"tool_call_id": "1", "tool_name": "f", "parameters": {}}
+]<|END_ACTION|>"#;
+        let calls = [r#":f{"a":"<|END"}"#, ":f{}"];
+        // Whether the prompt opens the thought.
+        for (open, text, want) in [
+            (true, "a < ñ<|END_THINKING|><|START_TEXT|> sí <|no\n<|END_TEXT|>".to_string(), vec!["?a < ñ", "= sí <|no\n"]),
+            (false, "<|START_TEXT|>usa <|START_ACTION|><|END_TEXT|>".into(), vec!["=usa <|START_ACTION|>"]),
+            (false, "<|START_THINKING|>a<|END_THINKING|>\n<|START_RESPONSE|>b".into(), vec!["?a", "=b"]),
+            (true, format!("a<|END_THINKING|>{call}\n"), vec!["?a", calls[0], calls[1]]),
+            (true, format!("<|END_THINKING|><|START_TEXT|>Voy.<|END_TEXT|>{call}"), vec!["=Voy.", calls[0], calls[1]]),
+            // A thought without its end, and a text without its mark.
+            (true, format!("a{call}"), vec!["?a", calls[0], calls[1]]),
+            (true, "a<|END_THINKING|>b".into(), vec!["?a", "=b"]),
+            (true, "a".into(), vec!["?a"]),
+            // Cut, and a tool that is not there.
+            (false, "<|START_ACTION|>[{\"tool_name\": \"f\"".into(), vec!["=[{\"tool_name\": \"f\""]),
+            (false, "<|START_ACTION|>[{\"tool_name\": \"g\"}]<|END_ACTION|>".into(), vec!["=[{\"tool_name\": \"g\"}]"]),
+            (false, "<|START_TE".into(), vec!["=<|START_TE"]),
+        ] {
+            let ends: Vec<usize> = (0..=text.len()).filter(|&i| text.is_char_boundary(i)).collect();
+            for (n, &cut) in ends.iter().enumerate() {
+                for steps in [&[cut][..], &ends[n..]] {
+                    let parts = Parts::new(open.then_some("<|END_THINKING|>"), Some((&defs[..], false)), false, true);
+                    let mut mixed = Mixed { parts, told: 0 };
+                    let mut all: Vec<_> = steps.iter().flat_map(|&to| mixed.take(&text[..to], false)).collect();
+                    all.extend(mixed.take(&text, true));
+                    assert_eq!(joined(all), want, "{text} at {cut}");
+                    assert_eq!(mixed.called(), want.iter().any(|part| part.starts_with(':')), "{text}");
+                }
             }
         }
     }

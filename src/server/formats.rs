@@ -14,8 +14,8 @@ const QUOTE: &str = "<|\"|>";
 /// What announces calls.
 pub(super) const MARKS: [&str; 7] = [TOOL_CALL, TOOL_CALLS, DEEPSEEK, DEEPSEEK_3_2, KIMI, MINIMAX, GEMMA];
 /// What goes around the thinking.
-pub(super) const THINKING: [(&str, &str); 3] =
-    [("<think>", "</think>"), ("[THINK]", "[/THINK]"), ("<|channel>thought\n", "<channel|>")];
+pub(super) const THINKING: [(&str, &str); 4] =
+    [("<think>", "</think>"), ("[THINK]", "[/THINK]"), ("<|channel>thought\n", "<channel|>"), (SECTIONS[0].0, SECTIONS[0].1)];
 /// The rest of what has to be seen to read all those, which in many models are tokens of control.
 pub(super) const SIGNS: [&str; 17] = [
     "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>", "[ARGS]", "[CALL_ID]", "<｜tool▁calls▁end｜>",
@@ -27,6 +27,32 @@ pub(super) const SIGNS: [&str; 17] = [
 pub(super) const CHANNELS: [&str; 2] = ["<|channel|>", "to=functions."];
 /// The tokens of control that separate its messages.
 pub(super) const MESSAGES: [&str; 5] = ["<|channel|>", "<|message|>", "<|constrain|>", "<|start|>", "<|end|>"];
+
+/// The answers of Cohere, all of whose parts are inside of something: North's text in `TEXT`, and that of Command R7B and
+/// A in `RESPONSE`.
+pub(super) const SECTIONS: [(&str, &str, Section); 4] = [
+    ("<|START_THINKING|>", "<|END_THINKING|>", Section::Thinking),
+    ("<|START_TEXT|>", "<|END_TEXT|>", Section::Text),
+    ("<|START_RESPONSE|>", "<|END_RESPONSE|>", Section::Text),
+    ("<|START_ACTION|>", "<|END_ACTION|>", Section::Calls),
+];
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Section {
+    Thinking,
+    Text,
+    Calls,
+}
+
+/// The calls of a whole `ACTION`, if all of it is that.
+pub(super) fn actions(text: &str, defs: &[ToolDef]) -> Option<Vec<(String, Json)>> {
+    let all: Vec<Json> = serde_json::from_str(text).ok()?;
+    let one = |call: Json| {
+        let name = call["tool_name"].as_str().filter(|name| defs.iter().any(|t| t.name == *name))?;
+        Some((name.to_string(), object(call["parameters"].clone())?))
+    };
+    all.into_iter().map(one).collect::<Option<Vec<_>>>().filter(|all| !all.is_empty())
+}
 
 /// What a message of gpt-oss is.
 #[derive(Clone, Debug, PartialEq)]

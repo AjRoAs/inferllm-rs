@@ -659,9 +659,10 @@ impl Tokenizer {
         self.ends.contains(&id)
     }
 
-    /// Whether the model writes several messages in each answer, each one in its channel, as gpt-oss does.
+    /// Whether the model puts each part of an answer between marks: gpt-oss in messages, each one in its channel, and
+    /// Cohere (North, Command R7B and A) in sections.
     pub fn has_channels(&self) -> bool {
-        ["<|channel|>", "<|message|>", "<|return|>", "<|call|>"].iter().all(|&t| self.ids.contains_key(t))
+        self.ids.contains_key("<|START_ACTION|>") || ["<|channel|>", "<|message|>", "<|return|>", "<|call|>"].iter().all(|&t| self.ids.contains_key(t))
     }
 
     /// The tokens of [`Tokenizer::is_end`].

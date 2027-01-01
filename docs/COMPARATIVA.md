@@ -111,7 +111,7 @@ Proporción frente a llama.cpp: más de 1, gana inferllm-rs. Son medidas de fech
 | Lotes continuos, métricas, varios modelos, página web | ✅ | ✅ |
 | Prompt largo que no frena a los demás, por tiempo medido | ✅ 🟡 sin medir en una GPU | 🟡 trozo de tamaño fijo |
 | Herramientas y razonamiento: Qwen, GLM, DeepSeek, Kimi, MiniMax, Mistral, Gemma, LLaMA | ✅ contra sus plantillas | ✅ |
-| Los de gpt-oss | 🟡 contra su plantilla, sin el modelo | ✅ |
+| Los de gpt-oss y Cohere (North, Command R7B) | 🟡 contra sus plantillas, sin el modelo | ✅ |
 | Embeddings y rerank | ✅ | ✅ |
 | Clasificadores de varias clases | ✅ `/classify`, con nombres y probabilidades | 🟡 `llama-embedding`, sin normalizar; en `/rerank`, solo la primera clase |
 | Modelos de decisión (Lev, OpenJev, LFM2-D1...) | ❌ | ✅ |

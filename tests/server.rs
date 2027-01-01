@@ -1937,7 +1937,8 @@ fn models_of_a_directory() {
     assert_eq!(send(address, &page).status, 403);
 }
 
-/// The channels of gpt-oss, which a grammar makes the model write: the thought goes apart, and no mark is left.
+/// The channels of gpt-oss and the sections of Cohere, which a grammar makes the model write: the thought goes apart, and
+/// no mark is left.
 #[test]
 fn channels() {
     let (address, where_) = channel();
@@ -1947,10 +1948,12 @@ fn channels() {
         // They take the places of bytes that nobody writes.
         let path = dir.0.join("tokenizer.json");
         let mut tokenizer: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        for (i, token) in ["channel", "message", "start", "end", "constrain", "call", "return"].iter().enumerate() {
+        let channels = ["channel", "message", "start", "end", "constrain", "call", "return"];
+        let sections = ["START_THINKING", "END_THINKING", "START_TEXT", "END_TEXT", "START_ACTION", "END_ACTION"];
+        for (id, token) in (1..).zip(channels).chain((14..).zip(sections)) {
             let vocab = tokenizer["model"]["vocab"].as_object_mut().unwrap();
-            vocab.retain(|_, id| *id != i + 1);
-            let token = json!({"id": i + 1, "content": format!("<|{token}|>"), "special": true});
+            vocab.retain(|_, old| *old != id);
+            let token = json!({"id": id, "content": format!("<|{token}|>"), "special": true});
             tokenizer["added_tokens"].as_array_mut().unwrap().push(token);
         }
         std::fs::write(&path, tokenizer.to_string()).unwrap();
@@ -1971,7 +1974,10 @@ fn channels() {
         body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         post(address, "/v1/chat/completions", body)
     };
-    for tools in [json!([]), tools.clone()] {
+    let thought = r#"<|START_THINKING|> "why" <|END_THINKING|>"#;
+    let section = format!(r#"root ::= {thought} <|START_TEXT|> "yes" <|END_TEXT|>"#);
+    let action = r#"<|START_ACTION|> "[{\"tool_call_id\": \"0\", \"tool_name\": \"f\", \"parameters\": {}}]" <|END_ACTION|>"#;
+    for (text, tools) in [(&text, json!([])), (&text, tools.clone()), (&section, json!([])), (&section, tools.clone())] {
         let one = ask(json!({"grammar": text, "tools": tools})).json()["choices"][0].clone();
         assert_eq!(one["message"], json!({"role": "assistant", "content": "yes", "reasoning_content": "why"}), "{one}");
         assert_eq!(one["finish_reason"], "stop");
@@ -1979,13 +1985,17 @@ fn channels() {
         let all = |key: &str| parts.iter().filter_map(|e| e["choices"][0]["delta"][key].as_str()).collect::<String>();
         assert_eq!((all("reasoning_content"), all("content")), ("why".into(), "yes".into()), "{parts:?}");
     }
-    let one = ask(json!({"grammar": call, "tools": tools})).json()["choices"][0].clone();
-    let message = &one["message"];
-    assert_eq!((&one["finish_reason"], &message["reasoning_content"]), (&json!("tool_calls"), &json!("why")), "{one}");
-    assert_eq!(message["tool_calls"][0]["function"], json!({"name": "f", "arguments": "{}"}));
-    let body = json!({"input": "a", "grammar": text});
-    let output = post(address, "/v1/responses", body).json()["output"].clone();
-    assert_eq!((&output[0]["type"], &output[1]["content"][0]["text"]), (&json!("reasoning"), &json!("yes")), "{output}");
+    for call in [call, format!("root ::= {thought} {action}")] {
+        let one = ask(json!({"grammar": call, "tools": tools})).json()["choices"][0].clone();
+        let message = &one["message"];
+        assert_eq!((&one["finish_reason"], &message["reasoning_content"]), (&json!("tool_calls"), &json!("why")), "{one}");
+        assert_eq!(message["tool_calls"][0]["function"], json!({"name": "f", "arguments": "{}"}));
+    }
+    for text in [text, section] {
+        let body = json!({"input": "a", "grammar": text});
+        let output = post(address, "/v1/responses", body).json()["output"].clone();
+        assert_eq!((&output[0]["type"], &output[1]["content"][0]["text"]), (&json!("reasoning"), &json!("yes")), "{output}");
+    }
 }
 
 /// A server of a model of tests/data, which reads whole texts.

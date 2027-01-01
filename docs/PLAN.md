@@ -91,7 +91,7 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
   - **`jina-v1-en`** pide pasar a minúsculas y cortar por palabras. llama.cpp no lo hace.
 - **Tipos de vocabulario:** hechos WordPiece (BERT), Unigram (T5), BPE por palabras (`whitespace`, de Jina v2 en chino) y RWKV. Faltan PLaMo 2 y 3. Con BERT se sigue a `tokenizers`, no a llama.cpp, que quita también las vocales del hindi o del coreano. Con Unigram, a SentencePiece y llama.cpp: `tokenizers` da otros tokens con U+0085 y con algunas letras hechas de varios caracteres. Los caracteres de las últimas versiones de Unicode pueden cortarse distinto que en `tokenizers`, que tiene tablas viejas.
 - **Plantillas:** hecho, con `call` y los bucles recursivos. `include`, `import` y la herencia nombran otro archivo, y un modelo trae una sola plantilla: son un error.
-- **Llamadas a herramientas y razonamiento por familia** (`src/server/formats.rs`): hechas Qwen3-Coder y Qwen3.5, GLM 4.6 y 4.7, DeepSeek R1, V3.1 y V3.2, Kimi K2, MiniMax M2, Mistral Small 3.2, Ministral 3, Gemma 4, LLaMA 3 y gpt-oss, contra sus plantillas oficiales. llama.cpp lee algunas más.
+- **Llamadas a herramientas y razonamiento por familia** (`src/server/formats.rs`): hechas Qwen3-Coder y Qwen3.5, GLM 4.6 y 4.7, DeepSeek R1, V3.1 y V3.2, Kimi K2, MiniMax M2, Mistral Small 3.2, Ministral 3, Gemma 4, LLaMA 3, gpt-oss y Cohere (North Mini Code y Command R7B), contra sus plantillas oficiales. llama.cpp lee algunas más.
 
 ## Fase 4: servidor
 
