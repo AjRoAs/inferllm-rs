@@ -41,7 +41,7 @@ fn mean(old: Option<f64>, new: f64) -> f64 {
 
 impl Pace {
     /// The seconds of a step of `rows`: on the line between the sizes around it, or on the one of all beyond them.
-    fn step(&self, rows: usize) -> f64 {
+    pub fn step(&self, rows: usize) -> f64 {
         let size = |(&rows, &time): (&usize, &f64)| (rows as f64, time);
         let slope = |a: (f64, f64), b: (f64, f64)| (b.1 - a.1) / (b.0 - a.0).max(1.0);
         let (Some(first), Some(last)) = (self.steps.first_key_value().map(size), self.steps.last_key_value().map(size)) else {

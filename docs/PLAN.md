@@ -121,7 +121,7 @@ En lo leído, ninguno da cifras que demuestren ventaja con un modelo denso que c
 
    - Es una prueba con un kernel mínimo: 14 µs por lanzamiento en Windows. En Dory son como mucho unos 13 de sus 33 ms por token. Se gana solo lo que la GPU espera a la CPU, así que **lo primero es medir ese hueco** con el modelo real.
    - Un grafo fija punteros y tamaños: la caché no puede moverse, y la posición tiene que leerse de la memoria de la GPU. Al crecer la caché se graba otra vez; paddock apunta unos 6 ms por grabación.
-2. **El trozo de prompt de cada paso.** Hoy son 512 tokens siempre: unos 340 ms con Dory, y los demás textos esperan. Con un solo texto, trozos mayores (bloomery mide 1,35 veces con 4096 frente a 512); con otros escribiendo, un tope de tiempo. vLLM también quita su tope si solo hay una petición.
+2. **El trozo de prompt de cada paso.** Hecho: con otros textos escribiendo, lo que quepa en 250 ms (o en dos pasos de los que solo escriben, si es más), según lo que tardó el último trozo. Con un solo texto siguen siendo 512. En la CPU, con dos modelos pequeños y la máquina compartida, los mayores apenas ganan; falta medirlo en una GPU (bloomery mide 1,35 veces con 4096 frente a 512). vLLM también quita su tope si solo hay una petición.
 3. **Preparar el paso siguiente mientras corre el actual** (`async_scheduling` de vLLM). Solo si, tras el punto 1, la GPU sigue esperando entre pasos.
 
 Leer prompts en CUDA sigue limitado por los bytes por activación, no por esto: `--dtype tf32` ya está, falta medirlo en los demás modelos.

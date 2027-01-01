@@ -2,7 +2,7 @@
 //! next, each with a cache of its own.
 //!
 //! A step takes one token of every sequence that is writing and fills the rest of [`BATCH`] with
-//! the prompts that are waiting to be read, so a long prompt does not stop the others. Those that
+//! the prompts that are waiting to be read, or less of them if that would stop the others for long. Those that
 //! write have their caches in a [`KvPool`], where a step of all takes as many operations as a step
 //! of one. The caches stay after a text ends: a prompt that starts like something already read
 //! continues from there. What another text takes the place of can wait in the memory of the host: see
@@ -38,6 +38,8 @@ const WORTH: usize = 16;
 const FEW: usize = 16;
 /// Positions that a text gets in the pool from the start, if its limit is not lower.
 const RESERVED: usize = 512;
+/// Seconds that the texts that write can wait for a step that reads prompts too, or twice what theirs takes if it is more.
+const WAIT: f64 = 0.25;
 /// Tokens of prompts whose log-probabilities a step gives, at most: each one takes a row as long as the vocabulary.
 const SCORED: usize = 128;
 
@@ -171,6 +173,14 @@ struct Slot {
     used: u64,
 }
 
+/// How many tokens of prompts a step can have beside texts that write, for it to take `wait` seconds: `now`, and the last
+/// one took `time` with `read` of them.
+fn chunk(now: usize, read: usize, time: f64, wait: f64) -> usize {
+    let fits = (read as f64 * wait / time) as usize;
+    // Few tokens do not say how long many take.
+    (if time > wait { fits } else { now.max(fits) }).clamp(FEW, BATCH)
+}
+
 /// How many parts can wait for something new before them: each one costs a step and a copy of the cache.
 const GAPS: usize = 16;
 
@@ -290,6 +300,8 @@ pub struct Batch<'a> {
     allowed: usize,
     /// Rows of a step at most: fewer than [`BATCH`] after running out of memory.
     rows: usize,
+    /// Tokens of prompts in a step where other texts write, at most: see [`chunk`].
+    reading: usize,
     waiting: VecDeque<Job>,
     parked: Vec<Parked>,
     /// Bytes that `parked` may take.
@@ -328,6 +340,7 @@ impl<'a> Batch<'a> {
             empty,
             allowed: slots,
             rows: BATCH,
+            reading: BATCH,
             waiting: VecDeque::new(),
             parked: Vec::new(),
             shelf: 0,
@@ -817,6 +830,7 @@ impl<'a> Batch<'a> {
         let most = self.pace.next(&rooms);
         let follows = guesser && self.pace.follows();
         let mut guesses = Vec::new();
+        let mut reading = if rooms.is_empty() { room } else { self.reading };
         for i in order {
             let slot = &self.slots[i];
             if let Some(job) = slot.job.as_ref().filter(|_| guesser) {
@@ -830,6 +844,9 @@ impl<'a> Batch<'a> {
             again[i].truncate(most.min(room.saturating_sub(1)));
             room -= again[i].len();
             takes[i] = slot.left().min(room);
+            if !slot.writes() {
+                takes[i] = takes[i].min(reading);
+            }
             if let (Cache::Own(session), Some(job)) = (&slot.cache, &slot.job) {
                 let stop = session.stop(job.mark(slot.seen.len() + 1), job.tokens.len());
                 takes[i] = takes[i].min(job.later.front().map_or(stop, |part| stop.min(part.0)) - slot.seen.len());
@@ -837,6 +854,9 @@ impl<'a> Batch<'a> {
             if slot.job.as_ref().is_some_and(|j| j.scored < j.prompt_len) {
                 takes[i] = takes[i].min(scores);
                 scores -= takes[i];
+            }
+            if !slot.writes() {
+                reading -= takes[i];
             }
             room -= takes[i];
         }
@@ -888,6 +908,9 @@ impl<'a> Batch<'a> {
         // Prompts take their own time.
         let alone = (takes.iter().sum::<usize>() == rooms.len()).then(|| (rooms.len() + guessed.iter().map(Vec::len).sum::<usize>(), time));
         let total = start.elapsed().as_secs_f64();
+        if pass.read > 0 {
+            self.reading = chunk(self.reading, pass.read, total, WAIT.max(2.0 * self.pace.step(rooms.len())));
+        }
         let mut right = vec![0; self.slots.len()];
         let (mut rows, slots) = (logits.chunks_exact(self.model.vocabulary()), self.slots.len());
         for (i, read, count) in ready {
@@ -1180,6 +1203,24 @@ mod tests {
         // A step for each token would take longer than reading them.
         let changed: Vec<u32> = (0..2000).map(|t| if t % 40 == 0 { 5000 } else { t }).collect();
         assert_eq!(pieces(&Vec::from_iter(0..2000), &changed, 16).len(), GAPS);
+    }
+
+    /// Whatever a token takes, the steps get close to the time that there is, and no step alone changes much.
+    #[test]
+    fn prompts_beside_others_take_their_time() {
+        for (fixed, each) in [(0.0, 0.0001), (0.02, 0.001), (0.1, 0.002), (0.0, 0.01), (0.2, 0.02), (1.0, 0.1)] {
+            let time = |read: usize| fixed + each * read as f64;
+            let mut now = BATCH;
+            for step in 0..40 {
+                // Now and then a prompt ends before.
+                let read = if step % 7 == 6 { now.min(5) } else { now };
+                now = chunk(now, read, time(read), WAIT);
+                assert!((FEW..=BATCH).contains(&now));
+            }
+            let took = time(now);
+            assert!(now == FEW || took <= 1.3 * WAIT, "{fixed} {each}: {now} tokens in {took}");
+            assert!(now == BATCH || took >= 0.7 * WAIT, "{fixed} {each}: {now} tokens in {took}");
+        }
     }
 
     /// The memory ends while a part waits for what goes before it: then it is read.

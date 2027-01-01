@@ -58,7 +58,7 @@ Todas las opciones: [docs/CLI.md](docs/CLI.md). La API del servidor: [docs/API.m
 - **Contextos largos:** RoPE lineal, YaRN y NTK dinámico. YaRN y lineal salen del archivo; `--rope-scaling none|linear|yarn|ntk --rope-scale N [--rope-orig-ctx N]` los cambia. Con `ntk`, el estiramiento se fija al empezar, para las posiciones de `-c` (por defecto, el prompt más `-n`).
 - **Muestreo:** greedy (`--temp 0`, por defecto) o temperatura con los pasos de llama.cpp, en su orden o en otro: top-k, top-p, min-p, `typical_p`, `top_n_sigma`, XTC, DRY, temperatura dinámica y mirostat ([opciones](docs/API.md#opciones-comunes-de-generar)). Las probabilidades se comparan con las suyas (`scripts/gen_samplers.py`). Penalizaciones, `--logit-bias`, gramáticas GBNF y esquemas JSON, también en `generate` y `chat`.
 - **Caché:** `--cache f32` (por defecto), `f16`, que ocupa la mitad, o `q8_0`, 3,8 veces menos. En CPU las dos pequeñas son además más rápidas con textos largos ([medidas](docs/RESULTADOS.md#caché-en-8-bits)); en GPU no se han medido. `q8_0` pide cabezas de un múltiplo de 64 valores: si no, es un error. Cada token se escribe en su sitio, sin copiar los anteriores. Solo las claves y los valores se redondean; ggml, sin flash attention, redondea también `q` y las probabilidades.
-- **Prompts largos:** pasan por las capas en partes de 512 tokens, como en llama.cpp.
+- **Prompts largos:** pasan por las capas en partes de 512 tokens, como en llama.cpp, o menos si hacen esperar a otros textos más de un cuarto de segundo.
 - **Medir:** `inferllm-rs bench -m MODEL.gguf [-p 512] [-n 128] [--device cuda:0]` da tokens por segundo y memoria máxima, como `llama-bench`. `scripts/bench.py` los alterna con llama.cpp en cada ronda.
 
 ## La plantilla no es de fiar
