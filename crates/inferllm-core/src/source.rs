@@ -397,9 +397,6 @@ impl Source {
         setup.check_parts(&[])?;
         let config = self.config()?;
         config.check_cache(cache.unwrap_or(DType::F32))?;
-        if cache.is_some_and(DType::is_quantized) && setup.devices.iter().any(|d| d.id() != "cpu") {
-            eprintln!("a cache in blocks is slow out of the CPU: each step opens it, and the new positions are rounded on the host");
-        }
         let entries = config.kv_heads * config.head_dim * context.max(64);
         let each = cache.unwrap_or(DType::F32).bytes(entries);
         self.state = 2 * each * config.layers;
