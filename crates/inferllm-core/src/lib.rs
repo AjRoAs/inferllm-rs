@@ -10,6 +10,7 @@ mod delta;
 mod dory;
 pub mod grammar;
 mod jinja;
+mod latent;
 mod mamba;
 pub mod model;
 pub mod quantize;

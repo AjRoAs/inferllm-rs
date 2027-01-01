@@ -70,7 +70,12 @@ impl Template {
         let messages = messages
             .as_array()
             .ok_or_else(|| err("messages is not a list"))?;
-        let messages = messages.iter().map(plain_message).collect();
+        let mut messages: Vec<Json> = messages.iter().map(plain_message).collect();
+        if self.source.contains("<|channel|>analysis<|message|>") {
+            // That of gpt-oss refuses a call with both a thought and a text. llama.cpp leaves the thought too.
+            let both = |m: &&mut Json| m["tool_calls"].as_array().is_some_and(|c| !c.is_empty()) && m["thinking"].is_string();
+            messages.iter_mut().filter(both).filter_map(Json::as_object_mut).for_each(|m| drop(m.remove("content")));
+        }
         vars.insert("messages".into(), Json::Array(messages));
         vars.insert("add_generation_prompt".into(), answer.into());
         self.jinja.render(&vars).map_err(err)

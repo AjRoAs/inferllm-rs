@@ -613,6 +613,8 @@ Las diferencias son menores que las que hay entre dos rondas del mismo programa.
 | OLMo 2 1B Instruct `Q4_K_M` | 2 de 2 | |
 | Granite 4.0 350M `Q8_0` | 2 de 2 | |
 | StableLM 2 1.6B Chat `Q4_K_M` | 1 de 2 | Dos candidatos a 0,5; con los pesos en `f32` se elige el de llama.cpp |
+| Granite 3.0 1B-A400M Instruct `Q4_K_M`, con expertos | 1 de 2 | El redondeo, como mucho el de llama.cpp: tabla de abajo |
+| DeepSeek V2 Lite Chat `Q2_K` (16B) | 0 de 2 | El redondeo: explicado abajo |
 | Pythia 160M `Q8_0` | 0 de 2 | En el segundo, los dos primeros candidatos están a 0,007. Con los pesos originales, 2 de 2 iguales a transformers |
 
 - **Dos fallos corregidos:** Granite 4.0 escribe las cabezas de claves de cada capa en una lista, y aquí se tomaba otro número y el programa caía. Los GGUF de StableLM 2 dicen que van en paralelo y no es así: no se abrían.
@@ -623,9 +625,12 @@ Las diferencias son menores que las que hay entre dos rondas del mismo programa.
 | StableLM 2 1.6B | 0,135 y 0,54 | 0,139 y 0,57 |
 | OLMo 2 1B | 0,108 y 0,44 | 0,110 y 0,48 |
 | Falcon3 1B | 0,109 y 0,42 | 0,110 y 0,38 |
+| Granite 3.0 1B-A400M | 0,149 y 0,58 | 0,167 y 0,70 |
 | SmolLM2 135M | 0,109 y 0,39 | 0,112 y 0,45 |
 
-Sin probar: un modelo publicado de las otras 12, y los de contexto largo.
+- **DeepSeek V2 Lite** en `f32` no cabe en esta máquina. Entre inferllm-rs y llama.cpp hay 0,52 a 0,54 de media, y 0,43 entre llama.cpp leyendo los tokens juntos y llama.cpp leyéndolos de uno en uno: con 2 bits, el modelo cambia mucho con cualquier redondeo.
+
+Sin probar: un modelo publicado de las otras arquitecturas (V3, R1 y gpt-oss entre ellas), y textos largos.
 
 ## Dory 2.0 (`dory2`)
 

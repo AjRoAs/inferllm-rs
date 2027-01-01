@@ -1,6 +1,6 @@
 //! What a text has inside: thinking, answer and calls to tools, for the APIs that give them apart.
 
-use super::formats::{self, MARKS, Stop, THINKING};
+use super::formats::{self, CHANNELS, Channel, MARKS, MESSAGES, Stop, THINKING};
 use super::*;
 
 /// Those that the model can call, and whether it can call only one.
@@ -23,6 +23,8 @@ enum Stage {
     Start,
     Thinking,
     Answer,
+    /// Messages of gpt-oss, and what the one that has started is.
+    Messages(Option<Channel>),
 }
 
 pub(super) const TOOL_CALL: &str = "<tool_call>";
@@ -140,7 +142,9 @@ impl<'a> Parts<'a> {
             if let Some((rest, close)) = THINKING.iter().find_map(|(open, close)| Some((start.strip_prefix(open)?, close))) {
                 (self.stage, self.read, self.close) = (Stage::Thinking, text.len() - rest.len(), close);
                 self.gate = TextStream::new(vec![close.to_string()]);
-            } else if !end && THINKING.iter().any(|(open, _)| open.starts_with(start)) {
+            } else if CHANNELS.iter().any(|mark| start.starts_with(mark)) {
+                self.stage = Stage::Messages(None);
+            } else if !end && THINKING.iter().map(|(open, _)| open).chain(&CHANNELS).any(|mark| mark.starts_with(start)) {
                 return Vec::new();
             } else {
                 self.start_answer(0, false);
@@ -176,12 +180,61 @@ impl<'a> Parts<'a> {
                 self.out.extend((!held.is_empty()).then_some(Piece::Text(held)));
             }
         }
+        while matches!(self.stage, Stage::Messages(_)) && self.message(text, end) {}
         std::mem::take(&mut self.out)
+    }
+
+    /// Takes the head of a message of gpt-oss, or what there is of the rest. False if there is nothing more to take for now.
+    fn message(&mut self, text: &str, end: bool) -> bool {
+        let rest = &text[self.read..];
+        let Stage::Messages(Some(channel)) = &self.stage else {
+            let Some((head, _)) = rest.split_once("<|message|>") else {
+                // Without a single mark it was another model's.
+                if end && self.read == 0 && !MESSAGES.iter().any(|mark| text.contains(mark)) {
+                    self.out.push(Piece::Text(text.into()));
+                    self.read = text.len();
+                }
+                return false;
+            };
+            self.read += head.len() + "<|message|>".len();
+            self.stage = Stage::Messages(Some(formats::channel(head, self.tools.map_or(&[], |(defs, _)| defs))));
+            self.blank = true;
+            return true;
+        };
+        let channel = channel.clone();
+        let stop = MESSAGES.iter().filter_map(|mark| Some((rest.find(mark)?, *mark))).min();
+        // What may be the start of a mark waits.
+        let held = rest.char_indices().rev().map(|(at, _)| at).take("<|constrain|>".len());
+        let held = held.filter(|&at| !end && MESSAGES.iter().any(|mark| mark.starts_with(&rest[at..]))).last();
+        let new = &rest[..stop.map(|(at, _)| at).or(held).unwrap_or(rest.len())];
+        if let Channel::Call(name) = channel {
+            if stop.is_none() && !end {
+                return false;
+            }
+            match serde_json::from_str(new).ok().and_then(object) {
+                Some(input) => self.call((name, input)),
+                // One that is cut or is not JSON is text.
+                None => self.out.extend((!new.is_empty()).then(|| Piece::Text(new.into()))),
+            }
+        } else if !new.is_empty() {
+            // The texts of two messages are not one.
+            let apart = if std::mem::take(&mut self.blank) && self.said && channel == Channel::Text { "\n\n" } else { "" };
+            self.said |= channel == Channel::Text;
+            self.out.push(match channel {
+                Channel::Text => Piece::Text(format!("{apart}{new}")),
+                _ => Piece::Thinking(new.into()),
+            });
+        }
+        self.read += new.len();
+        let Some((_, mark)) = stop else { return false };
+        self.read += if mark == "<|end|>" { mark.len() } else { 0 };
+        self.stage = Stage::Messages(None);
+        true
     }
 
     /// Whether the answer has started.
     pub fn answering(&self) -> bool {
-        self.stage == Stage::Answer
+        matches!(self.stage, Stage::Answer | Stage::Messages(Some(Channel::Text | Channel::Call(_))))
     }
 
     /// Whether the text ended with calls, all of them whole.
@@ -496,7 +549,8 @@ pub(super) fn object(input: Json) -> Option<Json> {
     input.is_object().then_some(input)
 }
 
-/// The same for OpenAI's conversations, whose answers have the thinking inside as the model wrote it.
+/// The same for OpenAI's conversations, whose answers have the thinking inside as the model wrote it. That of gpt-oss
+/// goes apart: its template refuses an answer with the marks of a channel.
 pub(super) struct Mixed<'a> {
     parts: Parts<'a>,
     /// How much of the text before the answer has come out.
@@ -507,11 +561,15 @@ impl Mixed<'_> {
     /// As [`Parts::take`], without [`Piece::Thinking`].
     pub fn take(&mut self, text: &str, end: bool) -> Vec<Piece> {
         let mut pieces = self.parts.take(text, end);
+        if matches!(self.parts.stage, Stage::Messages(_)) {
+            return pieces;
+        }
         pieces.retain(|piece| !matches!(piece, Piece::Thinking(_)));
         let known = match self.parts.stage {
             Stage::Start => 0,
             Stage::Thinking => text.len(),
             Stage::Answer => self.parts.answer,
+            Stage::Messages(_) => unreachable!("seen above"),
         };
         if self.told < known {
             pieces.insert(0, Piece::Text(text[self.told..known].to_string()));
@@ -691,6 +749,8 @@ mod tests {
         let other = [ToolDef { name: "weathe".into(), parameters: json!({"type": "object"}) }];
         for case in &all[1..] {
             let (name, text) = (&case["name"], case["text"].as_str().unwrap());
+            // Its thoughts go apart also in OpenAI's conversations.
+            let channels = name == "openai-gpt-oss-120b";
             let tail = case["tail"].as_str().unwrap().trim_end();
             let open = THINKING.iter().find(|(open, _)| tail.ends_with(open.trim_end())).map(|(_, close)| *close);
             let run = |to: &[usize], text: &str, live: bool| {
@@ -727,12 +787,45 @@ mod tests {
                 let some = calls(&run(&[], short, false).0);
                 assert_eq!(some[..], case["calls"].as_array().unwrap()[..some.len()], "{name} at {cut}");
                 let mut mixed = Mixed { parts: Parts::new(open, Some((&defs[..], false)), false, false), told: 0 };
-                if some.is_empty() && cut > 0 {
+                if some.is_empty() && cut > 0 && !channels {
                     assert_eq!(joined(mixed.take(short, true)), [format!("={short}")], "{name}");
                 }
             }
             let mut mixed = Mixed { parts: Parts::new(open, Some((&other[..], false)), false, false), told: 0 };
-            assert_eq!(joined(mixed.take(text, true)), [format!("={text}")], "{name}");
+            if !channels {
+                assert_eq!(joined(mixed.take(text, true)), [format!("={text}")], "{name}");
+            }
+        }
+    }
+
+    /// The messages of gpt-oss, cut anywhere.
+    #[test]
+    fn messages_in_channels() {
+        let defs = [ToolDef { name: "f".into(), parameters: json!({"type": "object"}) }];
+        let call = r#"<|start|>assistant<|channel|>commentary to=functions.f <|constrain|>json<|message|>{"a": "<|x"}"#;
+        let think = "<|channel|>analysis<|message|>a < ñ<|end|>";
+        for (text, want) in [
+            (format!("{think}<|start|>assistant<|channel|>final<|message|>sí <|no"), vec!["?a < ñ", "=sí <|no"]),
+            (format!("{think}{call}"), vec!["?a < ñ", r#":f{"a":"<|x"}"#]),
+            (format!("<|channel|>commentary<|message|>Voy.<|end|>{call}"), vec!["=Voy.", r#":f{"a":"<|x"}"#]),
+            (" to=functions.f<|channel|>commentary json<|message|>{}".into(), vec![":f{}"]),
+            ("<|channel|>commentary<|message|>a<|end|><|start|>assistant<|channel|>final<|message|>b".into(), vec!["=a\n\nb"]),
+            // Cut before the message, one that is not whole, and a tool that is not there.
+            (format!("{think}<|start|>assistant<|channel|>fin"), vec!["?a < ñ"]),
+            (" to=functions.f<|channel|>commentary json<|message|>{\"a\": ".into(), vec!["={\"a\": "]),
+            ("to=functions.f is a name".into(), vec!["=to=functions.f is a name"]),
+            ("<|channel|>analysis to=python code<|message|>1+1".into(), vec!["?1+1"]),
+        ] {
+            let ends: Vec<usize> = (0..=text.len()).filter(|&i| text.is_char_boundary(i)).collect();
+            for (n, &cut) in ends.iter().enumerate() {
+                for steps in [&[cut][..], &ends[n..]] {
+                    let mut mixed = Mixed { parts: Parts::new(None, Some((&defs[..], false)), false, true), told: 0 };
+                    let mut all: Vec<_> = steps.iter().flat_map(|&to| mixed.take(&text[..to], false)).collect();
+                    all.extend(mixed.take(&text, true));
+                    assert_eq!(joined(all), want, "{text} at {cut}");
+                    assert_eq!(mixed.called(), want.iter().any(|part| part.starts_with(':')), "{text}");
+                }
+            }
         }
     }
 

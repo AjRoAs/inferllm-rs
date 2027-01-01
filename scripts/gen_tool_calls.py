@@ -14,9 +14,9 @@ from jinja2.sandbox import SandboxedEnvironment
 NAMES = ["deepseek-ai-DeepSeek-R1-Distill-Qwen-32B", "deepseek-ai-DeepSeek-V3.1", "deepseek-ai-DeepSeek-V3.2", "moonshotai-Kimi-K2",
          "Kimi-K2-Thinking", "MiniMax-M2", "mistralai-Ministral-3-14B-Reasoning-2512", "Mistral-Small-3.2-24B-Instruct-2506",
          "google-gemma-4-31B-it", "Qwen3.5-4B", "Qwen3-Coder", "GLM-4.6", "GLM-4.7-Flash", "Qwen-Qwen3-0.6B",
-         "meta-llama-Llama-3.1-8B-Instruct", "mistralai-Mistral-Nemo-Instruct-2407"]
+         "meta-llama-Llama-3.1-8B-Instruct", "mistralai-Mistral-Nemo-Instruct-2407", "openai-gpt-oss-120b"]
 # What the model writes last, which ends the text.
-ENDS = ["<|im_end|>", "<EOS>", "<｜end▁of▁sentence｜>", "[e~[", "<|tool_response>", "<|eot_id|>", "<|user|>"]
+ENDS = ["<|im_end|>", "<EOS>", "<｜end▁of▁sentence｜>", "[e~[", "<|tool_response>", "<|eot_id|>", "<|user|>", "<|call|>"]
 TOOLS = [
     {"name": "weather", "description": "d", "parameters": {"type": "object", "properties": {
         "city": {"type": "string", "description": "c"}, "days": {"type": "integer", "description": "n"},
@@ -48,6 +48,8 @@ def answer(name, template, calls, said):
     numbered = [{"type": "function", "id": f"functions.{f}:{i}" if "Kimi" in name else f"abcdefgh{i}",
                  "function": {"name": f, "arguments": a}} for i, (f, a) in enumerate(calls)]
     message = {"role": "assistant", "content": said, "reasoning_content": "Pienso.", "reasoning": "Pienso.", "tool_calls": numbered}
+    if "gpt-oss" in name:
+        message["thinking"] = "Pienso."
     if "Ministral" in name:
         message["content"] = [{"type": "thinking", "thinking": "Pienso."}] + ([{"type": "text", "text": said}] if said else [])
     given = {"tools": [{"type": "function", "function": t} for t in TOOLS], "bos_token": "<BOS>", "eos_token": "<EOS>",
@@ -68,8 +70,9 @@ for name in NAMES:
     template = environment().from_string((Path(sys.argv[1]) / f"{name}.jinja").read_text(encoding="utf-8"))
     calls = [("weather", GIVEN), ("now", {})]
     # It can only call one.
-    for some in (calls[:1], calls) if "Llama-3.1" not in name else (calls[:1],):
-        for said in ("", "Voy."):
+    for some in (calls[:1], calls) if "Llama-3.1" not in name and "gpt-oss" not in name else (calls[:1],):
+        # Its template refuses a call with both a thought and a text.
+        for said in ("", "Voy.") if "gpt-oss" not in name else ("",):
             tail, text = answer(name, template, some, said)
             out.append({"name": name, "tail": tail, "text": text, "thinks": "Pienso." in text, "says": said if said in text else "",
                         "calls": [[f, a] for f, a in some]})

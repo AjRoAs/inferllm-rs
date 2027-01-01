@@ -359,9 +359,6 @@ fn yarn(rope: &Json, factor: f64, context: u32) -> Result<Pairs> {
             "llama_4_scaling_beta",
         ],
     )?;
-    if rope["truncate"] == false {
-        return refuse("YaRN with truncate = false");
-    }
     // 0 is as if it were not there.
     let some = |key: &str| rope[key].as_f64().filter(|&v| v != 0.0);
     let trained = some("original_max_position_embeddings").unwrap_or(context.into());
@@ -393,6 +390,9 @@ fn yarn(rope: &Json, factor: f64, context: u32) -> Result<Pairs> {
     };
     if weight != 0.0 {
         out.push(("rope.scaling.yarn_log_multiplier", Value::F32(weight as f32)));
+    }
+    if rope["truncate"] == false {
+        out.push(("rope.scaling.yarn_truncate", Value::Bool(false)));
     }
     Ok(out)
 }
@@ -479,7 +479,6 @@ mod tests {
             ("layer_types", json!(["full_attention", "sliding_attention"])),
             ("rope_scaling", json!({"rope_type": "yarn"})),
             ("rope_scaling", json!({"rope_type": "longrope", "factor": 4.0})),
-            ("rope_scaling", json!({"rope_type": "yarn", "factor": 4.0, "truncate": false})),
             ("rope_scaling", json!({"rope_type": "yarn", "factor": 4.0, "new": 1})),
             ("rope_scaling", json!({"rope_type": "dynamic", "factor": 4.0, "beta_fast": 1})),
             ("rope_scaling", json!({"rope_type": "yarn", "factor": 4.0, "llama_4_scaling_beta": 0.1})),

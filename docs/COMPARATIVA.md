@@ -17,20 +17,20 @@ A 1 de enero de 2027. La columna de llama.cpp sale de leer sus fuentes (las de l
 | Mistral | ✅ Mistral, Ministral 3 · 🟡 Mixtral | | Mistral 4, Mistral Large 4 |
 | Qwen | ✅ Qwen 2.5, Qwen 3 · 🟡 Qwen3-MoE (uno de 0,6B funciona, sin comparar su texto), Qwen2-MoE, Qwen 3.5 | | Qwen3-Next, Qwen 3.5 MoE, los de imagen |
 | Gemma | ✅ 1, 2 y 3 | | 3n, 4 |
-| DeepSeek | | V2, V3, R1, V1 | V3.2, V4 |
-| OpenAI | | gpt-oss | GPT-2 |
-| GLM | 🟡 GLM 4 | GLM 4.5 a 4.7 (`glm4moe`) | GLM 5, ChatGLM |
+| DeepSeek | ✅ V2 · 🟡 V3, R1 | | V1, V3.2, V4 |
+| OpenAI | 🟡 gpt-oss | | GPT-2 |
+| GLM | 🟡 GLM 4; GLM 4.5 a 4.7 (`glm4moe`) | | GLM 5, ChatGLM |
 | Phi | 🟡 Phi 2, Phi 3 (hasta 4K o 16K) | | Phi 3 de 128K, Phi MoE |
-| Cohere | 🟡 Command R, Command R7B (`cohere2`) | `cohere2moe` | |
-| AllenAI | ✅ OLMo 2 · 🟡 OLMo, OLMo 3 | OLMoE | |
-| IBM Granite | ✅ Granite 4 denso · 🟡 Granite 3 | Granite MoE, Granite 4 híbrido | Granite Switch y SWA |
-| Baidu ERNIE 4.5 | ✅ denso | con expertos | |
+| Cohere | 🟡 Command R, Command R7B (`cohere2`), `cohere2moe` | | |
+| AllenAI | ✅ OLMo 2 · 🟡 OLMo, OLMo 3, OLMoE | | |
+| IBM Granite | ✅ Granite 4 denso · ✅ Granite 3 con expertos · 🟡 Granite 3 | Granite 4 híbrido | Granite Switch y SWA |
+| Baidu ERNIE 4.5 | ✅ denso · 🟡 con expertos | | |
 | NVIDIA | ✅ Dory 2.0 (llama.cpp, en un pull request) · 🟡 Nemotron | | Nemotron-H |
 | LG EXAONE | 🟡 EXAONE 4 | | EXAONE 3, MoE |
 | Stability y EleutherAI | ✅ Pythia (`gptneox`), StableLM 2 | | |
 | Código | 🟡 StarCoder 2 | | StarCoder 1, CodeShell, Refact |
 | Otras densas | 🟡 SmolLM 3, Seed-OSS, Arcee, Hunyuan (Hy-MT2) | | InternLM 2, Baichuan, Bloom, MPT, Orion... |
-| Otros expertos | | dots.llm1 | MiniMax, Kimi, Grok, DBRX, Hunyuan MoE... |
+| Otros expertos | 🟡 dots.llm1 | | MiniMax, Kimi, Grok, DBRX, Hunyuan MoE... |
 | Recurrentes | ✅ Mamba | Mamba 2, RWKV 7 | RWKV 6, LFM 2, Kimi Linear |
 | Híbridas | | Falcon-H1, Jamba | Plamo 2, Zaya |
 | Encoders y embeddings | | | BERT, ModernBERT, T5, Jina, Nomic |
@@ -43,7 +43,7 @@ A 1 de enero de 2027. La columna de llama.cpp sale de leer sus fuentes (las de l
 |---|---|---|
 | GGUF | ✅ | ✅ |
 | Directorio de Hugging Face sin convertir | ✅ | ❌ hay que convertirlo |
-| GPTQ, AWQ, bitsandbytes de 4 bits, NVFP4, MXFP8 | ✅ tal cual | 🟡 su convertidor abre algunos |
+| GPTQ, AWQ, bitsandbytes de 4 bits, NVFP4, MXFP8 | ✅ tal cual; MXFP4 (gpt-oss), solo en GGUF | 🟡 su convertidor abre algunos |
 | Cuantizar al cargar | ✅ `--quant`, con reglas por nombre | ❌ antes, con `llama-quantize` |
 | Calibrar GPTQ y AWQ | ✅ | ❌ |
 | Matriz de importancia, perplejidad | ✅ | ✅ |
@@ -111,7 +111,7 @@ Proporción frente a llama.cpp: más de 1, gana inferllm-rs. Son medidas de fech
 | Lotes continuos, métricas, varios modelos, página web | ✅ | ✅ |
 | Prompt largo que no frena a los demás, por tiempo medido | ✅ 🟡 sin medir en una GPU | 🟡 trozo de tamaño fijo |
 | Herramientas y razonamiento: Qwen, GLM, DeepSeek, Kimi, MiniMax, Mistral, Gemma, LLaMA | ✅ contra sus plantillas | ✅ |
-| Los de gpt-oss | 🔧 | ✅ |
+| Los de gpt-oss | 🟡 contra su plantilla, sin el modelo | ✅ |
 | Embeddings y rerank | ❌ | ✅ |
 | Imagen, sonido y voz | ❌ | ✅ |
 | HTTPS, servidores MCP | ❌ | ✅ |

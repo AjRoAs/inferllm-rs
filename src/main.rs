@@ -198,7 +198,7 @@ fn chat(
         let mut printer = Printer(TextStream::new(chat.stops.clone()));
         let turn = chat.send(text, sampler, max, |id| {
             first.get_or_insert_with(|| start.elapsed());
-            printer.push(&tokenizer.bytes(id, false));
+            printer.push(&tokenizer.bytes(id, tokenizer.has_channels()));
         })?;
         printer.end();
         let total = start.elapsed();

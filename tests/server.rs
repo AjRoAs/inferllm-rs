@@ -1934,3 +1934,54 @@ fn models_of_a_directory() {
     let page = request("POST", "/models/unload", "Origin: https://evil.example\r\n", "{}");
     assert_eq!(send(address, &page).status, 403);
 }
+
+/// The channels of gpt-oss, which a grammar makes the model write: the thought goes apart, and no mark is left.
+#[test]
+fn channels() {
+    let (address, where_) = channel();
+    std::thread::spawn(move || {
+        let dir = Dir::new("channels");
+        write(&dir, 2);
+        // They take the places of bytes that nobody writes.
+        let path = dir.0.join("tokenizer.json");
+        let mut tokenizer: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for (i, token) in ["channel", "message", "start", "end", "constrain", "call", "return"].iter().enumerate() {
+            let vocab = tokenizer["model"]["vocab"].as_object_mut().unwrap();
+            vocab.retain(|_, id| *id != i + 1);
+            let token = json!({"id": i + 1, "content": format!("<|{token}|>"), "special": true});
+            tokenizer["added_tokens"].as_array_mut().unwrap().push(token);
+        }
+        std::fs::write(&path, tokenizer.to_string()).unwrap();
+        let wish = Wish { path: dir.0.clone(), template: Some(TEMPLATE.into()), ..Wish::default() };
+        let options = Options { setup: device(), parallel: 1, context: Some(512), ..Options::default() };
+        let first = options.load(&wish).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        address.send(listener.local_addr().unwrap()).unwrap();
+        serve(&listener, &options, Some(first)).unwrap();
+    });
+    let address = where_.recv().unwrap();
+    let thought = r#"<|channel|> "analysis" <|message|> "why" <|end|> <|start|> "assistant""#;
+    let text = format!(r#"root ::= {thought} <|channel|> "final" <|message|> "yes""#);
+    let call = format!(r#"root ::= {thought} <|channel|> "commentary to=functions.f " <|constrain|> "json" <|message|> "{{}}""#);
+    let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]);
+    let ask = |more: Json| {
+        let mut body = json!({"messages": [{"role": "user", "content": "a"}], "max_tokens": 99});
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        post(address, "/v1/chat/completions", body)
+    };
+    for tools in [json!([]), tools.clone()] {
+        let one = ask(json!({"grammar": text, "tools": tools})).json()["choices"][0].clone();
+        assert_eq!(one["message"], json!({"role": "assistant", "content": "yes", "reasoning_content": "why"}), "{one}");
+        assert_eq!(one["finish_reason"], "stop");
+        let parts = ask(json!({"grammar": text, "tools": tools, "stream": true})).events();
+        let all = |key: &str| parts.iter().filter_map(|e| e["choices"][0]["delta"][key].as_str()).collect::<String>();
+        assert_eq!((all("reasoning_content"), all("content")), ("why".into(), "yes".into()), "{parts:?}");
+    }
+    let one = ask(json!({"grammar": call, "tools": tools})).json()["choices"][0].clone();
+    let message = &one["message"];
+    assert_eq!((&one["finish_reason"], &message["reasoning_content"]), (&json!("tool_calls"), &json!("why")), "{one}");
+    assert_eq!(message["tool_calls"][0]["function"], json!({"name": "f", "arguments": "{}"}));
+    let body = json!({"input": "a", "grammar": text});
+    let output = post(address, "/v1/responses", body).json()["output"].clone();
+    assert_eq!((&output[0]["type"], &output[1]["content"][0]["text"]), (&json!("reasoning"), &json!("yes")), "{output}");
+}

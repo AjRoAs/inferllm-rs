@@ -119,6 +119,7 @@ impl<'a> Chat<'a> {
         }
         let read = self.session.len();
         let (mut stream, mut text) = (TextStream::new(self.stops.clone()), String::new());
+        let channels = self.tokenizer.has_channels();
         let out = generate_until(
             self.model,
             &mut self.session,
@@ -130,11 +131,15 @@ impl<'a> Chat<'a> {
             max.min(context - ids.len()),
             |id| {
                 each(id);
-                text += &stream.push(&self.tokenizer.bytes(id, false));
+                text += &stream.push(&self.tokenizer.bytes(id, channels));
                 !stream.stopped()
             },
         )?;
         text += &stream.finish();
+        // The last message is the answer: the template does not take the others.
+        if let Some((_, last)) = text.rsplit_once("<|message|>").filter(|_| channels) {
+            text = last.into();
+        }
         let turn = Turn {
             text,
             prompt: ids.len(),

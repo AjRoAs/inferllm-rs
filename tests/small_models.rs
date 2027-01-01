@@ -3,11 +3,13 @@
 
 use forja::io::{Adapter, Recipe, gguf};
 use forja::{Device, Setup, Tensor};
+use forja::nn::KvPool;
+use inferllm_rs::model::{Next, Part};
 use inferllm_rs::{Lora, Source, gguf_names};
 use std::path::PathBuf;
 
 /// One of each architecture at least, and Dory 2.0 apart.
-const MODELS: [&str; 33] = [
+const MODELS: [&str; 44] = [
     "small-llama",
     "small-mixtral",
     "small-mistral3",
@@ -41,6 +43,35 @@ const MODELS: [&str; 33] = [
     "small-gptneox-serial",
     "small-starcoder2",
     "small-nemotron",
+    "small-deepseek2",
+    "small-deepseek3",
+    "small-glm4moe",
+    "small-dots1",
+    "small-olmoe",
+    "small-granitemoe",
+    "small-granitemoe-shared",
+    "small-ernie4_5-moe",
+    "small-cohere2moe",
+    "small-cohere2moe-sigmoid",
+    "small-gpt-oss",
+];
+
+/// Those with experts.
+const EXPERTS: [&str; 14] = [
+    "small-qwen2moe",
+    "small-qwen3moe",
+    "small-mixtral",
+    "small-deepseek2",
+    "small-deepseek3",
+    "small-glm4moe",
+    "small-dots1",
+    "small-olmoe",
+    "small-granitemoe",
+    "small-granitemoe-shared",
+    "small-ernie4_5-moe",
+    "small-cohere2moe",
+    "small-cohere2moe-sigmoid",
+    "small-gpt-oss",
 ];
 
 fn setup() -> Setup {
@@ -168,6 +199,31 @@ fn logits_are_those_of_transformers() {
     }
 }
 
+/// Two texts that read together, and then each one writes in a pool with the other.
+#[test]
+fn several_texts_together() {
+    for name in MODELS {
+        let model = Source::open(dir(name), &setup()).unwrap().load().unwrap();
+        let (ids, want) = case(name);
+        let (mut at, mut sessions) = ([21, 4], [model.session(None), model.session(None)]);
+        let [a, b] = &mut sessions;
+        let mut parts = [(a, at[0]), (b, at[1])].map(|(session, n)| Part { tokens: &ids[..n], session, logits: 2 });
+        let got = model.forward_batch(None, &mut parts).unwrap().to_vec();
+        close(&got, &[&want[19..21], &want[2..4]].concat().concat(), &format!("{name}, two texts"));
+        if !sessions[0].can_rewind() {
+            continue;
+        }
+        let mut pool = KvPool::new();
+        let all = sessions.each_ref().map(|s| pool.insert(s.caches()));
+        for _ in 0..8 {
+            let next = Next { pool: &mut pool, ids: &all, tokens: &at.map(|i| ids[i]) };
+            let got = model.forward_batch(Some(next), &mut []).unwrap().to_vec();
+            close(&got, &at.map(|i| want[i].clone()).concat(), &format!("{name}, a pool at {at:?}"));
+            at = at.map(|i| i + 1);
+        }
+    }
+}
+
 /// The files for llama.cpp do not say whether the weights of the experts add up to 1: each architecture has its own.
 #[test]
 fn experts_of_llama_cpp() {
@@ -176,7 +232,7 @@ fn experts_of_llama_cpp() {
         assert!(source.metadata.remove(&format!("{arch}.expert_weights_norm")).is_some());
         let (ids, want) = case(name);
         close(&source.load().unwrap().logits(&ids, 0, ids.len()).to_vec(), &want.concat(), name);
-        source.metadata.insert(format!("{arch}.expert_weights_scale"), gguf::Value::F32(2.5));
+        source.metadata.insert(format!("{arch}.expert_gating_func"), gguf::Value::U32(4));
         assert!(source.load().is_err());
     }
 }
@@ -193,7 +249,7 @@ fn the_epsilon_is_that_of_its_norm() {
 /// The experts of the first layer on the CPU and the rest wherever the tests run.
 #[test]
 fn experts_on_the_cpu() {
-    for name in ["small-qwen2moe", "small-qwen3moe", "small-mixtral"] {
+    for name in EXPERTS {
         for layers in [1, usize::MAX] {
             let mut source = Source::open(dir(name), &setup()).unwrap();
             source.experts_on_cpu(layers);
