@@ -3,21 +3,38 @@
 //!
 //! To add one, see `docs/ARQUITECTURAS.md`.
 
+mod arcee;
+mod cohere2;
+mod command_r;
 mod dory2;
+mod ernie4_5;
+mod exaone4;
 mod gemma;
 mod gemma2;
 mod gemma3;
+mod glm4;
+mod gptneox;
+mod granite;
 mod hunyuan_dense;
 mod llama;
 mod mamba;
 mod mistral3;
+mod nemotron;
+mod olmo;
+mod olmo2;
+mod phi2;
+mod phi3;
 mod qwen2;
 mod qwen2moe;
 mod qwen3;
 mod qwen35;
 mod qwen3moe;
+mod seed_oss;
+mod smollm3;
+mod stablelm;
+mod starcoder2;
 
-use crate::model::Config;
+use crate::model::{Config, NormKind};
 use crate::source::Metadata;
 use crate::source::config::{self, Pairs, Settings, Windows};
 use forja::io::Remap;
@@ -25,7 +42,7 @@ use forja::io::gguf::Value;
 use forja::{DType, Error, Result, Tensor};
 use serde_json::Value as Json;
 
-static ALL: [&Arch; 13] = [
+static ALL: [&Arch; 30] = [
     &llama::ARCH,
     &mistral3::ARCH,
     &qwen2::ARCH,
@@ -39,6 +56,23 @@ static ALL: [&Arch; 13] = [
     &hunyuan_dense::ARCH,
     &mamba::ARCH,
     &dory2::ARCH,
+    &granite::ARCH,
+    &smollm3::ARCH,
+    &ernie4_5::ARCH,
+    &seed_oss::ARCH,
+    &arcee::ARCH,
+    &phi3::ARCH,
+    &glm4::ARCH,
+    &exaone4::ARCH,
+    &olmo::ARCH,
+    &olmo2::ARCH,
+    &command_r::ARCH,
+    &cohere2::ARCH,
+    &phi2::ARCH,
+    &stablelm::ARCH,
+    &gptneox::ARCH,
+    &starcoder2::ARCH,
+    &nemotron::ARCH,
 ];
 
 /// Names of Hugging Face and what GGUF calls the same.
@@ -57,6 +91,8 @@ pub(crate) struct Arch {
     /// Neighbouring values of a head rotate together, and not those of its two halves. It is ggml's normal mode:
     /// the converter reorders the rows of queries and keys for it.
     pub interleaved: bool,
+    /// The files of Hugging Face have those rows in the same order, and the converter leaves them.
+    pub same_rows: bool,
 
     /// Adds to `config.json` what the class of transformers takes for the keys that are not there.
     pub defaults: fn(&mut Json),
@@ -64,6 +100,10 @@ pub(crate) struct Arch {
     pub translate: fn(&Arch, &Json) -> Result<Metadata>,
     /// The keys that name the activation, and what they may say.
     pub activations: &'static [(&'static str, &'static [&'static str])],
+    /// `attn_qkv` has in Hugging Face the rows of each head together, and in GGUF all those of the queries first.
+    pub by_head: bool,
+    /// The epsilon of the norms in `config.json`, and in GGUF, whose files may have the other one too.
+    pub norm_eps: (&'static str, &'static str),
     /// Layers with a window may have other positions than the rest.
     pub local_rope: bool,
     /// Only a part of each head may rotate.
@@ -98,9 +138,12 @@ impl Arch {
         outer: None,
         build: Config::usual,
         interleaved: false,
+        same_rows: false,
+        by_head: false,
         defaults: |_| {},
         translate: config::usual,
         activations: &[("hidden_act", &["silu"]), ("hidden_activation", &["silu"])],
+        norm_eps: ("rms_norm_eps", "attention.layer_norm_rms_epsilon"),
         local_rope: false,
         partial_rope: false,
         query_growth: false,
@@ -141,6 +184,50 @@ const COMMON: Names = &[
     ("post_mlp_layernorm", "post_ffw_norm"),
     ("mlp.gate_up_proj", "ffn_gate_up"),
 ];
+
+/// What GGUF calls the epsilon of LayerNorm.
+const LAYER_EPS: &str = "attention.layer_norm_epsilon";
+
+/// [`Config::usual`] with LayerNorm.
+fn layer_norm(k: &Keys) -> Result<Config> {
+    Ok(Config { norm: NormKind::Layer, ..Config::usual(k)? })
+}
+
+/// Puts a window in all the layers but the last of each group of `every`, or in those that the file says.
+fn put_windows(c: &mut Config, k: &Keys, window: Option<usize>, every: usize) {
+    let window = window.filter(|&w| w > 0);
+    match k.get("attention.sliding_window_pattern") {
+        Some(Value::Array(each)) => {
+            for (w, on) in c.windows.iter_mut().zip(each) {
+                *w = window.filter(|_| on.as_bool() == Some(true));
+            }
+        }
+        other => {
+            let n = other.and_then(Value::as_u64).map_or(every, |n| n as usize);
+            for (i, w) in c.windows.iter_mut().enumerate() {
+                *w = window.filter(|_| n == 0 || i % n < n - 1);
+            }
+        }
+    }
+}
+
+/// A factor of the file, if it has it. Zero is llama.cpp's way to say that there is none.
+fn factor(k: &Keys, key: &str) -> Option<f32> {
+    k.num(key).filter(|&f| f != 0.0).map(|f| f as f32)
+}
+
+/// A factor of `config.json` that has to be there.
+fn need_factor(s: &Settings, key: &str) -> Result<Value> {
+    match s.config[key].as_f64().filter(|f| *f != 0.0 && f.is_finite()) {
+        Some(f) => Ok(Value::F32(f as f32)),
+        None => config::refuse(&format!("{key} {}", s.config[key])),
+    }
+}
+
+/// Refuses a `config.json` that asks for something with `true`.
+fn refuse_if(s: &Settings, key: &str) -> Result<()> {
+    if s.config[key] == true { config::refuse(key) } else { Ok(()) }
+}
 
 /// The names in GGUF of the architectures that there are.
 pub fn architectures() -> impl Iterator<Item = &'static str> {

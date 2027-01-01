@@ -4,7 +4,8 @@
 //! The graph is llama.cpp's: RMSNorm before attention and before a gated feed-forward layer, rotary
 //! positions and grouped-query attention with a cache. What changes from one family to another is
 //! in [`Config`] or in which tensors the file has: biases on the projections (Qwen2), RMSNorm on
-//! each query and key head (Qwen3, Gemma 3), RMSNorm after each block (Gemma 2 and 3). Three of
+//! each query and key head (Qwen3, Gemma 3), RMSNorm after each block (Gemma 2 and 3). Others have
+//! LayerNorm, attention and feed-forward side by side, or a feed-forward layer without a gate. Three of
 //! every four layers of Qwen3.5 have linear attention instead: see [`crate::delta`].
 //!
 //! Each layer computes where its weights are, so they may be on several devices: see
@@ -17,7 +18,7 @@ use crate::mamba::{MambaLayer, MambaShape, MambaState};
 use crate::source::{Metadata, ROPE_FACTORS};
 use forja::io::gguf::{Gguf, Value};
 use forja::io::{LowRank, Pager, Residents, Weight, Weights};
-use forja::nn::{AttentionOptions, KvCache, KvPool, PoolStep, Projected, Rope, Yarn, route};
+use forja::nn::{AttentionOptions, KvCache, KvPool, PoolStep, Projected, Rope, Yarn, layer_norm_scaled, route};
 use forja::{DType, Device, Error, Result, Tensor};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -58,6 +59,53 @@ pub struct MoeConfig {
     pub normalize: bool,
 }
 
+/// What a model normalizes its states with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NormKind {
+    /// RMSNorm.
+    Rms,
+    /// LayerNorm, with a bias if the file has it.
+    Layer,
+    /// LayerNorm without a weight or a bias, which the file does not have.
+    Plain,
+}
+
+/// How attention and the feed-forward layer follow each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    /// The feed-forward layer reads what attention leaves.
+    Serial,
+    /// Both read the state before the layer, after the same norm.
+    Parallel,
+    /// Both read the state before the layer, each one after its norm.
+    ParallelTwoNorms,
+}
+
+/// Of the feed-forward layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activation {
+    Silu,
+    /// The tanh approximation of GELU.
+    Gelu,
+    /// GELU without approximations.
+    GeluErf,
+    Relu,
+    /// The square of ReLU.
+    Relu2,
+}
+
+impl Activation {
+    fn of(self, x: &Tensor) -> Tensor {
+        match self {
+            Activation::Silu => x.silu(),
+            Activation::Gelu => x.gelu(),
+            Activation::GeluErf => x.gelu_erf(),
+            Activation::Relu => x.relu(),
+            Activation::Relu2 => x.relu().square(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub arch: String,
@@ -78,8 +126,22 @@ pub struct Config {
     pub score_cap: Option<f32>,
     pub logit_cap: Option<f32>,
     pub embd_scale: Option<f32>,
-    /// GELU instead of SiLU in the feed-forward layers.
-    pub gelu: bool,
+    /// What the logits are multiplied by (Command R), and what each block is before it is added (Granite).
+    pub logit_scale: Option<f32>,
+    pub residual_scale: Option<f32>,
+    pub norm: NormKind,
+    /// Whether attention and the feed-forward layer have a norm before them (not OLMo 2).
+    pub norm_before: bool,
+    /// The file calls the norm before the feed-forward layer `post_attention_norm`, by the place it has (Qwen3.5).
+    pub named_by_place: bool,
+    pub flow: Flow,
+    pub activation: Activation,
+    /// Whether the feed-forward layers have a gate.
+    pub gated: bool,
+    /// Queries, keys and values stay between this and its negative (OLMo).
+    pub clamp: Option<f32>,
+    /// The layers whose queries and keys do not rotate (SmolLM3).
+    pub unrotated: Vec<bool>,
     /// Queries grow by `1 + beta * ln(1 + floor(position / length))` (Mistral 3).
     pub query_growth: Option<(f32, usize)>,
     /// Queries and keys are normalized after they are rotated, and not before (Hy-MT2).
@@ -97,12 +159,12 @@ pub struct Config {
     /// (time, row and column). They add up to half of the head.
     pub axes: Option<[usize; 3]>,
     /// Layers that the file has after these and that are not used: they guess several tokens at once.
-    guessing: usize,
+    pub(crate) guessing: usize,
     /// The factor of [`RopeScaling::Dynamic`].
-    dynamic: Option<f32>,
+    pub(crate) dynamic: Option<f32>,
     /// The file's YaRN settings and the weight that corrects their magnitude, if any.
-    yarn: Yarn,
-    yarn_weight: f32,
+    pub(crate) yarn: Yarn,
+    pub(crate) yarn_weight: f32,
 }
 
 pub(crate) const TABLE: &str = "token_embd.weight";
@@ -160,7 +222,16 @@ impl Config {
             score_cap: None,
             logit_cap: None,
             embd_scale: None,
-            gelu: false,
+            logit_scale: None,
+            residual_scale: None,
+            norm: NormKind::Rms,
+            norm_before: true,
+            named_by_place: false,
+            flow: Flow::Serial,
+            activation: Activation::Silu,
+            gated: true,
+            clamp: None,
+            unrotated: vec![false; layers],
             query_growth: None,
             rotate_first: false,
             delta: None,
@@ -238,7 +309,7 @@ impl Config {
             heads,
             kv_heads: num("attention.head_count_kv").map_or(heads, |v| v as usize),
             head_dim,
-            eps: num("attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32,
+            eps: num(k.arch.norm_eps.1).unwrap_or(1e-5) as f32,
             rope,
             query_growth: growth.map(|b| (b as f32, yarn.trained)),
             moe,
@@ -415,6 +486,25 @@ impl Linear {
         })
     }
 
+    /// The matrix `name` of layer `i`, and its bias, as several: what each one is called and how many rows it has.
+    fn split<const N: usize>(w: &Reader, i: usize, name: &str, parts: [(&str, usize); N]) -> Result<[Linear; N]> {
+        let whole = Linear::load(w, i, name)?;
+        let (rows, want) = (whole.weight.shape()[0], parts.iter().map(|p| p.1).sum::<usize>());
+        if rows != want {
+            return Err(Error::Format(format!("{} has {rows} rows, and not {want}", whole.name)));
+        }
+        let (mut at, mut all) = (0, Vec::new());
+        for (name, rows) in parts {
+            all.push(Linear {
+                name: format!("blk.{i}.{name}.weight"),
+                weight: whole.weight.rows(at, rows)?,
+                bias: whole.bias.as_ref().map(|b| b.narrow(0, at, rows)),
+            });
+            at += rows;
+        }
+        Ok(all.try_into().unwrap_or_else(|_| unreachable!("one for each")))
+    }
+
     fn to_device(&self, device: &Device) -> Linear {
         let bias = self.bias.as_ref().map(|b| b.to_device(device));
         Linear { name: self.name.clone(), weight: self.weight.to_device(device), bias }
@@ -440,16 +530,49 @@ impl Linear {
     }
 }
 
+/// The weight of a norm, and its bias. In F32: files in half precision keep these in it too, and only F32 is normalized
+/// in one pass.
+#[derive(Clone)]
+pub(crate) struct Norm {
+    pub scale: Tensor,
+    shift: Option<Tensor>,
+}
+
+impl Norm {
+    /// `device` is for those without weights.
+    fn load(w: &Reader, name: &str, c: &Config, device: &Device) -> Result<Norm> {
+        if c.norm == NormKind::Plain {
+            return Ok(Norm { scale: Tensor::ones(&[c.embd], device), shift: None });
+        }
+        let scale = w.tensor(&format!("{name}.weight"))?.to_dtype(DType::F32);
+        let shift = if c.norm == NormKind::Layer { w.find(&format!("{name}.bias"))? } else { None };
+        Ok(Norm { scale, shift: shift.map(|t| t.to_dtype(DType::F32)) })
+    }
+
+    /// `None` if the file does not have it.
+    fn find(w: &Reader, name: &str, c: &Config) -> Result<Option<Norm>> {
+        let there = w.contains(&format!("{name}.weight"));
+        there.then(|| Norm::load(w, name, c, &Device::cpu())).transpose()
+    }
+
+    fn to_device(&self, device: &Device) -> Norm {
+        Norm { scale: self.scale.to_device(device), shift: self.shift.as_ref().map(|t| t.to_device(device)) }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Attention {
     /// With `gated`, each head has its query and then what its output is multiplied by.
     pub q: Linear,
     pub k: Linear,
     pub v: Linear,
+    /// RMSNorm of each head, or of all of them together if it is as long (OLMo 2).
     pub q_norm: Option<Tensor>,
     pub k_norm: Option<Tensor>,
     pub out: Linear,
     pub gated: bool,
+    /// See [`Config::unrotated`].
+    pub rotates: bool,
 }
 
 /// What lets a token see the ones before.
@@ -458,6 +581,16 @@ pub(crate) enum Mixer {
     Attention(Attention),
     Delta(DeltaNet),
     Mamba(MambaLayer),
+}
+
+impl Mixer {
+    fn out(&self) -> &Linear {
+        match self {
+            Mixer::Attention(a) => &a.out,
+            Mixer::Delta(d) => &d.out,
+            Mixer::Mamba(m) => &m.out_proj,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -672,7 +805,7 @@ impl MoeLayer {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Feed {
     Dense {
-        gate: Linear,
+        gate: Option<Linear>,
         up: Linear,
         down: Linear,
     },
@@ -682,12 +815,12 @@ pub(crate) enum Feed {
 
 #[derive(Clone)]
 pub(crate) struct Layer {
-    pub attn_norm: Tensor,
+    pub attn_norm: Option<Norm>,
     pub mixer: Mixer,
-    pub attn_post_norm: Option<Tensor>,
-    pub ffn_norm: Option<Tensor>,
+    pub attn_post_norm: Option<Norm>,
+    pub ffn_norm: Option<Norm>,
     pub feed: Feed,
-    pub ffn_post_norm: Option<Tensor>,
+    pub ffn_post_norm: Option<Norm>,
     /// How far back it sees: see [`Config::windows`].
     pub window: Option<usize>,
 }
@@ -725,28 +858,50 @@ impl Layer {
     /// Reads layer `i`, which is of the kind of layer `like` of `c`.
     pub fn load(w: &Reader, i: usize, c: &Config, like: usize) -> Result<Layer> {
         let p = |s: &str| format!("blk.{i}.{s}");
-        // Files in half precision keep these in it too, and only F32 is normalized in one pass.
-        let find = |s: &str| w.find(&p(s)).map(|t| t.map(|t| t.to_dtype(DType::F32)));
-        let norm = |s: &str| w.tensor(&p(s)).map(|t| t.to_dtype(DType::F32));
         let linear = |s: &str| Linear::load(w, i, s);
         let mixer = match (&c.delta, &c.mamba) {
             (_, Some(shape)) => Mixer::Mamba(MambaLayer::load(w, i, shape)?),
             (Some((shape, linear)), None) if linear[like] => {
                 Mixer::Delta(DeltaNet::load(w, i, shape)?)
             }
-            _ => Mixer::Attention(Attention {
-                q: linear("attn_q")?,
-                k: linear("attn_k")?,
-                v: linear("attn_v")?,
-                q_norm: find("attn_q_norm.weight")?,
-                k_norm: find("attn_k_norm.weight")?,
-                out: linear("attn_output")?,
-                gated: c.delta.is_some(),
-            }),
+            _ => {
+                let (heads, kv_heads) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
+                let [q, k, v] = match w.contains(&p("attn_qkv.weight")) {
+                    true => {
+                        let parts = [("attn_q", heads), ("attn_k", kv_heads), ("attn_v", kv_heads)];
+                        Linear::split(w, i, "attn_qkv", parts)?
+                    }
+                    false => [linear("attn_q")?, linear("attn_k")?, linear("attn_v")?],
+                };
+                let norm = |s: &str, all: usize| -> Result<Option<Tensor>> {
+                    let found = w.find(&p(s))?.map(|t| t.to_dtype(DType::F32));
+                    let known = |t: &Tensor| c.norm == NormKind::Rms && [[c.head_dim], [all]].iter().any(|len| t.shape() == len);
+                    match found {
+                        Some(t) if !known(&t) => {
+                            Err(Error::Format(format!("{} of {:?} is not supported", p(s), t.shape())))
+                        }
+                        found => Ok(found),
+                    }
+                };
+                Mixer::Attention(Attention {
+                    q,
+                    k,
+                    v,
+                    q_norm: norm("attn_q_norm.weight", heads)?,
+                    k_norm: norm("attn_k_norm.weight", kv_heads)?,
+                    out: linear("attn_output")?,
+                    gated: c.delta.is_some(),
+                    rotates: !c.unrotated[like],
+                })
+            }
         };
+        let device = mixer.out().weight.device().clone();
+        let norm = |s: &str| Norm::load(w, &p(s), c, &device).map(Some);
+        let find = |s: &str| Norm::find(w, &p(s), c);
+        let attn_norm = if c.norm_before { norm("attn_norm")? } else { None };
         if matches!(mixer, Mixer::Mamba(_)) {
             return Ok(Layer {
-                attn_norm: norm("attn_norm.weight")?,
+                attn_norm,
                 mixer,
                 attn_post_norm: None,
                 ffn_norm: None,
@@ -755,51 +910,42 @@ impl Layer {
                 window: None,
             });
         }
-        // Files of Qwen3.5 call the norm before the feed-forward layer by the place it has.
-        let (after, before) = match c.delta {
-            Some(_) => (None, Some(norm("post_attention_norm.weight")?)),
-            None => (
-                find("post_attention_norm.weight")?,
-                Some(norm("ffn_norm.weight")?),
-            ),
+        let after = if c.named_by_place { None } else { find("post_attention_norm")? };
+        let before = match (c.flow, c.norm_before, c.named_by_place) {
+            (Flow::Parallel, ..) | (_, false, _) => None,
+            (_, true, true) => norm("post_attention_norm")?,
+            (_, true, false) => norm("ffn_norm")?,
         };
         let feed = if let Some(moe) = c.moe {
             Feed::Moe(Box::new(MoeLayer::load(w, i, moe)?))
         } else {
-            let both = p("ffn_gate_up.weight");
-            let [gate, up] = if w.contains(&both) {
-                let weight = w.weight(&both)?;
-                let half = weight.shape()[0] / 2;
-                let part = |s: &str, at| -> Result<Linear> {
-                    Ok(Linear {
-                        name: p(&format!("{s}.weight")),
-                        weight: weight.rows(at, half)?,
-                        bias: None,
-                    })
-                };
-                [part("ffn_gate", 0)?, part("ffn_up", half)?]
+            let down = linear("ffn_down")?;
+            let (gate, up) = if !c.gated {
+                (None, linear("ffn_up")?)
+            } else if w.contains(&p("ffn_gate.weight")) {
+                (Some(linear("ffn_gate")?), linear("ffn_up")?)
             } else {
-                [linear("ffn_gate")?, linear("ffn_up")?]
+                // The first half of one matrix is the gate.
+                let both = if w.contains(&p("ffn_gate_up.weight")) { "ffn_gate_up" } else { "ffn_up" };
+                let half = down.weight.shape()[1];
+                let [gate, up] = Linear::split(w, i, both, [("ffn_gate", half), ("ffn_up", half)])?;
+                (Some(gate), up)
             };
-            Feed::Dense {
-                gate,
-                up,
-                down: linear("ffn_down")?,
-            }
+            Feed::Dense { gate, up, down }
         };
         Ok(Layer {
-            attn_norm: norm("attn_norm.weight")?,
+            attn_norm,
             mixer,
             attn_post_norm: after,
             ffn_norm: before,
             feed,
-            ffn_post_norm: find("post_ffw_norm.weight")?,
+            ffn_post_norm: find("post_ffw_norm")?,
             window: c.windows[like],
         })
     }
     /// Where its weights are.
     pub fn device(&self) -> &Device {
-        self.attn_norm.device()
+        self.mixer.out().weight.device()
     }
     /// Whether [`Layer::lent`] knows all that it has.
     fn lendable(&self) -> bool {
@@ -831,8 +977,9 @@ impl Layer {
             m.experts = experts;
         }
         let Mixer::Attention(a) = &mut all.mixer else { unreachable!("only layers of attention are lent") };
-        let norms = [&mut a.q_norm, &mut a.k_norm, &mut all.attn_post_norm, &mut all.ffn_norm, &mut all.ffn_post_norm];
-        norms.into_iter().flatten().chain([&mut all.attn_norm]).for_each(|t| *t = t.to_device(device));
+        [&mut a.q_norm, &mut a.k_norm].into_iter().flatten().for_each(|t| *t = t.to_device(device));
+        let norms = [&mut all.attn_norm, &mut all.attn_post_norm, &mut all.ffn_norm, &mut all.ffn_post_norm];
+        norms.into_iter().flatten().for_each(|n| *n = n.to_device(device));
         all
     }
     pub fn linears(&self) -> Vec<&Linear> {
@@ -842,7 +989,7 @@ impl Layer {
             Mixer::Mamba(m) => vec![&m.in_proj, &m.x_proj, &m.dt_proj, &m.out_proj],
         };
         match &self.feed {
-            Feed::Dense { gate, up, down } => all.extend([gate, up, down]),
+            Feed::Dense { gate, up, down } => all.extend(gate.iter().chain([up, down])),
             Feed::Moe(m) => {
                 all.push(&m.gate);
                 for ex in &m.experts {
@@ -870,7 +1017,7 @@ impl Layer {
             }
         };
         match &mut self.feed {
-            Feed::Dense { gate, up, down } => all.extend([gate, up, down]),
+            Feed::Dense { gate, up, down } => all.extend(gate.iter_mut().chain([up, down])),
             Feed::Moe(m) => {
                 all.push(&mut m.gate);
                 for ex in &mut m.experts {
@@ -897,7 +1044,7 @@ impl Layer {
 pub struct Model {
     pub config: Config,
     embd: Tensor,
-    norm: Tensor,
+    norm: Norm,
     output: Linear,
     /// None if they are in `looped`.
     pub(crate) layers: Vec<Layer>,
@@ -1236,8 +1383,11 @@ fn joined(all: Vec<Tensor>, axis: isize) -> Tensor {
 /// What a layer computes. It depends on the configuration alone, so a layer can run without the rest
 /// of the model.
 impl Config {
-    fn norm(&self, x: &Tensor, w: &Tensor) -> Tensor {
-        x.rms_norm(w, self.eps)
+    fn norm(&self, x: &Tensor, norm: &Norm) -> Tensor {
+        match self.norm {
+            NormKind::Rms => x.rms_norm(&norm.scale, self.eps),
+            NormKind::Layer | NormKind::Plain => layer_norm_scaled(x, self.eps, &norm.scale, norm.shift.as_ref()),
+        }
     }
 
     /// Of sequences of one row or of a text from its start.
@@ -1318,11 +1468,16 @@ impl Config {
     ) -> Option<Tensor> {
         let all = wanted.len() == x.shape()[0];
         let pick = |x: &Tensor| if all { x.clone() } else { x.select(wanted) };
-        let after = |x: Tensor, norm: &Option<Tensor>| match norm {
-            Some(w) => self.norm(&x, w),
-            None => x,
+        let normed = |x: &Tensor, norm: &Option<Norm>| match norm {
+            Some(n) => self.norm(x, n),
+            None => x.clone(),
         };
-        let h = self.norm(x, &layer.attn_norm);
+        // What a block adds.
+        let after = |x: Tensor, norm: &Option<Norm>| match self.residual_scale {
+            Some(scale) => &normed(&x, norm) * scale,
+            None => normed(&x, norm),
+        };
+        let h = normed(x, &layer.attn_norm);
         let a = match (&layer.mixer, &self.delta, &self.mamba) {
             (Mixer::Attention(a), _, _) => {
                 let seen = self.heads(a, layer.window, &h, places, shares);
@@ -1352,12 +1507,17 @@ impl Config {
             }
             _ => unreachable!("mixer matches config"),
         }?;
-        let x = &pick(x) + &after(a, &layer.attn_post_norm);
-        let Some(ffn_norm) = &layer.ffn_norm else {
+        let before = pick(x);
+        let x = &before + &after(a, &layer.attn_post_norm);
+        if matches!(layer.feed, Feed::None) {
             return Some(x);
+        }
+        let h = match self.flow {
+            Flow::Serial => normed(&x, &layer.ffn_norm),
+            Flow::Parallel => pick(&h),
+            Flow::ParallelTwoNorms => normed(&before, &layer.ffn_norm),
         };
-        let f = self.feed(layer, &self.norm(&x, ffn_norm));
-        Some(&x + &after(f, &layer.ffn_post_norm))
+        Some(&x + &after(self.feed(layer, &h), &layer.ffn_post_norm))
     }
 
     /// What the heads of attention give, `[rows, heads * head_dim]`, before the last product.
@@ -1384,23 +1544,31 @@ impl Config {
         }
         let (cos, sin) = &**tables;
         let split = |x: Tensor, heads: usize| x.reshape(&[1, t, heads, hd]).permute(&[0, 2, 1, 3]);
-        let proj = |l: &Linear, heads: usize| split(l.forward(h), heads);
-        let mut q = layer.q.forward(h);
+        let clamped = |x: Tensor| match c.clamp {
+            Some(most) => x.clamp(-most, most),
+            None => x,
+        };
+        // A norm of all the heads together goes before they are split, and that of each one after.
+        let whole = |x: Tensor, norm: &Option<Tensor>| match norm {
+            Some(w) if w.len() != hd => x.rms_norm(w, c.eps),
+            _ => x,
+        };
+        let mut q = clamped(layer.q.forward(h));
         let gate = layer.gated.then(|| {
             let both = q.reshape(&[t, c.heads, 2 * hd]);
             q = both.narrow(2, 0, hd);
             both.narrow(2, hd, hd).reshape(&[t, c.heads * hd]).sigmoid()
         });
         let (q, k, v) = (
-            split(q, c.heads),
-            proj(&layer.k, c.kv_heads),
-            proj(&layer.v, c.kv_heads),
+            split(whole(q, &layer.q_norm), c.heads),
+            split(whole(clamped(layer.k.forward(h)), &layer.k_norm), c.kv_heads),
+            split(clamped(layer.v.forward(h)), c.kv_heads),
         );
         let ready = |x: Tensor, norm: &Option<Tensor>| {
-            let rotate = |x: &Tensor| c.rope.rotate(x, cos, sin);
-            match norm {
-                Some(w) if c.rotate_first => self.norm(&rotate(&x), w),
-                Some(w) => rotate(&self.norm(&x, w)),
+            let rotate = |x: &Tensor| if layer.rotates { c.rope.rotate(x, cos, sin) } else { x.clone() };
+            match norm.as_ref().filter(|w| w.len() == hd) {
+                Some(w) if c.rotate_first => rotate(&x).rms_norm(w, c.eps),
+                Some(w) => rotate(&x.rms_norm(w, c.eps)),
                 None => rotate(&x),
             }
         };
@@ -1441,7 +1609,7 @@ impl Config {
         options: &AttentionOptions,
         shares: &mut Shares,
     ) -> Option<Tensor> {
-        if layer.gated || places.growth.is_some() || shares.pool.iter().len() + shares.own.len() != 1 {
+        if layer.gated || places.growth.is_some() || self.clamp.is_some() || shares.pool.iter().len() + shares.own.len() != 1 {
             return None;
         }
         let all = [&layer.q, &layer.k, &layer.v];
@@ -1451,7 +1619,7 @@ impl Config {
             _ => return None,
         };
         let norms = match (&layer.q_norm, &layer.k_norm) {
-            (Some(q), Some(k)) => Some(([q, k], self.eps)),
+            (Some(q), Some(k)) if [q, k].iter().all(|w| w.len() == self.head_dim) => Some(([q, k], self.eps)),
             (None, None) => None,
             _ => return None,
         };
@@ -1466,7 +1634,7 @@ impl Config {
             kv_heads: self.kv_heads,
             biases,
             norms,
-            rope: Some((&self.rope, cos, sin)),
+            rope: layer.rotates.then_some((&self.rope, cos, sin)),
             rotate_first: self.rotate_first,
         };
         Some(match (&mut shares.pool, &mut shares.own[..]) {
@@ -1478,22 +1646,20 @@ impl Config {
 
     pub(crate) fn feed(&self, layer: &Layer, h: &Tensor) -> Tensor {
         match &layer.feed {
-            Feed::Dense { gate, up, down } => {
+            Feed::Dense { gate: None, up, down } => down.forward(&self.activation.of(&up.forward(h))),
+            Feed::Dense { gate: Some(gate), up, down } => {
                 let both = [gate, up];
-                if !self.gelu && both.iter().all(|l| l.bias.is_none()) {
+                let silu = self.activation == Activation::Silu;
+                if silu && both.iter().all(|l| l.bias.is_none()) {
                     both.iter().for_each(|l| seen(&l.name, h));
                     return down.forward(&Weight::swiglu(&gate.weight, &up.weight, h));
                 }
                 let [g, u] = Linear::products(both, h);
                 let (g, u) = (gate.biased(g), up.biased(u));
-                let f = if self.gelu {
-                    &g.gelu() * &u
-                } else {
-                    g.swiglu(&u)
-                };
+                let f = if silu { g.swiglu(&u) } else { &self.activation.of(&g) * &u };
                 down.forward(&f)
             }
-            Feed::Moe(moe) => moe.forward(h, self.gelu),
+            Feed::Moe(moe) => moe.forward(h, self.activation == Activation::Gelu),
             Feed::None => h.clone(),
         }
     }
@@ -1534,14 +1700,18 @@ impl Model {
             true => w.tensor_on(TABLE, &Device::cpu())?,
             false => w.tensor(TABLE)?,
         };
-        let norm = w.tensor("output_norm.weight")?.to_dtype(DType::F32);
+        if config.moe.is_some() && !(config.gated && matches!(config.activation, Activation::Silu | Activation::Gelu)) {
+            return Err(Error::Format("experts without a gate, or with other activation than SiLU and GELU, are not supported".into()));
+        }
+        let head = if w.contains(HEAD) { Some(w.weight(HEAD)?) } else { None };
+        let norm = Norm::load(w, "output_norm", &config, head.as_ref().map_or(embd.device(), Weight::device))?;
         // Tied embeddings when there is no separate output matrix.
-        let (name, weight) = match w.contains(HEAD) {
-            true => (HEAD, w.weight(HEAD)?),
-            false if embd.device() == norm.device() => (TABLE, embd.clone().into()),
-            false => (TABLE, w.weight_on(TABLE, norm.device())?),
+        let (name, weight) = match head {
+            Some(head) => (HEAD, head),
+            None if embd.device() == norm.scale.device() => (TABLE, embd.clone().into()),
+            None => (TABLE, w.weight_on(TABLE, norm.scale.device())?),
         };
-        let output = Linear { name: name.into(), weight, bias: None };
+        let output = Linear { name: name.into(), weight, bias: w.find("output.bias")? };
         Ok(Model {
             embd,
             norm,
@@ -1604,7 +1774,7 @@ impl Model {
     pub(crate) fn lend(&mut self, room: impl Fn(&Device, usize) -> Option<usize>) -> Option<bool> {
         let largest = self.layers.iter().map(Layer::lent_bytes).max().filter(|&most| most > 0)?;
         let on = |gpu: &Device| self.layers.iter().filter(|l| l.device() == gpu).count();
-        let devices = self.layers.iter().map(Layer::device).chain([self.norm.device()]);
+        let devices = self.layers.iter().map(Layer::device).chain([self.norm.scale.device()]);
         let gpus: Vec<&Device> = devices.filter(|d| **d != Device::cpu()).collect();
         let gpu = (*gpus.first()?).clone();
         // The one that computes, the one on its way and the one that ends.
@@ -1697,7 +1867,7 @@ impl Model {
 
     /// Brings back a session that was on the host.
     pub(crate) fn take_in(&self, session: &Session) -> Session {
-        session.to_devices(|i| self.layers.get(i).map_or(self.norm.device(), Layer::device))
+        session.to_devices(|i| self.layers.get(i).map_or(self.norm.scale.device(), Layer::device))
     }
 
     /// Whether the keys of a session can go to other positions: [`Model::pick`].
@@ -1718,12 +1888,14 @@ impl Model {
             if cache.is_empty() {
                 return cache.clone();
             }
+            // Those that do not rotate are the same anywhere.
+            let rotates = matches!(&layer.mixer, Mixer::Attention(a) if a.rotates);
             let rope = c.local_rope.as_ref().filter(|_| layer.window.is_some()).unwrap_or(&c.rope);
             // YaRN makes them longer too, and they already are.
             let long = rope.yarn.map_or(1.0, |y| y.magnitude);
             let part = |&Piece { from, to, len }: &Piece| {
                 let part = cache.narrow(from, len);
-                let Some((key, value)) = part.get().filter(|_| from != to) else { return part };
+                let Some((key, value)) = part.get().filter(|_| rotates && from != to) else { return part };
                 let (cos, sin) = tables_of(rope, &[[from.abs_diff(to); 3]], c.axes, key.device());
                 let back = if from > to { -1.0 } else { 1.0 };
                 let turn = |t: &Tensor, by: f32| (t * by).expand(&[len, t.shape()[1]]);
@@ -1838,7 +2010,7 @@ impl Model {
     }
 
     fn normalized(&self, x: &Tensor) -> Tensor {
-        self.config.norm(&x.to_device(self.norm.device()), &self.norm)
+        self.config.norm(&x.to_device(self.norm.scale.device()), &self.norm)
     }
 
     /// The logits of some states after the last layer.
@@ -1849,6 +2021,10 @@ impl Model {
     /// The logits `[positions, vocabulary]` of what [`Model::advance`] returns.
     pub fn output(&self, x: &Tensor) -> Tensor {
         let logits = self.output.forward(x);
+        let logits = match self.config.logit_scale {
+            Some(scale) => &logits * scale,
+            None => logits,
+        };
         match self.config.logit_cap {
             Some(cap) => &(&logits * (1.0 / cap)).tanh() * cap,
             None => logits,
@@ -1859,7 +2035,7 @@ impl Model {
     pub fn embed(&self, tokens: &[u32]) -> Tensor {
         // To the device as they are stored: in F32 those of 512 tokens of a model of 8B take 2 ms.
         let x = self.embd.select_stored(tokens);
-        let x = if self.output.name == TABLE { x } else { x.to_device(self.layers.first().map_or(self.norm.device(), Layer::device)) };
+        let x = if self.output.name == TABLE { x } else { x.to_device(self.layers.first().map_or(self.norm.scale.device(), Layer::device)) };
         let x = x.to_dtype(DType::F32);
         match self.config.embd_scale {
             Some(scale) => &x * scale,
@@ -2063,7 +2239,11 @@ mod tests {
         let device = Device::open(&id).unwrap();
         // Of sums of up to 256 products in F32, a few of them one after another.
         let sums = if device == Device::cpu() { 0.0 } else { 2e-5 };
-        for name in ["llama", "qwen2", "qwen3", "gemma2", "gemma3", "mistral3", "qwen2moe", "qwen3moe", "mixtral", "qwen35"] {
+        let names = [
+            "llama", "qwen2", "qwen3", "gemma2", "gemma3", "mistral3", "qwen2moe", "qwen3moe", "mixtral", "qwen35", "olmo", "olmo2",
+            "phi3", "gptneox",
+        ];
+        for name in names {
             let dir = format!("{}/../../tests/data/small-{name}", env!("CARGO_MANIFEST_DIR"));
             let file = std::path::Path::new(&dir).join("model.gguf");
             let setup = forja::Setup::from_args(&mut vec!["--device=cpu".to_string()]).unwrap();
@@ -2155,7 +2335,11 @@ mod tests {
             moved.push(name);
         }
         moved.sort();
-        let all = ["gemma", "gemma2", "gemma3", "llama", "mistral3", "mixtral", "qwen2", "qwen2moe", "qwen3", "qwen3moe"];
+        let all = [
+            "arcee", "cohere2", "command-r", "ernie4_5", "exaone4", "gemma", "gemma2", "gemma3", "glm4", "gptneox", "gptneox-serial",
+            "granite", "llama", "mistral3", "mixtral", "nemotron", "olmo", "olmo2", "olmo3", "phi2", "phi3", "qwen2", "qwen2moe",
+            "qwen3", "qwen3moe", "seed_oss", "smollm3", "stablelm", "stablelm-parallel", "starcoder2",
+        ];
         assert_eq!(moved, all.map(|name| format!("small-{name}")));
     }
 }

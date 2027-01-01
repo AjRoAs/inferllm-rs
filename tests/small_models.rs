@@ -7,7 +7,7 @@ use inferllm_rs::{Lora, Source, gguf_names};
 use std::path::PathBuf;
 
 /// One of each architecture at least, and Dory 2.0 apart.
-const MODELS: [&str; 13] = [
+const MODELS: [&str; 33] = [
     "small-llama",
     "small-mixtral",
     "small-mistral3",
@@ -21,6 +21,26 @@ const MODELS: [&str; 13] = [
     "small-gemma3",
     "small-hunyuan",
     "small-mamba",
+    "small-granite",
+    "small-smollm3",
+    "small-ernie4_5",
+    "small-seed_oss",
+    "small-arcee",
+    "small-phi3",
+    "small-glm4",
+    "small-exaone4",
+    "small-olmo",
+    "small-olmo2",
+    "small-olmo3",
+    "small-command-r",
+    "small-cohere2",
+    "small-phi2",
+    "small-stablelm",
+    "small-stablelm-parallel",
+    "small-gptneox",
+    "small-gptneox-serial",
+    "small-starcoder2",
+    "small-nemotron",
 ];
 
 fn setup() -> Setup {
@@ -159,6 +179,15 @@ fn experts_of_llama_cpp() {
         source.metadata.insert(format!("{arch}.expert_weights_scale"), gguf::Value::F32(2.5));
         assert!(source.load().is_err());
     }
+}
+
+/// Files of llama.cpp with LayerNorm may also have the epsilon of RMSNorm, with the value that transformers gives by default.
+#[test]
+fn the_epsilon_is_that_of_its_norm() {
+    let mut source = Source::open(dir("small-command-r"), &setup()).unwrap();
+    source.metadata.insert("command-r.attention.layer_norm_rms_epsilon".into(), gguf::Value::F32(0.5));
+    let (ids, want) = case("small-command-r");
+    close(&source.load().unwrap().logits(&ids, 0, ids.len()).to_vec(), &want.concat(), "command-r");
 }
 
 /// The experts of the first layer on the CPU and the rest wherever the tests run.

@@ -2,7 +2,7 @@
 //! to 1 in the norms. And what Gemma 2 and 3 share.
 
 use super::{Arch, COMMON, Keys, Names};
-use crate::model::Config;
+use crate::model::{Activation, Config};
 use crate::source::config::{Settings, fill, refuse};
 use forja::Result;
 use forja::io::gguf::Value;
@@ -41,7 +41,7 @@ pub(super) const LAYER: &[Names] = &[
 
 pub(super) fn usual(k: &Keys) -> Result<Config> {
     let mut c = Config::usual(k)?;
-    c.gelu = true;
+    c.activation = Activation::Gelu;
     c.embd_scale = Some((c.embd as f32).sqrt());
     c.logit_cap = k.num("final_logit_softcapping").filter(|&cap| cap != 0.0).map(|cap| cap as f32);
     Ok(c)
@@ -51,20 +51,7 @@ pub(super) fn usual(k: &Keys) -> Result<Config> {
 /// says. The model of `wide` layers, the 27B one, divides by the size of a head as if they filled the embedding.
 pub(super) fn windowed(k: &Keys, window: Option<usize>, every: usize, wide: usize) -> Result<Config> {
     let mut c = usual(k)?;
-    let window = window.filter(|&w| w > 0);
-    match k.get("attention.sliding_window_pattern") {
-        Some(Value::Array(each)) => {
-            for (w, on) in c.windows.iter_mut().zip(each) {
-                *w = window.filter(|_| on.as_bool() == Some(true));
-            }
-        }
-        other => {
-            let n = other.and_then(Value::as_u64).map_or(every, |n| n as usize);
-            for (i, w) in c.windows.iter_mut().enumerate() {
-                *w = window.filter(|_| n == 0 || i % n < n - 1);
-            }
-        }
-    }
+    super::put_windows(&mut c, k, window, every);
     c.score_scale = (c.layers == wide).then(|| 1.0 / ((c.embd / c.heads) as f32).sqrt());
     Ok(c)
 }

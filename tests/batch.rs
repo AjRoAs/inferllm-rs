@@ -246,10 +246,15 @@ fn what_cannot_be_done_is_refused() {
     assert_eq!((all[&id].tokens.len(), all[&id].last.as_ref()), (10, Some(&Event::Length)));
 }
 
-/// Qwen3.5, Dory 2.0, Mamba (whose state cannot go back to an earlier position), Mixtral (MoE), and Hy-MT2.
+/// Qwen3.5, Dory 2.0, Mamba (whose state cannot go back to an earlier position), Mixtral (MoE), Hy-MT2, and some with a
+/// parallel flow, other norms, or layers that do not rotate.
 #[test]
 fn other_kinds_of_layers() {
-    for name in ["small-qwen35", "small-hunyuan", "small-mixtral", "small-qwen2moe", "small-mamba", "small-dory/model.gguf"] {
+    let names = [
+        "small-qwen35", "small-hunyuan", "small-mixtral", "small-qwen2moe", "small-mamba", "small-dory/model.gguf", "small-cohere2",
+        "small-gptneox", "small-olmo", "small-olmo3", "small-phi3", "small-smollm3",
+    ];
+    for name in names {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
         let source = Source::open(dir, &small::setup()).unwrap();
         let (model, tokenizer) = (source.load().unwrap(), source.tokenizer().unwrap());

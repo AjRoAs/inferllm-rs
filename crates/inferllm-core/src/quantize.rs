@@ -2,7 +2,7 @@
 //! depends on the model: which layers share an input and what comes before them.
 
 use crate::Model;
-use crate::model::{Attention, Feed, Layer, Linear, Mixer, observe};
+use crate::model::{Attention, Feed, Flow, Layer, Linear, Mixer, NormKind, observe};
 use crate::source::{hugging_face_name, without_head};
 use forja::calibrate::{Gptq, Gram, Groups, awq_clip, awq_scales};
 use forja::io::Weight;
@@ -47,6 +47,11 @@ pub fn quantize(
     let c = &model.config;
     if c.delta.is_some() || c.mamba.is_some() || c.moe.is_some() || c.looped.is_some() {
         let why = "GPTQ and AWQ of a model with linear attention, Mamba or MoE are not supported";
+        return Err(Error::Format(why.into()));
+    }
+    let like_llama = c.flow == Flow::Serial && c.norm == NormKind::Rms && c.norm_before && !c.named_by_place;
+    if !like_llama || !c.gated || c.clamp.is_some() {
+        let why = "GPTQ and AWQ need RMSNorm before attention and before a feed-forward layer with a gate";
         return Err(Error::Format(why.into()));
     }
     no_grad(|| {
@@ -233,9 +238,10 @@ fn awq_layer(
         l.weight = (&l.weight.tensor() / &s.reshape(&[s.len(), 1])).into();
         l.bias = l.bias.as_ref().map(|b| b / s);
     };
-    layer.attn_norm = &layer.attn_norm / &query;
-    let ffn_norm = layer.ffn_norm.as_mut().expect("dense layer has ffn_norm");
-    *ffn_norm = &*ffn_norm / &feed;
+    for (norm, s) in [(&mut layer.attn_norm, &query), (&mut layer.ffn_norm, &feed)] {
+        let norm = norm.as_mut().expect("refused before");
+        norm.scale = &norm.scale / s;
+    }
     let mixer = attention(layer);
     for l in [&mut mixer.q, &mut mixer.k, &mut mixer.v] {
         into(l, &query);
@@ -244,7 +250,7 @@ fn awq_layer(
         out_of(&mut mixer.v, s);
         into(&mut mixer.out, s);
     }
-    let Feed::Dense { gate, up, down: ffn_down } = &mut layer.feed else {
+    let Feed::Dense { gate: Some(gate), up, down: ffn_down } = &mut layer.feed else {
         unreachable!("refused before");
     };
     for l in [&mut *gate, &mut *up] {
@@ -252,10 +258,8 @@ fn awq_layer(
     }
     out_of(up, &down);
     into(ffn_down, &down);
-    for (name, norm) in [
-        ("attn_norm", &layer.attn_norm),
-        ("ffn_norm", layer.ffn_norm.as_ref().expect("dense layer has ffn_norm")),
-    ] {
+    for (name, norm) in [("attn_norm", &layer.attn_norm), ("ffn_norm", &layer.ffn_norm)] {
+        let norm = &norm.as_ref().expect("refused before").scale;
         let prefix = wanted[0].strip_suffix("attn_q.weight").unwrap();
         let arch = &model.config.arch;
         let name = hugging_face_name(arch, &format!("{prefix}{name}.weight")).unwrap();

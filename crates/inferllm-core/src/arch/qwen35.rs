@@ -33,6 +33,7 @@ pub(super) const ARCH: Arch = Arch {
             _ => (1..=c.layers).map(|i| i % every != 0).collect(),
         };
         c.delta = Some((shape, linear));
+        c.named_by_place = true;
         Ok(c)
     },
     partial_rope: true,

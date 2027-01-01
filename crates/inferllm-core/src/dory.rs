@@ -391,6 +391,7 @@ impl Looped {
                 Kind::Product => Mixer::Product(Box::new(Product::load(w, i, &shape.product)?)),
                 Kind::Feed => Mixer::Feed(Box::new([linear("ffn_up")?, linear("ffn_down")?])),
                 Kind::Attention => Mixer::Attention(Box::new(Attention {
+                    rotates: true,
                     q: linear("attn_q")?,
                     k: linear("attn_k")?,
                     v: linear("attn_v")?,

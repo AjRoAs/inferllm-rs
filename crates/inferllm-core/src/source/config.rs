@@ -179,8 +179,9 @@ pub(crate) fn usual(arch: &Arch, config: &Json) -> Result<Metadata> {
         }
         put("expert_weights_norm", Value::Bool(norm));
     }
-    let eps = config["rms_norm_eps"].as_f64().unwrap_or(1e-6);
-    put("attention.layer_norm_rms_epsilon", Value::F32(eps as f32));
+    let (theirs, ours) = arch.norm_eps;
+    let eps = config[theirs].as_f64().unwrap_or(1e-6);
+    put(ours, Value::F32(eps as f32));
 
     for (key, v) in (arch.extra)(&settings)? {
         put(key, v);
@@ -544,7 +545,7 @@ mod tests {
         assert_eq!((local.base, local.scale), (1e4, 1.0));
         assert_eq!(c.windows.iter().filter(|w| w.is_none()).count(), 5);
         assert_eq!((c.windows[4], c.windows[5], c.windows[33]), (Some(1024), None, Some(1024)));
-        assert!(c.gelu && c.logit_cap.is_none() && c.score_cap.is_none());
+        assert!(c.activation == crate::model::Activation::Gelu && c.logit_cap.is_none() && c.score_cap.is_none());
 
         // As transformers 5 writes it, with windows where they are not usual.
         let kinds = ["full_attention", "sliding_attention", "sliding_attention"];

@@ -63,6 +63,10 @@ QWEN_MOE = dict(
 # With a window shorter than the text, and layers with it and without it.
 GEMMA = dict(head_dim=16, tie_word_embeddings=True, sliding_window=9, query_pre_attn_scalar=16)
 
+TIED = dict(tie_word_embeddings=True)
+# A third of a head of 12 values.
+PARTIAL = dict(rope_type="default", rope_theta=10000.0, partial_rotary_factor=1 / 3)
+
 MODELS = {
     "llama": (t.LlamaForCausalLM, lambda: t.LlamaConfig(**usual(rope_parameters=dict(
         rope_type="llama3", rope_theta=10000.0, factor=8.0, low_freq_factor=1.0, high_freq_factor=4.0,
@@ -87,6 +91,35 @@ MODELS = {
     "hunyuan": (t.HunYuanDenseV1ForCausalLM, lambda: t.HunYuanDenseV1Config(**HUNYUAN)),
     "mixtral": (t.MixtralForCausalLM, lambda: t.MixtralConfig(**MIXTRAL)),
     "mamba": (t.MambaForCausalLM, lambda: t.MambaConfig(**MAMBA)),
+    "granite": (t.GraniteForCausalLM, lambda: t.GraniteConfig(**usual(
+        embedding_multiplier=3.0, residual_multiplier=0.4, attention_multiplier=0.2, logits_scaling=2.5))),
+    # With a layer that does not rotate.
+    "smollm3": (t.SmolLM3ForCausalLM, lambda: t.SmolLM3Config(**usual(num_hidden_layers=5))),
+    "ernie4_5": (t.Ernie4_5ForCausalLM, lambda: t.Ernie4_5Config(**usual(head_dim=16, use_bias=True))),
+    "seed_oss": (t.SeedOssForCausalLM, lambda: t.SeedOssConfig(**usual(head_dim=16))),
+    "arcee": (t.ArceeForCausalLM, lambda: t.ArceeConfig(**usual())),
+    "phi3": (t.Phi3ForCausalLM, lambda: t.Phi3Config(**usual(sliding_window=9))),
+    "glm4": (t.Glm4ForCausalLM, lambda: t.Glm4Config(**usual(head_dim=16))),
+    "exaone4": (t.Exaone4ForCausalLM, lambda: t.Exaone4Config(**usual(num_hidden_layers=4, sliding_window=9))),
+    "olmo": (t.OlmoForCausalLM, lambda: t.OlmoConfig(**usual(clip_qkv=0.5))),
+    "olmo2": (t.Olmo2ForCausalLM, lambda: t.Olmo2Config(**usual())),
+    "olmo3": (t.Olmo3ForCausalLM, lambda: t.Olmo3Config(**usual(
+        num_hidden_layers=4, sliding_window=9, rope_parameters=dict(
+            full_attention=dict(rope_type="linear", rope_theta=10000.0, factor=2.0),
+            sliding_attention=dict(rope_type="default", rope_theta=10000.0))))),
+    "command-r": (t.CohereForCausalLM, lambda: t.CohereConfig(**usual(**TIED, layer_norm_eps=1e-5, logit_scale=0.5))),
+    "cohere2": (t.Cohere2ForCausalLM, lambda: t.Cohere2Config(**usual(
+        **TIED, layer_norm_eps=1e-5, logit_scale=0.5, num_hidden_layers=4, sliding_window=9))),
+    "phi2": (t.PhiForCausalLM, lambda: t.PhiConfig(**usual(layer_norm_eps=1e-5))),
+    "stablelm": (t.StableLmForCausalLM, lambda: t.StableLmConfig(**usual(
+        layer_norm_eps=1e-5, use_qkv_bias=True, rope_parameters=PARTIAL))),
+    "stablelm-parallel": (t.StableLmForCausalLM, lambda: t.StableLmConfig(**usual(
+        layer_norm_eps=1e-5, use_parallel_residual=True, rope_parameters=PARTIAL))),
+    "gptneox": (t.GPTNeoXForCausalLM, lambda: t.GPTNeoXConfig(**usual(layer_norm_eps=1e-5, rope_parameters=PARTIAL))),
+    "gptneox-serial": (t.GPTNeoXForCausalLM, lambda: t.GPTNeoXConfig(**usual(
+        layer_norm_eps=1e-5, use_parallel_residual=False, rope_parameters=PARTIAL))),
+    "starcoder2": (t.Starcoder2ForCausalLM, lambda: t.Starcoder2Config(**usual(**TIED, sliding_window=9))),
+    "nemotron": (t.NemotronForCausalLM, lambda: t.NemotronConfig(**usual(head_dim=16, attention_bias=True))),
 }
 # Those whose text is a part of a model that also reads images, with the parts that a text does not use.
 OUTER = {"qwen35": "qwen3_5", "gemma3": "gemma3", "mistral3": "mistral3"}
@@ -139,7 +172,7 @@ def fill(name, key, p):
     elif key.endswith(".D"):
         p.copy_(1.0 + 0.2 * torch.randn_like(p))
     elif "norm" in key:
-        zero = name.startswith("gemma") or name == "qwen35" and "linear_attn.norm" not in key
+        zero = name.startswith(("gemma", "nemotron")) or name == "qwen35" and "linear_attn.norm" not in key
         p.copy_((0.0 if zero else 1.0) + (0.3 if first else 0.2) * torch.randn_like(p))
     elif "gate" in key and name == "mixtral" or key.endswith("mlp.gate.weight"):
         # Well-separated router weights so top-k never ties between f32 and f64.

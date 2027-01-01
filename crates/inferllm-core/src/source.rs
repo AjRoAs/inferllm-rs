@@ -115,9 +115,17 @@ pub fn hugging_face_name(arch: &str, gguf: &str) -> Option<String> {
 }
 
 /// From the names of Hugging Face to those of GGUF, and what GGUF stores in another way. If `tied`,
-/// the output matrix is left out.
-fn names(tied: bool, arch: &Arch, moe: bool) -> Result<Remap> {
-    names_after(Remap::new(), tied, arch, moe)
+/// the output matrix is left out. `heads` are those of the queries.
+fn names(tied: bool, arch: &Arch, moe: bool, heads: usize) -> Result<Remap> {
+    let remap = names_after(Remap::new(), tied, arch, moe)?;
+    if !arch.by_head {
+        return Ok(remap);
+    }
+    remap.map("\\.attn_qkv\\.(weight|bias)$", move |t| {
+        let shape = t.shape().to_vec();
+        let columns: usize = shape[1..].iter().product();
+        t.reshape(&[heads, 3, shape[0] / heads / 3, columns]).permute(&[1, 0, 2, 3]).reshape(&shape)
+    })
 }
 
 /// Adds to `remap` the changes from the names of Hugging Face, `model.layers.0.mlp.up_proj.weight`,
@@ -239,7 +247,7 @@ fn check(weights: &Weights, config: &Json, arch: &str) -> Result<()> {
 /// Whether the output matrix is a copy of the table of embeddings. If a file says that they are
 /// the same but has two that differ, transformers uses both.
 fn repeats_the_table(path: &Path, arch: &Arch) -> Result<bool> {
-    let w = Weights::open(path)?.remap(names(false, arch, false)?)?;
+    let w = Weights::open(path)?.remap(names(false, arch, false, 0)?)?;
     if !w.contains(HEAD) || w.info(TABLE) != w.info(HEAD) {
         return Ok(false);
     }
@@ -350,9 +358,10 @@ impl Source {
         let mut metadata = config::model_metadata(&config)?;
         let arch = metadata["general.architecture"].as_str().and_then(arch::named).expect("it was translated");
         let moe = metadata.contains_key(&format!("{}.expert_count", arch.name));
+        let heads = metadata.get(&format!("{}.attention.head_count", arch.name)).and_then(Value::as_u64).unwrap_or(0) as usize;
         // If an adapter changes one of the two, they are no longer the same.
         let tied = config["tie_word_embeddings"] == true && !table && !head && repeats_the_table(path, arch)?;
-        let weights = weights.remap(names(tied, arch, moe)?)?;
+        let weights = weights.remap(names(tied, arch, moe, heads)?)?;
         check(&weights, &config, arch.name)?;
         shared(&weights)?;
         let optional = |name: &str| {
@@ -374,7 +383,7 @@ impl Source {
             dir: Some(dir.to_path_buf()),
             tied,
             part,
-            adapters: attached(&names(tied, arch, moe)?),
+            adapters: attached(&names(tied, arch, moe, heads)?),
             state: 0,
             experts: None,
             lend: true,
@@ -477,7 +486,7 @@ impl Source {
         if self.dir.is_some() {
             // The rows of queries and keys are read as they are: reordering them, as the converter
             // to GGUF does, would open the weights that are in blocks.
-            config.rope.interleaved = false;
+            config.rope.interleaved &= arch::named(&config.arch).expect("it was read").same_rows;
         }
         Ok(config)
     }
@@ -526,8 +535,9 @@ impl Source {
             return Err(bad("a model of Hugging Face converts only to .gguf"));
         }
         let config = Config::from_metadata(&self.metadata)?;
-        let mut remap = names(self.tied, arch::named(&config.arch).expect("it was read"), config.moe.is_some())?;
-        if config.rope.interleaved {
+        let arch = arch::named(&config.arch).expect("it was read");
+        let mut remap = names(self.tied, arch, config.moe.is_some(), config.heads)?;
+        if config.rope.interleaved && !arch.same_rows {
             let (heads, kv_heads) = (config.heads, config.kv_heads);
             remap = remap
                 .map("\\.attn_q\\.", move |t| interleave(t, heads))?
@@ -564,7 +574,10 @@ impl Source {
 
     /// The directory, if [`Source::save_as`] can write another one like it.
     pub fn calibrates(&self) -> Result<&Path> {
+        let has = |name: &str| self.weights.contains(&format!("blk.0.{name}.weight"));
+        let joined = has("attn_qkv") || (has("ffn_up") && !has("ffn_gate"));
         match &self.dir {
+            Some(_) if joined => Err(bad("GPTQ and AWQ of a model with several matrices in one are not supported")),
             Some(_) if self.part => Err(bad("GPTQ and AWQ of a model that also reads images are not supported")),
             Some(dir) => Ok(dir),
             None => Err(bad("only a directory of Hugging Face can be written as another one")),
@@ -763,7 +776,7 @@ mod tests {
         forja::io::save(&file, &theirs.map(one).into()).unwrap();
         let w = Weights::open(&file)
             .unwrap()
-            .remap(names(false, arch::usual(), false).unwrap())
+            .remap(names(false, arch::usual(), false, 0).unwrap())
             .unwrap();
         let ours = [
             "blk.1.attn_k",
