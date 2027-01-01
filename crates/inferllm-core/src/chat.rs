@@ -99,6 +99,7 @@ impl<'a> Chat<'a> {
     }
 
     fn answer(&mut self, sampler: &mut Sampler, max: usize, mut each: impl FnMut(u32)) -> Result<Turn> {
+        self.model.continues()?;
         let messages = Json::Array(self.messages.clone());
         let text = self.template.render(&messages, &self.vars, true)?;
         let ids = self.tokenizer.encode_chat(&text);

@@ -2052,6 +2052,30 @@ fn vectors_of_texts() {
     }
 }
 
+/// One that reads a text and answers with another.
+#[test]
+fn a_model_that_answers() {
+    let address = reader("small-flan-t5", Some(Pooling::Mean));
+    let ask = |more: Json| {
+        let mut body = json!({"prompt": "hello", "max_tokens": 6, "temperature": 0, "ignore_eos": true});
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        post(address, "/v1/completions", body)
+    };
+    let one = ask(json!({})).json();
+    assert_eq!(one["usage"]["total_tokens"], 11, "{one}");
+    let text = one["choices"][0]["text"].clone();
+    let pieces = ask(json!({"stream": true})).events();
+    assert_eq!(text, pieces.iter().filter_map(|e| e["choices"][0]["text"].as_str()).collect::<String>());
+    assert_eq!(ask(json!({"prompt": ["bye", "hello"]})).json()["choices"][1]["text"], text);
+    assert_eq!(ask(json!({"prompt": "a".repeat(512)})).status, 200);
+    // Longer than what it reads, the token that starts an answer, and what goes on with the same text.
+    for wrong in [json!({"prompt": "a".repeat(513)}), json!({"prompt": [5, 302]}), json!({"echo": true})] {
+        assert_eq!(ask(wrong.clone()).status, 400, "{wrong}");
+    }
+    let vector = post(address, "/v1/embeddings", json!({"input": "hello"})).json();
+    assert_eq!(numbers(&vector["data"][0]["embedding"]).len(), 48);
+}
+
 #[test]
 fn vectors_of_tokens() {
     let address = reader("small-nomic-bert", None);

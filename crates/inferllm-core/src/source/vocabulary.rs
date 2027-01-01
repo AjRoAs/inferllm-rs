@@ -300,8 +300,10 @@ pub(super) fn tokenizer_metadata(
     let bytes = steps(&file["pre_tokenizer"], "pretokenizers");
     let byte_level = bytes.iter().any(|p| p["type"] == "ByteLevel");
     let sentencepiece = !byte_level && model["byte_fallback"] == true;
-    if model["type"] != "BPE" || !(byte_level || sentencepiece) {
-        return Err(wrong("only byte-level BPE, that of SentencePiece, Unigram and WordPiece are supported"));
+    // Over characters, in words that have no spaces.
+    let bare = bytes.len() == 1 && bytes[0]["type"] == "Whitespace";
+    if model["type"] != "BPE" || !(byte_level || sentencepiece || bare) {
+        return Err(wrong("only byte-level BPE, that of SentencePiece or of words, Unigram and WordPiece are supported"));
     }
 
     let merges = model["merges"].as_array().ok_or_else(|| wrong("no merges"))?;
@@ -451,6 +453,36 @@ pub(super) fn tokenizer_metadata(
         if let Some(scheme) = scheme {
             put("metaspace_prepend_scheme", Value::String(scheme.into()));
         }
+    } else if bare {
+        let of = |key: &str| model[key].as_str().is_some_and(|text| !text.is_empty()) || model[key] == true;
+        if ["continuing_subword_prefix", "end_of_word_suffix", "fuse_unk", "ignore_merges"].iter().any(|key| of(key)) || unknown.is_none() {
+            return Err(wrong("BPE of words with marks, or without an unknown token, is not supported"));
+        }
+        let merges = merges()?;
+        // Then cutting at spaces is enough: a letter and a sign are never joined.
+        let mixed = |(a, b): &&(String, String)| {
+            let mut kinds = a.chars().chain(b.chars()).map(crate::tokenizer::is_word);
+            let first = kinds.next();
+            kinds.any(|kind| Some(kind) != first)
+        };
+        if let Some((a, b)) = merges.iter().find(mixed) {
+            return Err(wrong(format!("the merge of {a:?} and {b:?}, which are of two words, is not supported")));
+        }
+        let normalizers: Vec<_> = steps(&file["normalizer"], "normalizers").iter().map(|s| s["type"].as_str().unwrap_or_default()).collect();
+        let (nfc, lowercase) = match normalizers[..] {
+            [] => (false, false),
+            ["NFC"] => (true, false),
+            ["Lowercase"] => (false, true),
+            ["NFC", "Lowercase"] => (true, true),
+            _ => return Err(wrong(format!("normalizer {} is not supported", file["normalizer"]))),
+        };
+        put("model", Value::String("whitespace".into()));
+        put("pre", Value::String("whitespace".into()));
+        put("normalizer.nfc", Value::Bool(nfc));
+        put("normalizer.lowercase", Value::Bool(lowercase));
+        put("normalizer.strip_accents", Value::Bool(false));
+        put("mask_lstrip", Value::Bool(mask_strips(&added)));
+        put("merges", Value::Array(merges.into_iter().map(|(a, b)| Value::String(format!("{a} {b}"))).collect()));
     } else {
         let normalizers = steps(&file["normalizer"], "normalizers");
         if let Some(step) = normalizers.iter().find(|step| step["type"] != "NFC" && step["type"] != "NFKC") {
@@ -797,9 +829,9 @@ pub(super) mod tests {
         let t = read(&plain, &about, &config).unwrap();
         assert_eq!((t.encode("a", false), t.encode(" a", false)), (vec![9, 2, 0, 8], vec![9, 2, 0, 8]));
         assert_eq!((t.encode_raw("a", false), t.encode_chat("a")), (vec![2, 0], vec![9, 2, 0]));
-        // For a model that gives vectors or scores: RoBERTa closes the first of a pair twice.
+        // For a model that gives vectors or scores: RoBERTa closes the first of a pair twice, and does not say which is the second.
         assert_eq!(t.passage("a"), vec![9, 2, 0, 8].into());
-        assert_eq!(t.pair("a", "b", None), Passage { tokens: vec![9, 2, 0, 8, 8, 2, 1, 8], second: 4 });
+        assert_eq!(t.pair("a", "b", None), Passage { tokens: vec![9, 2, 0, 8, 8, 2, 1, 8], second: 8 });
         // Each text goes once, whatever it says.
         let pair = t.pair("{document}", "b{query}", Some("a{query}{x}{document}a"));
         assert_eq!(pair, t.encode_raw("a{document}{x}b{query}a", true).into());
@@ -835,7 +867,8 @@ pub(super) mod tests {
                         ("tokenizer.ggml.tokens".into(), Value::Array(tokens.iter().map(text).collect())),
                     ]))
                 }
-                None => read(&one["tokenizer"], &Json::Null, &Json::Null),
+                // What closes a text is the separator of Jina v2 for Chinese.
+                None => read(&one["tokenizer"], &if name == "words" { json!({"sep_token": "</s>", "unk_token": "<unk>"}) } else { Json::Null }, &Json::Null),
             };
             let t = t.unwrap();
             for case in one["cases"].as_array().unwrap() {

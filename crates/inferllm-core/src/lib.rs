@@ -47,7 +47,7 @@ pub fn generate(
     max: usize,
     each: impl FnMut(u32),
 ) -> Vec<u32> {
-    generate_with(model, session, tokenizer, sampler, None, prompt, 0, max, each).expect("only a grammar fails")
+    generate_with(model, session, tokenizer, sampler, None, prompt, 0, max, each).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// [`generate`] after a `text` whose first `read` tokens are in `session` already, and only what
@@ -87,6 +87,14 @@ pub fn generate_until(
     if max == 0 || text.len() <= read {
         return Ok(Vec::new());
     }
+    let whole;
+    let text = match read {
+        0 => {
+            whole = model.prompt(text.to_vec())?;
+            &whole[..]
+        }
+        _ => text,
+    };
     let mut state = grammar.map(Grammar::state);
     // The model may have more logits than there are tokens: those have no bytes.
     let bytes = |id: usize| tokenizer.bytes(id as u32, false);

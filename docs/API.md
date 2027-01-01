@@ -388,7 +388,7 @@ Rellena entre `input_prefix` e `input_suffix`, los dos obligatorios. `prompt` se
 
 ## Vectores de textos
 
-`/v1/embeddings`, con un modelo de embeddings (BERT, Nomic Embed, ModernBERT, EmbeddingGemma, Qwen3-Embedding...):
+`/v1/embeddings`, con un modelo de embeddings (BERT, Jina, Nomic Embed, ModernBERT, Sentence-T5, EmbeddingGemma, Qwen3-Embedding...):
 
 ```sh
 curl http://127.0.0.1:8080/v1/embeddings -d '{"input": ["hola", "adiós"]}'
@@ -407,10 +407,11 @@ curl http://127.0.0.1:8080/v1/embeddings -d '{"input": ["hola", "adiós"]}'
 - `/embedding` responde `[{"index", "embedding": [[...]]}]`. Con `--pooling none`, o si no hay otro, da un vector por token, sin normalizar.
 - Con un adaptador que nombra la petición, o con la fuerza de los de `--lora` cambiada, responde 501.
 - Los modelos que solo leen responden 501 a las rutas que escriben.
+- **T5 hace las dos cosas:** aquí da el vector de su encoder, y en `/v1/completions` y `/completion` escribe la respuesta al `prompt`. Con él son un 400 `echo`, un prompt más largo de lo que lee (512 tokens en los publicados) y el token con que empieza sus respuestas. No tiene plantilla de chat, así que `/v1/chat/completions` también.
 
 ## Ordenar textos
 
-`/v1/rerank`, con un modelo que puntúa pares (bge-reranker, los cross-encoder de BERT, ModernBERT o RoBERTa, y Qwen3-Reranker en GGUF):
+`/v1/rerank`, con un modelo que puntúa pares (bge-reranker, los cross-encoder de BERT, ModernBERT o RoBERTa, el reranker v1 de Jina desde su directorio, y Qwen3-Reranker en GGUF):
 
 ```sh
 curl http://127.0.0.1:8080/v1/rerank -d '{"query": "¿Capital de Francia?", "documents": ["París", "Berlín"], "top_n": 1}'

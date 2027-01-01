@@ -63,7 +63,13 @@ const MODELS: [&str; 50] = [
 ];
 
 /// Those that give the vector of a text or the score of a pair.
-const ENCODERS: [&str; 7] = [
+const ENCODERS: [&str; 13] = [
+    "small-jina-bert-v2",
+    "small-jina-reranker",
+    "small-jina-bert-v3",
+    "small-t5encoder",
+    "small-t5",
+    "small-flan-t5",
     "small-bert",
     "small-xlm-roberta",
     "small-nomic-bert",
@@ -231,16 +237,18 @@ fn whole_texts_are_those_of_transformers() {
         let other = Passage::from(tokens[3..20].to_vec());
         let path = std::env::temp_dir().join(format!("inferllm-{name}-{}.gguf", std::process::id()));
         Source::open(dir(name), &Setup::default()).unwrap().save(&path).unwrap();
-        if ["small-bert", "small-nomic-bert", "small-xlm-roberta"].contains(&name) {
+        if name.contains("bert") && !name.contains("modern") && !name.contains("euro") || name == "small-jina-reranker" {
             // llama.cpp does not open it without this.
-            let kinds = u64::from(name != "small-xlm-roberta") + 1;
+            let kinds = if ["small-xlm-roberta", "small-jina-bert-v3"].contains(&name) { 1 } else { 2 };
             let count = Source::open(&path, &setup()).unwrap().metadata.get("tokenizer.ggml.token_type_count").and_then(gguf::Value::as_u64);
             assert_eq!(count, Some(kinds), "{name}");
         }
         for from in [dir(name), path.clone()] {
             let mut model = Source::open(&from, &setup()).unwrap().load().unwrap();
             let ranks = case["score"].is_number();
-            assert_eq!((model.ranks(), model.writes().is_ok()), (ranks, false), "{name}");
+            let answers = case["answer"].is_array();
+            assert_eq!((model.ranks(), model.writes().is_ok(), model.answers().is_some()), (ranks, answers, answers), "{name}");
+            assert!(model.continues().is_err(), "{name}");
             if let Some(want) = case["score"].as_f64() {
                 for pairs in [&[pair.clone()][..], &[other.clone(), pair.clone()]] {
                     close(&model.scores(pairs).unwrap()[pairs.len() - 1..], &[want as f32], &format!("{name}, score"));
@@ -261,7 +269,68 @@ fn whole_texts_are_those_of_transformers() {
                 close(&all[0].to_vec(), &all[2].to_vec(), &format!("{name}, {pooling:?} of the others"));
             }
             assert!(model.vectors(&[Passage::default()], Pooling::Mean).is_err());
+            if !case["long"].is_null() {
+                let long: Vec<f32> = serde_json::from_value(case["long"].clone()).unwrap();
+                let text: Vec<u32> = (0..600).map(|i| (7 * i * i + 3 * i + 5) % 256).collect();
+                model.config.context = 2048;
+                let got = model.vectors(&[text.into()], Pooling::Mean).unwrap();
+                close(&got[0].to_vec(), &long, &format!("{name}, a long text"));
+            }
             assert!(model.vectors(&[vec![5; model.config.context + 1].into()], Pooling::Mean).is_err());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+/// What a model writes after reading another text, in steps of several lengths and with others, from the directory and from
+/// its copy in GGUF.
+#[test]
+fn answers_are_those_of_transformers() {
+    for name in ["small-t5", "small-flan-t5"] {
+        let text = std::fs::read_to_string(dir(name).join("states.json")).unwrap();
+        let case: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let [ids, answer]: [Vec<u32>; 2] = ["ids", "answer"].map(|key| serde_json::from_value(case[key].clone()).unwrap());
+        let want: Vec<Vec<f32>> = serde_json::from_value(case["logits"].clone()).unwrap();
+        let path = std::env::temp_dir().join(format!("inferllm-answers-{name}-{}.gguf", std::process::id()));
+        Source::open(dir(name), &Setup::default()).unwrap().save(&path).unwrap();
+        for from in [dir(name), path.clone()] {
+            let model = Source::open(&from, &setup()).unwrap().load().unwrap();
+            let mut all = model.prompt(ids.clone()).unwrap();
+            assert_eq!(all[32..], [302]);
+            assert!(model.prompt(all.clone()).is_err() && model.prompt(vec![5; 513]).is_err());
+            all.extend(&answer);
+            for cache in [None, Some(forja::DType::F16)] {
+                let (mut session, mut at) = (model.session(cache), 0usize);
+                for len in [10, 22, 1, 1, 7, 12] {
+                    let logits = if at + len > 33 { len.min(2) } else { (at + len).saturating_sub(32) };
+                    let part = Part { tokens: &all[at..at + len], session: &mut session, logits };
+                    let got = model.forward_batch(None, &mut [part]);
+                    at += len;
+                    assert_eq!((session.len(), got.is_some()), (at, logits > 0));
+                    if let Some(got) = got {
+                        // Keys in F16 are not exact.
+                        let (got, want) = (got.to_vec(), want[at - 32 - logits..at - 32].concat());
+                        match cache {
+                            None => close(&got, &want, &format!("{name}, up to {at}")),
+                            Some(_) => assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 0.02), "{name} in F16, up to {at}"),
+                        }
+                    }
+                }
+                // A copy goes on alone, and only to the start.
+                let mut fork = session.clone();
+                assert_eq!((fork.reachable(40), fork.truncate(53), fork.truncate(40), fork.len(), session.len()), (0, 53, 0, 0, 53));
+            }
+            // One that starts and another that goes on, in one pass.
+            let mut sessions = [model.session(None), model.session(None)];
+            model.forward(&all[..40], &mut sessions[0]);
+            let [a, b] = &mut sessions;
+            let parts = &mut [Part { tokens: &all[40..43], session: a, logits: 1 }, Part { tokens: &all[..35], session: b, logits: 2 }];
+            let got = model.forward_batch(None, parts).unwrap().to_vec();
+            close(&got, &[&want[10][..], &want[1], &want[2]].concat(), &format!("{name}, two texts"));
+            let other = [&ids[5..20], &[302, 9, 8]].concat();
+            let alone = model.forward(&other, &mut model.session(None)).to_vec();
+            b.truncate(0);
+            close(&model.forward(&other, b).to_vec(), &alone, &format!("{name}, another text after"));
         }
         std::fs::remove_file(path).unwrap();
     }

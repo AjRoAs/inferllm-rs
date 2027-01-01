@@ -94,7 +94,7 @@ impl Server<'_> {
                 let body = self.body(&r.body)?;
                 let mut native = self.native(&body, Vec::new())?;
                 let prompt = self.infill(&body, native.ask.max)?;
-                self.fits(prompt.len())?;
+                self.reads(&prompt)?;
                 native.ask.prompts = vec![prompt];
                 return Ok(Reply::Text(Box::new(native)));
             }
@@ -217,7 +217,7 @@ impl Server<'_> {
             if ids.is_empty() {
                 return bad("the prompt is empty");
             }
-            self.fits(ids.len())?;
+            self.reads(&ids)?;
             Ok(ids)
         };
         match prompt {

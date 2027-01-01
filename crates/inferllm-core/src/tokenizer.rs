@@ -235,6 +235,12 @@ fn is_punctuation(c: char) -> bool {
     c.general_category_group() == GeneralCategoryGroup::Punctuation
 }
 
+/// `\w` of `tokenizers`.
+pub(crate) fn is_word(c: char) -> bool {
+    use GeneralCategory::*;
+    c.is_alphabetic() || matches!(c.general_category(), DecimalNumber | ConnectorPunctuation | NonspacingMark | SpacingMark | EnclosingMark) || matches!(c, '\u{200c}' | '\u{200d}')
+}
+
 fn is_sign(c: char) -> bool {
     c.is_ascii_punctuation() || is_punctuation(c)
 }
@@ -289,6 +295,8 @@ enum Kind {
         space: bool,
         /// A word that is in the vocabulary is taken as it is.
         whole: bool,
+        /// The merges are of characters and not of bytes, and the words have no spaces.
+        bare: Option<Bare>,
         /// None for the bytes without a token: they are left out before merging, as in `tokenizers`.
         byte_char: Box<[Option<char>; 256]>,
         char_byte: HashMap<char, u8>,
@@ -300,6 +308,14 @@ enum Kind {
     Unigram(Box<::spm::Spm>),
     WordPiece(wordpiece::WordPiece),
     Rwkv(rwkv::Rwkv),
+}
+
+/// Of the BPE of words of `tokenizers`, `whitespace` in llama.cpp.
+#[derive(Clone, Copy)]
+struct Bare {
+    lowercase: bool,
+    /// Each character without a token.
+    unknown: Option<u32>,
 }
 
 /// Where SentencePiece puts a space that the text does not have: `add_space_prefix` and
@@ -378,7 +394,7 @@ fn byte_chars() -> [char; 256] {
 
 fn unknown_model(model: &str) -> forja::Error {
     err(format!(
-        "model {model:?} is not supported, only gpt2 (byte-level BPE), llama (SentencePiece), t5 (Unigram), bert (WordPiece) and rwkv"
+        "model {model:?} is not supported, only gpt2 (byte-level BPE), whitespace (BPE of words), llama (SentencePiece), t5 (Unigram), bert (WordPiece) and rwkv"
     ))
 }
 
@@ -388,7 +404,7 @@ pub fn refused(first: &Metadata) -> Option<forja::Error> {
     let text = |key: &str| first.get(key).and_then(Value::as_str);
     match text("tokenizer.ggml.model")? {
         "gpt2" => steps(text("tokenizer.ggml.pre")?).err(),
-        "llama" | "t5" | "bert" | "rwkv" => None,
+        "llama" | "t5" | "bert" | "whitespace" | "rwkv" => None,
         other => Some(unknown_model(other)),
     }
 }
@@ -449,11 +465,15 @@ impl Tokenizer {
         };
         let mut last = None;
         let (kind, default_bos, default_eos, add_bos) = match model {
-            "gpt2" => {
+            "gpt2" | "whitespace" => {
+                let bare = (model == "whitespace").then(|| Bare {
+                    lowercase: flag("tokenizer.ggml.normalizer.lowercase").unwrap_or(false),
+                    unknown: id("tokenizer.ggml.unknown_token_id"),
+                });
                 // llama.cpp takes `default` for the old files that do not say it, and warns that their texts will be bad.
                 let pre = g.get("tokenizer.ggml.pre").and_then(Value::as_str);
                 let pre = pre.ok_or_else(|| err("the file does not say its pre-tokenizer, tokenizer.ggml.pre"))?;
-                let steps = steps(pre)?;
+                let steps = if bare.is_some() { &[][..] } else { steps(pre)? };
                 let mut ranks = HashMap::new();
                 for (rank, m) in strings("tokenizer.ggml.merges")?.into_iter().enumerate() {
                     let (a, b) = m
@@ -468,6 +488,7 @@ impl Tokenizer {
                 let kind = Kind::Bpe {
                     ranks,
                     steps,
+                    bare,
                     form: match flag("tokenizer.ggml.normalizer.nfc") {
                         _ if flag("tokenizer.ggml.normalizer.nfkc") == Some(true) => Form::Nfkc,
                         Some(true) => Form::Nfc,
@@ -479,7 +500,7 @@ impl Tokenizer {
                     char_byte: pairs.map(|(b, &c)| (c, b as u8)).collect(),
                     byte_char: Box::new(chars.map(|c| known(c).then_some(c))),
                 };
-                if flag("tokenizer.ggml.add_sep_token").unwrap_or(matches!(pre, "jina-v2-code" | "roberta-bpe")) {
+                if flag("tokenizer.ggml.add_sep_token").unwrap_or(matches!(pre, "jina-v2-code" | "roberta-bpe" | "whitespace")) {
                     last = id("tokenizer.ggml.seperator_token_id");
                 }
                 (kind, None, None, like_llama3(pre))
@@ -510,8 +531,9 @@ impl Tokenizer {
                 };
                 let mut normalizer = ::spm::Normalizer::default();
                 normalizer.charsmap = charsmap;
-                normalizer.add_first_space = flag("tokenizer.ggml.add_space_prefix").unwrap_or(false);
                 normalizer.remove_extra_spaces = flag("tokenizer.ggml.remove_extra_whitespaces").unwrap_or(false);
+                // llama.cpp puts one before each word if it joins spaces, whatever the other key says.
+                normalizer.add_first_space = normalizer.remove_extra_spaces || flag("tokenizer.ggml.add_space_prefix").unwrap_or(false);
                 if flag("tokenizer.ggml.normalizer.nfc") == Some(true) {
                     return Err(err("NFC before the characters of SentencePiece is not supported"));
                 }
@@ -569,7 +591,8 @@ impl Tokenizer {
         });
         let fim = [prefix, suffix, middle, repository, file, pad];
         let closing = last.or(eos.filter(|_| flag("tokenizer.ggml.add_eos_token") == Some(true)));
-        let twice = matches!(kind, Kind::Unigram(_)) || g.get("tokenizer.ggml.pre").and_then(Value::as_str) == Some("roberta-bpe");
+        let twice = matches!(kind, Kind::Unigram(_) | Kind::Bpe { bare: Some(_), .. })
+            || g.get("tokenizer.ggml.pre").and_then(Value::as_str) == Some("roberta-bpe");
         // In gpt-oss this one only ends a message, and others follow.
         let goes_on = |t: &str| t == "<|end|>" && ["<|return|>", "<|call|>"].iter().all(|&t| ids.contains_key(t));
         let named: Vec<u32> = ENDS.iter().filter(|t| !goes_on(t)).filter_map(|&t| ids.get(t).copied()).collect();
@@ -690,7 +713,8 @@ impl Tokenizer {
         tokens.extend(self.closing.filter(|_| self.twice));
         tokens.extend(self.encode_raw(document, false));
         tokens.extend(self.closing);
-        Passage { tokens, second }
+        // RoBERTa does not tell the second from the first.
+        Passage { second: if self.twice { tokens.len() } else { second }, tokens }
     }
 
     /// [`Tokenizer::encode`] without the tokens it puts first and last, for text that continues other text.
@@ -699,6 +723,12 @@ impl Tokenizer {
         for (i, piece) in self.pieces(text, parse_special).into_iter().enumerate() {
             match (piece, &self.kind) {
                 (Piece::Token(id), _) => out.push(id),
+                (Piece::Text(text), Kind::Bpe { bare: Some(bare), form, .. }) => {
+                    let text = if let Form::Nfc = form { crate::nfc::nfc(text) } else { text.into() };
+                    // Each character on its own, as `tokenizers`.
+                    let text = if bare.lowercase { text.chars().flat_map(char::to_lowercase).collect() } else { text };
+                    text.split_whitespace().for_each(|word| self.bpe(word, &mut out));
+                }
                 (Piece::Text(text), Kind::Bpe { steps, form, space, .. }) => {
                     let mut text = match form {
                         Form::AsIs => text.into(),
@@ -1079,12 +1109,16 @@ impl Tokenizer {
             ranks,
             whole,
             byte_char,
+            bare,
             ..
         } = &self.kind
         else {
-            unreachable!("only byte-level BPE merges words")
+            unreachable!("only BPE merges words")
         };
-        let mapped: String = word.bytes().filter_map(|b| byte_char[b as usize]).collect();
+        let mapped: String = match bare {
+            Some(_) => word.into(),
+            None => word.bytes().filter_map(|b| byte_char[b as usize]).collect(),
+        };
         if *whole
             && let Some(&id) = self.ids.get(&mapped)
         {
@@ -1135,7 +1169,7 @@ impl Tokenizer {
                 // A piece outside the vocabulary falls back to one token per byte.
                 None => out.extend(
                     p.chars()
-                        .filter_map(|c| self.ids.get(&c.to_string()).copied()),
+                        .filter_map(|c| self.ids.get(&c.to_string()).copied().or(bare.and_then(|b| b.unknown))),
                 ),
             }
         }
@@ -1160,6 +1194,7 @@ impl Tokenizer {
             USER_DEFINED => text.as_bytes().to_vec(),
             BYTE => spm::byte_of(text).into_iter().collect(),
             _ => match &self.kind {
+                Kind::Bpe { bare: Some(_), .. } => text.as_bytes().to_vec(),
                 Kind::Bpe { char_byte, .. } => {
                     let bytes = text.chars().filter_map(|c| char_byte.get(&c).copied());
                     bytes.collect()

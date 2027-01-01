@@ -96,7 +96,7 @@ impl Latent {
         let k = Tensor::cat(&[&latent, &c.rope.rotate(&kv.narrow(3, l.rank, turned), cos, sin)], 3);
         let growth = if c.rope.yarn.is_some() { Yarn::magnitude(1.0 / c.rope.scale, l.growth) } else { 1.0 };
         let scale = Some(growth * growth / (c.head_dim as f32).sqrt());
-        let y = shares.attention([&q, &k, &latent], None, &AttentionOptions { scale, ..AttentionOptions::causal() });
+        let y = shares.attention([&q, &k, &latent], None, None, &AttentionOptions { scale, ..AttentionOptions::causal() });
         let y = each(&self.values, &y.reshape(&[c.heads, t, l.rank]));
         y.permute(&[0, 2, 1, 3]).reshape(&[t, c.heads * l.value])
     }

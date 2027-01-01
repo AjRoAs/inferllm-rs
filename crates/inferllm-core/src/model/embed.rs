@@ -7,7 +7,7 @@ use forja::io::Weight;
 use forja::{DType, Error, Result, Tensor, no_grad};
 
 /// What is done to the embeddings before the first layer.
-#[derive(Clone)]
+#[derive(Default, Clone)]
 pub(super) struct First {
     positions: Option<Tensor>,
     /// One row for each kind of token: the first text of a pair, and the second.
@@ -16,7 +16,7 @@ pub(super) struct First {
 }
 
 /// What is done to the vector of a text.
-#[derive(Clone)]
+#[derive(Default, Clone)]
 pub(super) struct After {
     /// The matrices that Sentence Transformers puts after the model.
     dense: Vec<Linear>,
@@ -40,6 +40,10 @@ impl First {
 
 impl After {
     pub fn load(w: &Reader) -> Result<After> {
+        if w.contains("cls.weight") && !w.contains("cls.output.weight") {
+            // Those of Jina's first rerankers, for which llama.cpp gives the scores of another model.
+            return bad("the file has only one of the two matrices of its classifier: convert the model again from its directory");
+        }
         let dense = ["dense_2", "dense_3"].map(|name| Linear::outside(w, name));
         Ok(After {
             dense: dense.into_iter().filter_map(Result::transpose).collect::<Result<_>>()?,
@@ -75,10 +79,20 @@ fn bad<T>(why: impl Into<String>) -> Result<T> {
 }
 
 impl Model {
+    /// Adds what Sentence Transformers has in other files, by their names in GGUF.
+    pub(crate) fn add_dense(&mut self, all: &[(String, Tensor)]) {
+        let device = self.norm.scale.device();
+        for (name, weight) in all.iter().filter(|(name, _)| name.ends_with(".weight")) {
+            let bias = all.iter().find(|(other, _)| other.strip_suffix(".bias") == name.strip_suffix(".weight"));
+            let bias = bias.map(|(_, t)| t.to_dtype(DType::F32).to_device(device));
+            self.after.dense.push(Linear { name: name.clone(), weight: weight.to_dtype(DType::F32).to_device(device).into(), bias });
+        }
+    }
+
     /// An error that says why if it cannot write: each token sees those after it, or the file has a classifier and not the
     /// matrix of the output.
     pub fn writes(&self) -> Result<()> {
-        if self.config.causal && !self.ranks() {
+        if (self.config.causal || self.config.writer.is_some()) && !self.ranks() {
             return Ok(());
         }
         let what = if self.ranks() { "it gives a score to a pair of texts" } else { "it only reads, and gives the vector of a text" };
@@ -131,15 +145,15 @@ impl Model {
     }
 
     /// The states of each text after the last norm, already pooled.
-    fn read_whole(&self, texts: &[Passage], pooling: Pooling) -> Result<Vec<Tensor>> {
+    pub(super) fn read_whole(&self, texts: &[Passage], pooling: Pooling) -> Result<Vec<Tensor>> {
         for text in texts {
             if let Some(id) = text.tokens.iter().find(|&&id| id as usize >= self.vocabulary()) {
                 return bad(format!("the model has no token {id}"));
             }
             match text.tokens.len() {
                 0 => return bad("a text without tokens"),
-                n if n > self.config.context => {
-                    return bad(format!("a text of {n} tokens, and the model takes {}", self.config.context));
+                n if n > self.config.longest() => {
+                    return bad(format!("a text of {n} tokens, and the model takes {}", self.config.longest()));
                 }
                 _ => {}
             }
@@ -173,7 +187,7 @@ impl Model {
             at += n;
         }
         let x = self.start(texts);
-        let mut sessions: Vec<Session> = texts.iter().map(|_| self.session(None)).collect();
+        let mut sessions: Vec<Session> = texts.iter().map(|_| self.session_here(None)).collect();
         let x = if self.config.causal && all > BATCH {
             // Only one text, in parts as in `Model::forward`.
             let parts = (0..all).step_by(BATCH).filter_map(|at| {

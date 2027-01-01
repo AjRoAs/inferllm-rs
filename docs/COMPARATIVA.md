@@ -32,7 +32,8 @@ A 1 de enero de 2027. La columna de llama.cpp sale de leer sus fuentes (las de l
 | Otros expertos | 🟡 dots.llm1 | MiniMax, Kimi, Grok, DBRX, Hunyuan MoE... |
 | Recurrentes | ✅ Mamba, Mamba 2, RWKV 7 | RWKV 6, LFM 2, Kimi Linear |
 | Híbridas | ✅ Falcon-H1, Jamba | Plamo 2, Zaya |
-| Encoders y embeddings | ✅ BERT, RoBERTa, XLM-R, ModernBERT, Nomic Embed, EuroBERT, EmbeddingGemma, Qwen3-Embedding | T5, Jina, NeoBERT, Nomic con expertos |
+| Encoders y embeddings | ✅ BERT, RoBERTa, XLM-R, ModernBERT, Nomic Embed, EuroBERT, Jina v2 y v3, Sentence-T5, EmbeddingGemma, Qwen3-Embedding | NeoBERT, Nomic con expertos |
+| Lee un texto y escribe otro | ✅ T5 (FLAN-T5) | mT5 y MADLAD, sin probar |
 | Difusión de texto | | Dream, LLaDA |
 | **Una que el programa no trae** | ✅ `--arch ARCHIVO.json`, sin recompilar; llama.cpp no lo tiene | |
 

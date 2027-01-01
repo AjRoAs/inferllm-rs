@@ -11,6 +11,8 @@ pub struct TextStream {
     held: String,
     /// The one of `stops` that came.
     word: Option<String>,
+    /// Whether nothing has come of a text that is not more of another.
+    fresh: bool,
 }
 
 impl TextStream {
@@ -18,6 +20,13 @@ impl TextStream {
     pub fn new(mut stops: Vec<String>) -> TextStream {
         stops.retain(|s| !s.is_empty());
         TextStream { stops, ..TextStream::default() }
+    }
+
+    /// Without the space that the first word brings, if this text goes after no other: see
+    /// [`Model::answers`](crate::Model::answers).
+    pub fn alone(mut self, alone: bool) -> TextStream {
+        self.fresh = alone;
+        self
     }
 
     /// Whether one of the stops has come. Nothing comes out after it.
@@ -33,7 +42,8 @@ impl TextStream {
     /// The text that is certain after these bytes. What is not valid UTF-8 becomes U+FFFD, as
     /// `String::from_utf8_lossy` writes it.
     pub fn push(&mut self, bytes: &[u8]) -> String {
-        self.bytes.extend_from_slice(bytes);
+        let space = !bytes.is_empty() && std::mem::take(&mut self.fresh) && bytes[0] == b' ';
+        self.bytes.extend_from_slice(&bytes[usize::from(space)..]);
         let mut whole = 0;
         while let Err(e) = std::str::from_utf8(&self.bytes[whole..]) {
             whole += e.valid_up_to();
@@ -108,6 +118,12 @@ mod tests {
                 assert_eq!(out.concat() + &rest, want, "cut at {a} and {b}");
             }
         }
+    }
+
+    #[test]
+    fn without_the_first_space() {
+        let mut s = TextStream::default().alone(true);
+        assert_eq!([&b""[..], b" ", b" a", b" b"].map(|b| s.push(b)).concat(), " a b");
     }
 
     #[test]

@@ -29,6 +29,8 @@ mod granite;
 mod granitemoe;
 mod granitehybrid;
 mod jamba;
+mod jina_bert_v2;
+mod jina_bert_v3;
 mod hunyuan_dense;
 mod llama;
 mod mamba;
@@ -52,9 +54,12 @@ mod seed_oss;
 mod smollm3;
 mod stablelm;
 mod starcoder2;
+mod t5;
+mod t5encoder;
 
 pub use external::load_architecture;
 pub(crate) use external::Plan;
+pub(crate) use t5::reads_only;
 
 use crate::model::{Config, NormKind};
 use crate::source::Metadata;
@@ -64,7 +69,7 @@ use forja::io::gguf::Value;
 use forja::{DType, Error, Result, Tensor};
 use serde_json::Value as Json;
 
-static ALL: [&Arch; 48] = [
+static ALL: [&Arch; 52] = [
     &llama::ARCH,
     &mistral3::ARCH,
     &qwen2::ARCH,
@@ -113,6 +118,10 @@ static ALL: [&Arch; 48] = [
     &modern_bert::ARCH,
     &eurobert::ARCH,
     &gemma_embedding::ARCH,
+    &jina_bert_v2::ARCH,
+    &jina_bert_v3::ARCH,
+    &t5::ARCH,
+    &t5encoder::ARCH,
 ];
 
 /// Names of Hugging Face and what GGUF calls the same.
@@ -161,6 +170,8 @@ pub(crate) struct Arch {
     pub root: &'static str,
     /// The modules of a layer, after `model.layers.N.` and `blk.N.`.
     pub layer: &'static [Names],
+    /// The layers of a model with two kinds of them: where each name has them, and their modules.
+    pub sides: &'static [(&'static str, &'static str, Names)],
     /// Tensors of a layer that are not the weight or the bias of a module.
     pub alone: Names,
     pub outside: Names,
@@ -203,6 +214,7 @@ impl Arch {
         extra: |_| Ok(Vec::new()),
         root: "model",
         layer: &[COMMON, &[("post_attention_layernorm", "ffn_norm")]],
+        sides: &[],
         alone: &[],
         outside: &[
             ("model.embed_tokens", "token_embd"),

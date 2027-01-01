@@ -376,6 +376,10 @@ impl<'a> Batch<'a> {
     /// have no room on the host, up to `most` bytes of all the models. `model` says which files are its own: see
     /// [`fingerprint`].
     pub fn disk(mut self, dir: &Path, most: u64, model: u64) -> Result<Batch<'a>> {
+        if self.model.config.writer.is_some() {
+            // What it read of a text is of no use for another that starts the same.
+            return Ok(self);
+        }
         // Run once, the model says what its sessions have.
         let mut like = self.empty.clone();
         forja::attempt(|| forja::no_grad(|| self.model.forward(&[0; disk::PROBE], &mut like)))?;
@@ -509,14 +513,19 @@ impl<'a> Batch<'a> {
     /// [`Batch::submit`] with what most texts do not need.
     pub fn submit_with(&mut self, r: Request, extra: Extra) -> Result<u64> {
         self.model.writes()?;
+        let scored = r.sampler.prompt_logprobs && r.sampler.top_logprobs.is_some();
+        if scored {
+            self.model.continues()?;
+        }
         if r.prompt.is_empty() || r.max == 0 {
             return Err(Error::Format("nothing to read or to generate".into()));
         }
-        if r.prompt.len() >= self.context {
-            let (len, context) = (r.prompt.len(), self.context);
+        let prompt = self.model.prompt(r.prompt)?;
+        if prompt.len() >= self.context {
+            let (len, context) = (prompt.len(), self.context);
             return Err(Error::Format(format!("the prompt has {len} tokens and the context {context}")));
         }
-        if let Some(id) = r.prompt.iter().find(|&&id| id as usize >= self.model.vocabulary()) {
+        if let Some(id) = prompt.iter().find(|&&id| id as usize >= self.model.vocabulary()) {
             return Err(Error::Format(format!("the model has no token {id}")));
         }
         let loaded: Vec<f32> = self.model.adapters().map(|(strength, _)| strength).collect();
@@ -535,13 +544,13 @@ impl<'a> Batch<'a> {
         let mut marks: Vec<usize> = start.into_iter().chain(r.mark).collect();
         marks.sort_unstable();
         self.clock += 1;
-        let prompt_len = r.prompt.len();
+        let prompt_len = prompt.len();
         self.waiting.push_back(Job {
             id: self.clock,
             limit: self.context.min(prompt_len.saturating_add(r.max)),
             prompt_len,
-            tokens: r.prompt,
-            scored: if r.sampler.prompt_logprobs && r.sampler.top_logprobs.is_some() { 1 } else { prompt_len },
+            tokens: prompt,
+            scored: if scored { 1 } else { prompt_len },
             sampler: r.sampler,
             ignore_end: r.ignore_end,
             marks,

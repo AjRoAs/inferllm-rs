@@ -649,7 +649,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         };
         println!("{}", setup.describe());
         let model = source.place(&setup, options.prompt.max(options.tokens), cache)?.load()?;
-        model.writes()?;
+        model.continues()?;
         setup.run(|| bench::run(&model, &options));
         return Ok(());
     }
@@ -672,7 +672,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         let source = source.place(&setup, size, cache.filter(|_| command == "perplexity"))?;
         let mut model = source.load()?;
-        model.writes()?;
+        model.continues()?;
         let progress = |i: usize, of: usize| {
             eprint!("\r{}/{of}, {:.0} s", i + 1, start.elapsed().as_secs_f64());
         };
@@ -836,13 +836,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Without a limit, it grows as it is needed.
     let reserved = ids.len() + if wanted < 0 { n.min(4096) } else { n };
-    if !has("--no-display-prompt") {
+    if !has("--no-display-prompt") && model.answers().is_none() {
         print!("{prompt}");
         std::io::stdout().flush()?;
     }
     // One that is a special token has no text.
     let ends: Vec<u32> = stops.iter().filter_map(|s| <[u32; 1]>::try_from(tokenizer.encode_raw(s, true)).ok()).flatten().collect();
-    let mut printer = Printer(TextStream::new(stops));
+    let mut printer = Printer(TextStream::new(stops).alone(model.answers().is_some()));
     let mut first = None;
     let t1 = Instant::now();
     // Steps of the large model, and what it did with the guesses.

@@ -82,6 +82,8 @@ pub(super) struct Face {
     pub context: usize,
     /// Why it does not write, if it only reads.
     pub unable: Option<String>,
+    /// See [`Model::answers`].
+    pub answers: Option<(usize, u32)>,
     /// What the vector of a text is made of, and whether it gives scores to pairs of them.
     pub pooling: Option<Pooling>,
     pub ranks: bool,
@@ -245,6 +247,7 @@ impl Options {
             longest: tokenizer.longest(),
             context,
             unable: model.writes().err().map(|why| why.to_string()),
+            answers: model.answers(),
             pooling: model.config.pooling,
             ranks: model.ranks(),
             pairs,

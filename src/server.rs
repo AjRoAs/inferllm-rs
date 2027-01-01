@@ -694,7 +694,9 @@ impl Host<'_> {
     fn defaults_fit(&self, face: &Arc<manage::Face>) -> Result<(), String> {
         let server = self.server(face, None);
         let native = server.native(&self.options.defaults, Vec::new()).map(|_| ());
-        let all = native.and_then(|_| server.ask(&server.body(br#"{"prompt": [0]}"#)?, false).map(|_| ()));
+        // A token that it can read.
+        let token = u32::from(face.answers.is_some_and(|(_, start)| start == 0));
+        let all = native.and_then(|_| server.ask(&server.body(format!("{{\"prompt\": [{token}]}}").as_bytes())?, false).map(|_| ()));
         all.map_err(|Refusal(_, why, _)| format!("the options by default: {why}"))
     }
 
@@ -1067,7 +1069,7 @@ impl Server<'_> {
             if prompt.is_empty() {
                 return bad("the prompt is empty");
             }
-            self.fits(prompt.len())?;
+            self.reads(prompt)?;
         }
         let (mark, start) = if chat && self.face.linear {
             let mut body = body.clone();
@@ -1159,6 +1161,9 @@ impl Server<'_> {
     fn sides(&self, body: &Map<String, Json>, prompts: Vec<Vec<u32>>) -> Result<(Vec<Vec<u32>>, Vec<String>), Refusal> {
         let mut echoes = Vec::new();
         if flag(body.get("echo"), "echo")? {
+            if self.face.answers.is_some() {
+                return bad("echo does not go with a model that answers with another text");
+            }
             let given = |name: &str| body.get(name).is_some_and(|v| !v.is_null() && *v != "");
             if given("logprobs") && given("suffix") {
                 return bad("echo with logprobs does not go with suffix");
@@ -1206,6 +1211,18 @@ impl Server<'_> {
             out.insert(id, bias as f32);
         }
         Ok(out)
+    }
+
+    /// Whether the model can read `prompt` and write after it.
+    fn reads(&self, prompt: &[u32]) -> Result<(), Refusal> {
+        match self.face.answers {
+            Some((most, _)) if prompt.len() > most => {
+                let why = format!("the prompt has {} tokens, and the model reads {most}", prompt.len());
+                Err(Refusal(400, why, Some("context_length_exceeded")))
+            }
+            Some((_, start)) if prompt.contains(&start) => bad(format!("token {start}, which starts what the model writes, cannot be in the prompt")),
+            _ => self.fits(prompt.len()),
+        }
     }
 
     fn fits(&self, tokens: usize) -> Result<(), Refusal> {
@@ -1322,7 +1339,7 @@ impl Server<'_> {
                     mark: ask.mark,
                 };
                 choices.0.push(Choice {
-                    stream: TextStream::new(ask.stops.clone()),
+                    stream: TextStream::new(ask.stops.clone()).alone(self.face.answers.is_some()),
                     limits: ask.limits,
                     shown: ask.shown.clone(),
                     blanks: None,

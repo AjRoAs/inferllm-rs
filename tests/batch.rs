@@ -113,6 +113,37 @@ fn every_text_is_the_one_it_gives_alone() {
     }
 }
 
+/// Those of a model that answers a text that it reads whole, with one cancelled among them.
+#[test]
+fn answers_are_those_it_gives_alone() {
+    let source = Source::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/small-flan-t5"), &small::setup()).unwrap();
+    let (model, tokenizer) = (source.load().unwrap(), source.tokenizer().unwrap());
+    let (mut batch, mut all) = (Batch::new(&model, &tokenizer, 3, 1024, None), All::new());
+    let ask = |prompt: Vec<u32>, max: usize| Request { ignore_end: true, ..greedy(prompt, max) };
+    let prompts: Vec<Vec<u32>> = [1, 300, 17, 512, 40, 17].iter().map(|&n| tokens(n, n as u64).iter().map(|t| t % 256).collect()).collect();
+    let mut ids = Vec::new();
+    for (i, prompt) in prompts.iter().enumerate() {
+        ids.push(batch.submit(ask(prompt.clone(), 5 + 7 * i)).unwrap());
+        (0..2).for_each(|_| step(&mut batch, &mut all));
+    }
+    let gone = batch.submit(ask(prompts[1].clone(), 50)).unwrap();
+    step(&mut batch, &mut all);
+    batch.cancel(gone);
+    assert!(batch.submit(ask(vec![5; 513], 5)).is_err() && batch.submit(ask(vec![5, 302], 5)).is_err());
+    finish(&mut batch, &mut all);
+    for (i, (id, prompt)) in ids.iter().zip(&prompts).enumerate() {
+        let read = model.prompt(prompt.clone()).unwrap();
+        let (mut session, mut want) = (model.session(None), Vec::<u32>::new());
+        let mut next = read;
+        while want.len() < 5 + 7 * i {
+            let logits = model.forward(&next, &mut session).to_vec();
+            next = vec![(0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b])).unwrap() as u32];
+            want.extend(&next);
+        }
+        assert_eq!(all[id].tokens, want, "prompt of {} tokens", prompt.len());
+    }
+}
+
 #[test]
 fn a_known_beginning_is_not_read_again() {
     let (model, tokenizer) = open("prefix");

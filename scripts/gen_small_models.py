@@ -203,6 +203,84 @@ def encoder(**more):
     return usual(pad_token_id=1, num_labels=1, **{"num_key_value_heads": 4, **more})
 
 
+class JinaBertModel(torch.nn.Module):
+    """Jina v2, that transformers does not have: after the code that comes with its models, whose names it keeps. With
+    `ranks`, as their rerankers v1, and without it as the model for code, which has more norms."""
+
+    ranks = False
+
+    def __init__(self, c):
+        super().__init__()
+        nn, size, self.config = torch.nn, c.hidden_size, c
+        norm = lambda: nn.LayerNorm(size, eps=c.layer_norm_eps)
+        part = lambda **named: nn.ModuleDict({k: v if isinstance(v, nn.Module) else part(**v) for k, v in named.items()})
+        self.embeddings = part(word_embeddings=nn.Embedding(c.vocab_size, size), token_type_embeddings=nn.Embedding(c.type_vocab_size, size),
+                               LayerNorm=norm())
+
+        def layer():
+            own = dict(query=nn.Linear(size, size), key=nn.Linear(size, size), value=nn.Linear(size, size))
+            attention = dict(self=own, output=dict(dense=nn.Linear(size, size), LayerNorm=norm()))
+            if self.ranks:
+                mlp = dict(gated_layers=nn.Linear(size, 2 * c.intermediate_size, bias=False), wo=nn.Linear(c.intermediate_size, size), layernorm=norm())
+                return part(attention=attention, mlp=mlp)
+            own |= dict(layer_norm_q=norm(), layer_norm_k=norm())
+            mlp = dict(up_gated_layer=nn.Linear(size, 2 * c.intermediate_size, bias=False), down_layer=nn.Linear(c.intermediate_size, size))
+            return part(attention=attention, mlp=mlp, layer_norm_1=norm(), layer_norm_2=norm())
+
+        self.encoder = part(layer=nn.ModuleList(layer() for _ in range(c.num_hidden_layers)))
+        if self.ranks:
+            self.pooler, self.classifier = part(dense=nn.Linear(size, size)), nn.Linear(size, 1)
+
+    def slopes(self, heads):
+        """Of ALiBi, where the rerankers halve those after the last power of 2."""
+        usual = lambda n: [2.0 ** (-8.0 * (i + 1) / n) for i in range(n)]
+        power = 2 ** (heads.bit_length() - 1)
+        more = usual(2 * power)[0::2][: heads - power]
+        return usual(power) + [s / 2 if self.ranks else s for s in more]
+
+    def states(self, ids, kinds):
+        c, e = self.config, self.embeddings
+        x = e["LayerNorm"](e["word_embeddings"](ids[0]) + e["token_type_embeddings"](kinds[0]))
+        n, heads = len(x), c.num_attention_heads
+        at = torch.arange(n)
+        slopes = torch.tensor(self.slopes(heads), dtype=torch.float32).to(x.dtype)
+        bias = -slopes[:, None, None] * (at[:, None] - at).abs()
+        split = lambda y: y.reshape(n, heads, -1).transpose(0, 1)
+        for layer in self.encoder["layer"]:
+            own, out, mlp = layer["attention"]["self"], layer["attention"]["output"], layer["mlp"]
+            q, k, v = own["query"](x), own["key"](x), own["value"](x)
+            if not self.ranks:
+                q, k = own["layer_norm_q"](q), own["layer_norm_k"](k)
+            q, k, v = split(q), split(k), split(v)
+            seen = (q @ k.transpose(1, 2) / q.shape[-1] ** 0.5 + bias).softmax(-1) @ v
+            a = out["LayerNorm"](out["dense"](seen.transpose(0, 1).reshape(n, -1)) + x)
+            a = a if self.ranks else layer["layer_norm_1"](x + a)
+            gate, up = mlp["gated_layers" if self.ranks else "up_gated_layer"](a).chunk(2, -1)
+            y = mlp["wo" if self.ranks else "down_layer"](torch.nn.functional.gelu(gate) * up)
+            x = (mlp["layernorm"] if self.ranks else layer["layer_norm_2"])(a + y)
+        return x
+
+    def base_model(self, ids, token_type_ids):
+        return t.modeling_outputs.BaseModelOutput(last_hidden_state=self.states(ids, token_type_ids)[None])
+
+    def forward(self, ids, token_type_ids):
+        first = self.states(ids, token_type_ids)[:1]
+        return t.modeling_outputs.SequenceClassifierOutput(logits=self.classifier(self.pooler["dense"](first).tanh()))
+
+
+class JinaReranker(JinaBertModel):
+    ranks = True
+
+
+def jina(**more):
+    return t.BertConfig(**encoder(position_embedding_type="alibi", feed_forward_type="geglu", num_attention_heads=6, num_key_value_heads=6, **more))
+
+
+def t5(**more):
+    return t.T5Config(vocab_size=VOCABULARY, d_model=48, d_ff=64, d_kv=16, num_layers=2, num_decoder_layers=3, num_heads=4,
+                      eos_token_id=300, pad_token_id=302, decoder_start_token_id=302, **more)
+
+
 ENCODERS = {
     "bert": (t.BertForSequenceClassification, lambda: t.BertConfig(**encoder())),
     "xlm-roberta": (t.XLMRobertaForSequenceClassification, lambda: t.XLMRobertaConfig(**encoder(type_vocab_size=1))),
@@ -213,6 +291,13 @@ ENCODERS = {
     "eurobert": (t.EuroBertModel, lambda: t.EuroBertConfig(**encoder(num_key_value_heads=2))),
     "gemma-embedding": (t.Gemma3TextModel, lambda: t.Gemma3TextConfig(**encoder(
         **{**GEMMA, "sliding_window": 8}, num_key_value_heads=1, num_hidden_layers=7, use_bidirectional_attention=True))),
+    "jina-bert-v2": (JinaBertModel, jina),
+    "jina-reranker": (JinaReranker, jina),
+    "jina-bert-v3": (t.JinaEmbeddingsV3Model, lambda: t.JinaEmbeddingsV3Config(**encoder(type_vocab_size=1))),
+    "t5encoder": (t.T5EncoderModel, t5),
+    # They also write. In the first ones the output matrix is the table of embeddings.
+    "t5": (t.T5ForConditionalGeneration, t5),
+    "flan-t5": (t.T5ForConditionalGeneration, lambda: t5(feed_forward_proj="gated-gelu", tie_word_embeddings=False)),
     # It writes, and here it gives a score.
     "qwen3-score": (t.Qwen3ForSequenceClassification, lambda: t.Qwen3Config(**encoder(num_key_value_heads=2, head_dim=16))),
 }
@@ -390,23 +475,45 @@ def write_encoder(name, out):
     ids, second = [(7 * i * i + 3 * i + 5) % 256 for i in range(32)], 13
     torch.manual_seed(7)
     model = cls(config).to(torch.float32).eval()
+    if name == "flan-t5":
+        # transformers makes them one, and reads the two that the files have.
+        model.lm_head.weight = torch.nn.Parameter(model.lm_head.weight.clone())
     with torch.no_grad():
         for key, p in model.named_parameters():
             fill(name, key, p)
-        tensors = {k: v.clone().contiguous() for k, v in model.state_dict().items()}
+        # Those that are the same one go once.
+        named = {id(v): k for k, v in reversed(model.state_dict(keep_vars=True).items())}
+        tensors = {k: v.clone().contiguous() for k, v in model.state_dict().items() if k in named.values()}
         model = model.double()
         kinds = {}
         if getattr(config, "type_vocab_size", 1) > 1:
             kinds = dict(token_type_ids=torch.tensor([[int(i >= second) for i in range(len(ids))]]))
-        states = widely(lambda: model.base_model(torch.tensor([ids]), **kinds).last_hidden_state[0])
+        reader = model.encoder if name in ("t5", "flan-t5") else model.base_model
+        states = widely(lambda: reader(torch.tensor([ids]), **kinds).last_hidden_state[0])
         case = dict(ids=ids, second=second, states=[[round(x, 5) for x in row] for row in states.tolist()])
-        if "Classification" in cls.__name__:
+        if "jina" in name or "t5" in name:
+            # More than what goes through attention at once, with distances or angles.
+            text = torch.tensor([[(7 * i * i + 3 * i + 5) % 256 for i in range(600)]])
+            more = dict(token_type_ids=torch.zeros_like(text)) if kinds else {}
+            case["long"] = [round(x, 5) for x in widely(lambda: reader(text, **more).last_hidden_state[0]).mean(0).tolist()]
+        if reader is not model.base_model and hasattr(model, "lm_head"):
+            case["answer"] = [(5 * i * i + i + 9) % 256 for i in range(20)]
+            start = [config.decoder_start_token_id, *case["answer"]]
+            logits = widely(lambda: model(input_ids=torch.tensor([ids]), decoder_input_ids=torch.tensor([start])).logits[0])
+            case["logits"] = [[round(x, 5) for x in row] for row in logits.tolist()]
+        if "Classification" in cls.__name__ or hasattr(model, "classifier"):
             case["score"] = round(widely(lambda: model(torch.tensor([ids]), **kinds).logits[0, 0]).item(), 5)
     target = out / f"small-{name}"
     target.mkdir(parents=True, exist_ok=True)
     save_file(tensors, target / "model.safetensors", metadata={"format": "pt"})
-    config.architectures = [cls.__name__]
+    # That of Jina does not say that it classifies.
+    config.architectures = [cls.__name__.replace("Reranker", "BertModel")]
     config.save_pretrained(target)
+    if name == "flan-t5":
+        # As the files that there are.
+        written = json.loads((target / "config.json").read_text())
+        del written["scale_decoder_outputs"]
+        (target / "config.json").write_text(json.dumps(written | dict(tie_word_embeddings=False), indent=2) + "\n")
     write_tokenizer(name, target)
     (target / "states.json").write_text(json.dumps(case))
     print(name, tuple(states.shape), float(states.std()), case.get("score"), sum(f.stat().st_size for f in target.iterdir()))

@@ -649,11 +649,21 @@ Contra transformers 5.27.1 en `f32`, con `scripts/compare_embeddings.py`. Difere
 | nomic-embed-text-v1.5 | vector, `mean` | 1,2e-7 |
 | gte-modernbert-base | vector, `cls` | 3,0e-7 |
 | Qwen3-Embedding-0.6B | vector, `last` | 1,9e-7 |
+| sentence-t5-base, con su `Dense`, hasta 359 tokens | vector, `mean` | 3,4e-8 |
+| jina-embeddings-v3 (pesos del GGUF publicado), sin adaptador y con el de una tarea | vector, `mean` | 1,8e-7 |
 | ms-marco-MiniLM-L6-v2 | puntuación | 2,8e-6 |
 | stsb-roberta-base | puntuación | 4,8e-6 |
 | stsb-distilroberta-base | puntuación | 1,4e-6 |
 | bge-reranker-base | puntuación | 5,8e-6 |
 | gte-reranker-modernbert-base | puntuación | 9,9e-6 |
+
+Contra el ONNX que publica Jina, con ONNX Runtime:
+
+| Modelo | Da | Diferencia |
+|---|---|---:|
+| jina-embeddings-v2-small-en, hasta 1022 tokens | vector, `mean` | 1,6e-7 |
+| jina-embeddings-v2-base-en, hasta 1022 tokens | vector, `mean` | 1,2e-7 |
+| jina-reranker-v1-tiny-en | puntuación | 1e-5 |
 
 Contra llama.cpp, con GGUF publicados:
 
@@ -661,11 +671,24 @@ Contra llama.cpp, con GGUF publicados:
 |---|---|
 | bge-small-en-v1.5 `f16`, nomic-embed-text-v1.5 `f16` | Coseno de 0,999999 o más |
 | embeddinggemma-300M `Q8_0` | Coseno de 0,9996 o más; 1,000000 con los mismos pesos pasados a `f32` |
+| jina-embeddings-v2-base-code `f16` | Coseno de 1,000000 |
+| jina-embeddings-v3 | Coseno de 0,99999 o más, y de 0,99995 o más con el adaptador de una tarea: llama.cpp usa la GELU aproximada |
 | Qwen3-Embedding-0.6B `Q8_0` | Coseno de 0,9993 o más |
 | Qwen3-Reranker-0.6B `Q8_0` | Misma probabilidad a 0,0005, y a 0,00005 con los pesos en `f32` |
 | bge-reranker-v2-m3 `Q8_0` | Hasta 0,14 en la puntuación. Con los pesos en `f32`, 0,023, y 0,0016 si aquí se usa también la GELU aproximada |
 
-Los GGUF que escribe `convert` de all-MiniLM-L6-v2, multilingual-e5-small, gte-modernbert-base y nomic-embed-text-v1.5 abren en llama.cpp y dan los mismos vectores: coseno de 0,999999 o más.
+Los GGUF que escribe `convert` de all-MiniLM-L6-v2, multilingual-e5-small, gte-modernbert-base y nomic-embed-text-v1.5 abren en llama.cpp y dan los mismos vectores: coseno de 0,999999 o más. Los de jina-embeddings-v2-small-en y v2-base-zh, de 0,999995 o más.
+
+**Sin probar:** los pesos oficiales de jina-embeddings-v3, de v2-base-es, v2-base-de, v2-base-code y de reranker-v2, que estaban en un servidor inaccesible.
+
+### T5
+
+FLAN-T5 small, 1-1-2027, en CPU y `f32`, greedy:
+
+- **Contra transformers 5.27.1:** el mismo texto en 3 prompts de 12, 17 y 252 tokens, desde el directorio y desde un GGUF publicado.
+- **Seis prompts a la vez en `serve`** dan el mismo texto que cada uno solo.
+- **El GGUF que escribe `convert`** abre en llama.cpp, que escribe lo mismo.
+- **Sin medir:** la velocidad frente a llama.cpp y una GPU de verdad.
 
 ## Dory 2.0 (`dory2`)
 

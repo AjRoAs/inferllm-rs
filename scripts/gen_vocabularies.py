@@ -1,5 +1,5 @@
-"""Writes tests/data/vocabularies.json: a small `tokenizer.json` of WordPiece and one of Unigram, and the ids that
-the `tokenizers` library gives to several texts; and a small vocabulary of RWKV, with the ids of the longest token
+"""Writes tests/data/vocabularies.json: a small `tokenizer.json` of WordPiece, one of Unigram and one of BPE over words,
+and the ids that the `tokenizers` library gives to several texts; and a small vocabulary of RWKV, with the ids of the longest token
 that fits each time, as its original (`rwkv_vocab_v20230424.txt` and its 10 lines of Python) looks for them.
 
 Usage: python scripts/gen_vocabularies.py   (needs tokenizers)
@@ -82,6 +82,13 @@ def longest(text):
         data = data[n:]
     return out
 
+
+t = Tokenizer(models.BPE(unk_token="<unk>"))
+t.normalizer = normalizers.Sequence([normalizers.NFC(), normalizers.Lowercase()])
+t.pre_tokenizer = pre_tokenizers.Whitespace()
+t.train_from_iterator(CORPUS, trainers.BpeTrainer(vocab_size=400, special_tokens=["<s>", "<pad>", "</s>", "<unk>"], show_progress=False))
+around(t, "<s>", "</s>")
+out["words"] = {"tokenizer": json.loads(t.to_str()), "cases": cases(t)}
 
 texts = ["<s>"] + [repr(token)[2:-1] for token in tokens[1:]]
 out["rwkv"] = {"tokens": texts, "cases": [[x, longest(x), longest(x)] for x in TEXTS]}

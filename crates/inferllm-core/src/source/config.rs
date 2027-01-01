@@ -4,8 +4,9 @@
 use super::{Metadata, ROPE_FACTORS, bad, read_json};
 use crate::arch::{self, Arch};
 use crate::model::DYNAMIC_FACTOR;
-use forja::Result;
+use forja::io::Weights;
 use forja::io::gguf::Value;
+use forja::{Result, Tensor};
 use serde_json::Value as Json;
 use std::path::Path;
 
@@ -46,7 +47,18 @@ fn arch_of(config: &Json) -> Option<&'static Arch> {
         // GGUF has another name for it.
         return arch::named("gemma-embedding");
     }
-    arch::of_hugging_face(config["model_type"].as_str().unwrap_or_default(), config[WITHIN].as_str())
+    let kind = config["model_type"].as_str().unwrap_or_default();
+    // The code of Jina comes with its models, which take the names of others or none.
+    let roberta = || kind == "xlm-roberta" || kind.is_empty() && config["architectures"][0].as_str().is_some_and(|a| a.starts_with("XLMRoberta"));
+    match config["position_embedding_type"].as_str() {
+        Some("alibi") if kind == "bert" => return arch::named("jina-bert-v2"),
+        Some("rotary") if roberta() => return arch::named("jina-bert-v3"),
+        _ => {}
+    }
+    if kind == "t5" && arch::reads_only(config) {
+        return arch::named("t5encoder");
+    }
+    arch::of_hugging_face(kind, config[WITHIN].as_str())
 }
 
 /// Adds the keys that are not in the file. Files leave out what the classes of transformers take without them:
@@ -270,15 +282,33 @@ pub(crate) fn classifies(config: &Json) -> bool {
     config["architectures"][0].as_str().is_some_and(|a| a.ends_with("ForSequenceClassification"))
 }
 
-/// What the files of Sentence Transformers say of the vector of a text, if they are there.
-pub(super) fn pooling(dir: &Path, arch: &Arch) -> Result<Metadata> {
+/// What the files of Sentence Transformers say of the vector of a text, if they are there, and the matrices that they multiply
+/// it by.
+pub(super) fn modules(dir: &Path, arch: &Arch) -> Result<(Metadata, Vec<(String, Tensor)>)> {
     let path = dir.join("modules.json");
     let modules = if path.is_file() { read_json(&path)? } else { Json::Null };
-    let mut out = Metadata::new();
+    let (mut out, mut dense, mut count, mut ended) = (Metadata::new(), Vec::new(), 1, false);
     for module in modules.as_array().into_iter().flatten() {
         let kind = module["type"].as_str().unwrap_or_default().rsplit('.').next().unwrap_or_default();
         match kind {
-            "Transformer" | "Normalize" => {}
+            "Transformer" => {}
+            "Normalize" => ended = true,
+            "Dense" if count < 3 && !ended => {
+                count += 1;
+                let dir = dir.join(module["path"].as_str().unwrap_or_default());
+                let how = read_json(&dir.join("config.json"))?;
+                if !how["activation_function"].as_str().is_some_and(|f| f.ends_with(".Identity")) {
+                    return Err(bad(format!("modules.json: a Dense with {} is not supported", how["activation_function"])));
+                }
+                let weights = Weights::open(&dir)?;
+                let weight = weights.tensor("linear.weight")?;
+                // The names of llama.cpp for those of EmbeddingGemma.
+                for (key, size) in [("in", weight.shape()[1]), ("out", weight.shape()[0])] {
+                    out.insert(format!("{}.dense_{count}_feat_{key}", arch.name), Value::U32(size as u32));
+                }
+                dense.push((format!("dense_{count}.weight"), weight));
+                dense.extend(weights.find("linear.bias")?.map(|bias| (format!("dense_{count}.bias"), bias)));
+            }
             "Pooling" => {
                 let how = read_json(&dir.join(module["path"].as_str().unwrap_or_default()).join("config.json"))?;
                 let on = |key: &str| how[key] == true;
@@ -293,10 +323,10 @@ pub(super) fn pooling(dir: &Path, arch: &Arch) -> Result<Metadata> {
                 };
                 out.insert(format!("{}.pooling_type", arch.name), Value::U32(pooling));
             }
-            other => return Err(bad(format!("modules.json: {other} is not supported"))),
+            other => return Err(bad(format!("modules.json: {other} is not supported there"))),
         }
     }
-    Ok(out)
+    Ok((out, dense))
 }
 
 /// Something of `config.json` in GGUF, `None` if it is not there or GGUF has nothing like it.
@@ -620,7 +650,7 @@ mod tests {
                 {"path": "1_Pooling", "type": format!("sentence_transformers.models.{kind}")}]);
             std::fs::write(dir.join("modules.json"), modules.to_string()).unwrap();
             std::fs::write(dir.join("1_Pooling/config.json"), how.to_string()).unwrap();
-            pooling(&dir, arch).map(|m| m.get("bert.pooling_type").and_then(Value::as_u64))
+            super::modules(&dir, arch).map(|m| m.0.get("bert.pooling_type").and_then(Value::as_u64))
         };
         let mode = |on: &str| json!({"pooling_mode_mean_tokens": on == "mean", "pooling_mode_cls_token": on == "cls",
             "pooling_mode_lasttoken": on == "last", "pooling_mode_max_tokens": on == "max"});
@@ -630,7 +660,7 @@ mod tests {
         assert_eq!(read("Pooling", json!({"pooling_mode": "mean"})).unwrap(), Some(1));
         assert!(read("Pooling", mode("max")).is_err() && read("Pooling", json!({})).is_err() && read("Dense", json!({})).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(pooling(&dir, arch).unwrap().is_empty());
+        assert!(modules(&dir, arch).unwrap().0.is_empty());
     }
 
     #[test]

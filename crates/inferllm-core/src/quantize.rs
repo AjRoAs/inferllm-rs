@@ -44,7 +44,7 @@ pub fn quantize(
     method: Method,
     mut each: impl FnMut(usize),
 ) -> Result<BTreeMap<String, Tensor>> {
-    model.writes()?;
+    model.continues()?;
     let c = &model.config;
     if c.delta.is_some() || c.recurrent.is_some() || c.moe.is_some() || c.latent.is_some() || c.looped.is_some() {
         let why = "GPTQ and AWQ of a model with linear or latent attention, Mamba or MoE are not supported";

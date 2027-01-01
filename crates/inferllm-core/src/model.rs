@@ -11,8 +11,13 @@
 //! Each layer computes where its weights are, so they may be on several devices: see
 //! [`crate::Source::place`].
 
+mod distance;
+mod writer;
 mod embed;
 
+pub use distance::Distance;
+pub(crate) use writer::Writer;
+use writer::{Cross, WRITER, Written};
 pub use embed::{Passage, normalize};
 
 use crate::arch::{self, Keys};
@@ -26,8 +31,10 @@ use forja::io::gguf::{Gguf, Value};
 use forja::io::{Adapter, LowRank, Pager, Residents, Uses, Weight, Weights};
 use forja::nn::{attention_with, AttentionOptions, KvCache, KvPool, PoolStep, Projected, Rope, Routing, SigmoidRouter, Yarn, layer_norm_scaled, route};
 use forja::{DType, Device, Error, Result, Tensor};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 /// How a model reads more positions than it was trained with.
@@ -221,6 +228,12 @@ pub struct Config {
     pub norm_last: bool,
     /// The embeddings get a vector of their position, from a table.
     pub learned_positions: bool,
+    /// What the scores of attention get for how far apart two tokens are.
+    pub distance: Option<Distance>,
+    /// What the names of the layers and of the last norm start with in the file: T5 has those that read apart.
+    pub(crate) within: &'static str,
+    /// The layers that answer a text read whole.
+    pub(crate) writer: Option<Writer>,
     /// Whether each token sees only those before it. Otherwise the model does not write, and [`Config::windows`] are half to
     /// each side.
     pub causal: bool,
@@ -345,6 +358,9 @@ impl Config {
             norm_first: false,
             norm_last: true,
             learned_positions: false,
+            distance: None,
+            within: "",
+            writer: None,
             causal: true,
             pooling: None,
             classifier: Classifier { pooling: Pooling::First, activation: Activation::Tanh, yes_no: false },
@@ -499,6 +515,12 @@ impl Config {
         Ok(config)
     }
 
+    /// The tokens of the longest text that it reads whole.
+    pub(crate) fn longest(&self) -> usize {
+        // The other half is for what it writes.
+        if self.writer.is_some() { self.context / 2 } else { self.context }
+    }
+
     /// Changes how positions are scaled, in place of what the file says. Do it before the first
     /// token of a session: the keys in a cache keep the positions they were made with. Layers with
     /// positions of their own keep them.
@@ -576,34 +598,48 @@ fn seen(name: &str, x: &Tensor) {
 /// The weights of a model, and which ones it has asked for.
 pub(crate) struct Reader<'a> {
     weights: &'a Weights,
-    read: RefCell<BTreeSet<String>>,
+    read: Rc<RefCell<BTreeSet<String>>>,
+    within: &'static str,
 }
 
 impl<'a> Reader<'a> {
     pub fn new(weights: &'a Weights) -> Reader<'a> {
-        Reader { weights, read: RefCell::default() }
+        Reader { weights, read: Rc::default(), within: "" }
+    }
+    /// The same weights, with the names after what [`Config::within`] says.
+    fn within(&self, within: &'static str) -> Reader<'a> {
+        Reader { weights: self.weights, read: self.read.clone(), within }
+    }
+    /// What the file calls it.
+    fn named<'n>(&self, name: &'n str) -> Cow<'n, str> {
+        match self.within {
+            "" => name.into(),
+            within => format!("{within}{}", name.replace(".attn_output.", ".attn_o.")).into(),
+        }
     }
     pub fn contains(&self, name: &str) -> bool {
-        self.weights.contains(name)
+        self.weights.contains(&self.named(name))
     }
-    fn asked(&self, name: &str) -> &'a Weights {
-        self.read.borrow_mut().insert(name.into());
-        self.weights
+    /// Notes that it is known, and gives its name in the file.
+    fn asked<'n>(&self, name: &'n str) -> Cow<'n, str> {
+        let name = self.named(name);
+        self.read.borrow_mut().insert(name.clone().into_owned());
+        name
     }
     pub fn weight(&self, name: &str) -> Result<Weight> {
-        self.asked(name).weight(name)
+        self.weights.weight(&self.asked(name))
     }
     pub fn weight_on(&self, name: &str, device: &Device) -> Result<Weight> {
-        self.asked(name).weight_on(name, device)
+        self.weights.weight_on(&self.asked(name), device)
     }
     pub fn tensor(&self, name: &str) -> Result<Tensor> {
-        self.asked(name).tensor(name)
+        self.weights.tensor(&self.asked(name))
     }
     pub fn tensor_on(&self, name: &str, device: &Device) -> Result<Tensor> {
-        self.asked(name).tensor_on(name, device)
+        self.weights.tensor_on(&self.asked(name), device)
     }
     pub fn find(&self, name: &str) -> Result<Option<Tensor>> {
-        self.asked(name).find(name)
+        self.weights.find(&self.asked(name))
     }
     /// Notes that a tensor is known, though these settings have no use for it.
     pub fn skip(&self, name: &str) {
@@ -640,7 +676,7 @@ impl Linear {
         let weight = format!("blk.{i}.{name}.weight");
         Ok(Linear {
             weight: w.weight(&weight)?,
-            name: weight,
+            name: w.named(&weight).into_owned(),
             bias: w.find(&format!("blk.{i}.{name}.bias"))?,
         })
     }
@@ -739,9 +775,9 @@ pub(crate) struct Attention {
     pub q: Linear,
     pub k: Linear,
     pub v: Linear,
-    /// RMSNorm of each head, or of all of them together if it is as long (OLMo 2).
-    pub q_norm: Option<Tensor>,
-    pub k_norm: Option<Tensor>,
+    /// Of each head, or of all of them together if it is as long (OLMo 2).
+    pub q_norm: Option<Norm>,
+    pub k_norm: Option<Norm>,
     pub out: Linear,
     /// See [`Config::sinks`].
     pub sinks: Option<Tensor>,
@@ -1121,6 +1157,9 @@ pub(crate) struct Layer {
     /// What reads the same as `mixer` and is added to what it gives: see [`Place::Beside`].
     pub beside: Option<RecurrentLayer>,
     pub attn_post_norm: Option<Norm>,
+    /// The Jina v2 models whose queries and keys have norms add what came before once more, with this norm.
+    pub again: Option<Norm>,
+    pub cross: Option<Cross>,
     pub ffn_norm: Option<Norm>,
     pub feed: Feed,
     pub ffn_post_norm: Option<Norm>,
@@ -1155,6 +1194,17 @@ pub(crate) struct Places {
     local: Option<Tables>,
     /// See [`Config::query_growth`]; `None` where it is 1.
     growth: Option<Tensor>,
+    /// See [`Config::distance`]: of the longest text.
+    apart: Option<Apart>,
+}
+
+/// What the scores get for the distances between tokens.
+pub(crate) enum Apart {
+    /// Of a text read whole, in the parts of [`both_ways`]: the rows are those of a part, and for the one that starts at `i` the
+    /// columns that count are those from `start - i` on.
+    Whole { bias: Tensor, start: usize },
+    /// Of the next tokens of each sequence, over all that it has.
+    Next(Vec<Tensor>),
 }
 
 impl Layer {
@@ -1182,12 +1232,12 @@ impl Layer {
                     }
                     false => [linear("attn_q")?, linear("attn_k")?, linear("attn_v")?],
                 };
-                let norm = |s: &str, all: usize| -> Result<Option<Tensor>> {
-                    let found = w.find(&p(s))?.map(|t| t.to_dtype(DType::F32));
-                    let known = |t: &Tensor| c.norm == NormKind::Rms && [[c.head_dim], [all]].iter().any(|len| t.shape() == len);
+                let norm = |s: &str, all: usize| -> Result<Option<Norm>> {
+                    let found = Norm::find(w, &p(s), c)?;
+                    let each = if c.norm == NormKind::Rms { c.head_dim } else { all };
                     match found {
-                        Some(t) if !known(&t) => {
-                            Err(Error::Format(format!("{} of {:?} is not supported", p(s), t.shape())))
+                        Some(n) if ![[each], [all]].iter().any(|len| n.scale.shape() == len) => {
+                            Err(Error::Format(format!("{} of {:?} is not supported", p(s), n.scale.shape())))
                         }
                         found => Ok(found),
                     }
@@ -1196,8 +1246,8 @@ impl Layer {
                     q,
                     k,
                     v,
-                    q_norm: norm("attn_q_norm.weight", heads)?,
-                    k_norm: norm("attn_k_norm.weight", kv_heads)?,
+                    q_norm: norm("attn_q_norm", heads)?,
+                    k_norm: norm("attn_k_norm", kv_heads)?,
                     out: linear("attn_output")?,
                     sinks: c.sinks.then(|| w.tensor(&p("attn_sinks.weight"))).transpose()?.map(|t| t.to_dtype(DType::F32)),
                     gated: c.delta.is_some(),
@@ -1217,6 +1267,8 @@ impl Layer {
                 mixer,
                 beside,
                 attn_post_norm: None,
+                again: None,
+                cross: None,
                 ffn_norm: None,
                 feed: Feed::None,
                 ffn_post_norm: None,
@@ -1256,6 +1308,8 @@ impl Layer {
             mixer,
             beside,
             attn_post_norm: after,
+            again: if c.norm_after { find("attn_norm_2")? } else { None },
+            cross: if c.within == WRITER { Some(Cross::load(w, i, c)?) } else { None },
             ffn_norm: before,
             feed,
             ffn_post_norm: if c.norm_after { norm("layer_output_norm")? } else { find("post_ffw_norm")? },
@@ -1294,13 +1348,16 @@ impl Layer {
         }
         let there = |t: &mut Tensor| *t = t.to_device(device);
         match &mut all.mixer {
-            Mixer::Attention(a) => [&mut a.q_norm, &mut a.k_norm, &mut a.sinks].into_iter().flatten().for_each(there),
+            Mixer::Attention(a) => {
+                [&mut a.q_norm, &mut a.k_norm].into_iter().flatten().for_each(|n| *n = n.to_device(device));
+                a.sinks.iter_mut().for_each(there);
+            }
             Mixer::Delta(d) => d.tensors().for_each(there),
             Mixer::Recurrent(m) => m.tensors().into_iter().for_each(there),
             Mixer::Latent(l) => l.tensors().for_each(there),
         }
         all.beside.iter_mut().flat_map(|m| m.tensors()).for_each(there);
-        let norms = [&mut all.attn_norm, &mut all.attn_post_norm, &mut all.ffn_norm, &mut all.ffn_post_norm];
+        let norms = [&mut all.attn_norm, &mut all.attn_post_norm, &mut all.again, &mut all.ffn_norm, &mut all.ffn_post_norm];
         norms.into_iter().flatten().for_each(|n| *n = n.to_device(device));
         all
     }
@@ -1382,6 +1439,8 @@ pub struct Model {
     lender: Option<Device>,
     /// One for each GPU with layers whose experts are on the CPU.
     copies: Vec<Arc<Copies>>,
+    /// The layers that write, if they are not these.
+    writer: Option<Box<Model>>,
 }
 
 /// The tokens from which a GPU computes a layer of the CPU, as in llama.cpp: the weights go there once for all of them.
@@ -1436,6 +1495,10 @@ pub struct Session {
     points: Vec<Point>,
     /// Tokens read so far (for architectures without `KvCache` layers, such as pure Mamba).
     pub(crate) pos: usize,
+    /// Of a model that reads a text whole and then writes.
+    written: Option<Box<Written>>,
+    /// The keys and values of that text for each layer that writes.
+    crossed: Vec<(Tensor, Tensor)>,
 }
 
 /// Where a [`Session`] with linear attention or Mamba can go back to. The tensors are those of the session: they never
@@ -1466,6 +1529,8 @@ impl Session {
             mambas: Vec::new(),
             points: Vec::new(),
             pos,
+            written: None,
+            crossed: Vec::new(),
         }
     }
     pub fn len(&self) -> usize {
@@ -1482,6 +1547,7 @@ impl Session {
     /// Makes room for `len` positions at once, when their number is known.
     pub fn reserve(&mut self, len: usize) {
         self.caches.iter_mut().for_each(|c| c.reserve(len));
+        self.written.iter_mut().for_each(|w| w.session.reserve(len));
     }
     /// Puts `next`, from [`Model::pick`], after what it has.
     pub(crate) fn join(&mut self, next: &Session) {
@@ -1497,7 +1563,7 @@ impl Session {
     }
     /// Whether this session can rewind to any earlier position.
     pub fn can_rewind(&self) -> bool {
-        self.deltas.is_empty() && self.mambas.is_empty()
+        self.deltas.is_empty() && self.mambas.is_empty() && self.written.is_none()
     }
     /// How many positions [`Session::truncate`] would leave.
     pub fn reachable(&self, len: usize) -> usize {
@@ -1508,7 +1574,7 @@ impl Session {
     }
     /// Until where to read of a text of `end` tokens before calling [`Session::keep`], which `mark` says as well.
     pub fn stop(&self, mark: Option<usize>, end: usize) -> usize {
-        if self.can_rewind() {
+        if self.can_rewind() || self.written.is_some() {
             return end;
         }
         let len = self.len();
@@ -1520,7 +1586,7 @@ impl Session {
     pub fn keep(&mut self, mark: Option<usize>) {
         let len = self.len();
         let wanted = len > 0 && (mark == Some(len) || len.is_multiple_of(APART));
-        if self.can_rewind() || !wanted || self.points.last().is_some_and(|p| p.len >= len) {
+        if self.can_rewind() || self.written.is_some() || !wanted || self.points.last().is_some_and(|p| p.len >= len) {
             return;
         }
         if self.points.len() == POINTS {
@@ -1564,6 +1630,8 @@ impl Session {
             }
         }
         self.caches.iter_mut().for_each(|c| c.truncate(len));
+        // Only to the start: what was read of a text says nothing of part of it.
+        self.written.iter_mut().for_each(|w| w.clear());
         self.pos = len;
     }
     /// A copy on other devices, by the number of the layer, without the room for more positions.
@@ -1571,6 +1639,12 @@ impl Session {
         let caches = self.caches.iter().enumerate().map(|(i, c)| c.to_device(device(i))).collect();
         let mut new = Session { caches, places: HashMap::new(), ..self.clone() };
         new.states().for_each(|(i, t)| *t = t.to_device(device(i)));
+        // A model of this kind is on one device.
+        for s in new.written.iter_mut().map(|w| &mut w.session) {
+            s.caches.iter_mut().for_each(|c| *c = c.to_device(device(0)));
+            s.crossed.iter_mut().for_each(|(k, v)| (*k, *v) = (k.to_device(device(0)), v.to_device(device(0))));
+            s.places.clear();
+        }
         new
     }
     /// Its state in layer `i`, on another device.
@@ -1582,7 +1656,8 @@ impl Session {
     /// What such a copy takes.
     pub(crate) fn bytes(&self) -> usize {
         let states: usize = self.clone().states().map(|(_, t)| t.dtype().bytes(t.len())).sum();
-        states + self.caches.iter().map(KvCache::bytes).sum::<usize>()
+        let crossed = self.crossed.iter().flat_map(|(k, v)| [k, v]).map(|t| t.dtype().bytes(t.len())).sum::<usize>();
+        states + crossed + self.caches.iter().map(KvCache::bytes).sum::<usize>() + self.written.as_ref().map_or(0, |w| w.session.bytes())
     }
     /// Its tensors by name, for a file, and the positions of its points if it needs them. `like` is as for
     /// [`Session::unpack`].
@@ -1678,6 +1753,8 @@ struct Own<'a> {
     cache: &'a mut KvCache,
     delta: Option<&'a mut DeltaState>,
     mamba: Option<&'a mut MambaState>,
+    /// The keys and values of the text that it answers.
+    crossed: Option<&'a (Tensor, Tensor)>,
 }
 
 impl<'a> Shares<'a> {
@@ -1706,13 +1783,14 @@ impl<'a> Shares<'a> {
                 cache,
                 delta,
                 mamba,
+                crossed: None,
             }],
         }
     }
 
     /// The attention of queries, keys and values `[1, heads, rows, size]`, with the caches of each sequence, and with
     /// the scores of attending to nothing if there are.
-    pub fn attention(&mut self, qkv: [&Tensor; 3], sinks: Option<&Tensor>, options: &AttentionOptions) -> Tensor {
+    pub fn attention(&mut self, qkv: [&Tensor; 3], sinks: Option<&Tensor>, apart: Option<&Apart>, options: &AttentionOptions) -> Tensor {
         let t = qkv[0].shape()[2];
         // The rows from `at` on, without a copy if they are all.
         let part = |at: usize, rows: usize| qkv.map(|x| if rows == t { x.clone() } else { x.narrow(2, at, rows) });
@@ -1725,10 +1803,14 @@ impl<'a> Shares<'a> {
                 None => pool.attention(*layer, step, &q, &k, &v, options),
             });
         }
-        for own in &mut self.own {
+        for (i, own) in self.own.iter_mut().enumerate() {
             let [q, k, v] = part(at, own.rows);
             all.push(match sinks {
-                _ if !options.causal => both_ways([&q, &k, &v], options),
+                _ if let (true, Some(Apart::Next(each))) = (options.causal, apart) => {
+                    let (k, v) = own.cache.append(&k, &v);
+                    attention_with(&q, &k, &v, Some(&each[i]), options)
+                }
+                _ if !options.causal => both_ways([&q, &k, &v], apart, options),
                 Some(sinks) => own.cache.attention_with_sinks(&q, &k, &v, sinks, options),
                 None => own.cache.attention_with(&q, &k, &v, options),
             });
@@ -1739,7 +1821,7 @@ impl<'a> Shares<'a> {
 }
 
 /// The attention of a whole text whose tokens also see those after them, half of the window to each side if there is one.
-fn both_ways([q, k, v]: [&Tensor; 3], options: &AttentionOptions) -> Tensor {
+fn both_ways([q, k, v]: [&Tensor; 3], apart: Option<&Apart>, options: &AttentionOptions) -> Tensor {
     let t = q.shape()[2];
     let plain = AttentionOptions { window: None, ..*options };
     let half = options.window.map(|w| w / 2).filter(|half| half + 1 < t);
@@ -1747,7 +1829,13 @@ fn both_ways([q, k, v]: [&Tensor; 3], options: &AttentionOptions) -> Tensor {
     let part = |at: usize| {
         let end = t.min(at + BATCH);
         let q = q.narrow(2, at, end - at);
-        let Some(half) = half else { return attention_with(&q, k, v, None, &plain) };
+        let bias = apart.map(|a| match a {
+            Apart::Whole { bias, .. } if bias.shape() == [1, q.shape()[1], t, t] => bias.clone(),
+            Apart::Whole { bias, start } => bias.narrow(2, 0, end - at).narrow(3, start - at, t),
+            Apart::Next(_) => unreachable!("of a model that writes"),
+        });
+        let Some(half) = half else { return attention_with(&q, k, v, bias.as_ref(), &plain) };
+        assert!(bias.is_none(), "distances with a window");
         let (from, to) = (at.saturating_sub(half), t.min(end + half));
         let seen = (at..end).flat_map(|i| (from..to).map(move |j| i32::from(i.abs_diff(j) <= half)));
         let mask = Tensor::from_i32(seen.collect(), &[end - at, to - from], q.device()).to_dtype(DType::Bool);
@@ -1842,6 +1930,21 @@ impl Config {
             global,
             local: c.local_rope.as_ref().map(tables),
             growth,
+            apart: c.distance.as_ref().map(|distance| {
+                if c.causal {
+                    let mut at = 0;
+                    let each = lengths.iter().map(|&(rows, _)| {
+                        let from = positions[at];
+                        at += rows;
+                        distance.bias(c.heads, rows, -(from as i64), from + rows, true, device)
+                    });
+                    return Apart::Next(each.collect());
+                }
+                let longest = lengths.iter().map(|l| l.0).max().unwrap_or(1);
+                let start = (longest - 1) / BATCH * BATCH;
+                let bias = distance.bias(c.heads, longest.min(BATCH), -(start as i64), start + longest, false, device);
+                Apart::Whole { bias, start }
+            }),
         }
     }
 
@@ -1863,6 +1966,11 @@ impl Config {
         wanted: &[u32],
     ) -> Option<Tensor> {
         let all = wanted.len() == x.shape()[0];
+        if layer.cross.is_some() && !all {
+            // Each row has to be beside those of its sequence.
+            let y = self.step(layer, x, places, shares);
+            return (!wanted.is_empty()).then(|| y.select(wanted));
+        }
         let pick = |x: &Tensor| if all { x.clone() } else { x.select(wanted) };
         let normed = |x: &Tensor, norm: &Option<Norm>| match norm {
             Some(n) => self.norm(x, n),
@@ -1912,6 +2020,11 @@ impl Config {
         };
         let before = pick(x);
         let x = sum(&before, a, &layer.attn_post_norm);
+        let x = if layer.again.is_some() { sum(&before, x, &layer.again) } else { x };
+        let x = match &layer.cross {
+            Some(cross) => &x + &cross.forward(self, &x, shares),
+            None => x,
+        };
         if matches!(layer.feed, Feed::None) {
             return Some(x);
         }
@@ -1953,8 +2066,8 @@ impl Config {
             None => x,
         };
         // A norm of all the heads together goes before they are split, and that of each one after.
-        let whole = |x: Tensor, norm: &Option<Tensor>| match norm {
-            Some(w) if w.len() != hd => x.rms_norm(w, c.eps),
+        let whole = |x: Tensor, norm: &Option<Norm>| match norm {
+            Some(n) if n.scale.len() != hd => c.norm(&x, n),
             _ => x,
         };
         let mut q = clamped(layer.q.forward(h));
@@ -1968,11 +2081,11 @@ impl Config {
             split(whole(clamped(layer.k.forward(h)), &layer.k_norm), c.kv_heads),
             split(clamped(layer.v.forward(h)), c.kv_heads),
         );
-        let ready = |x: Tensor, norm: &Option<Tensor>| {
+        let ready = |x: Tensor, norm: &Option<Norm>| {
             let rotate = |x: &Tensor| if layer.rotates { c.rope.rotate(x, cos, sin) } else { x.clone() };
-            match norm.as_ref().filter(|w| w.len() == hd) {
-                Some(w) if c.rotate_first => rotate(&x).rms_norm(w, c.eps),
-                Some(w) => rotate(&x.rms_norm(w, c.eps)),
+            match norm.as_ref().filter(|n| n.scale.len() == hd) {
+                Some(n) if c.rotate_first => c.norm(&rotate(&x), n),
+                Some(n) => rotate(&c.norm(&x, n)),
                 None => rotate(&x),
             }
         };
@@ -1980,7 +2093,7 @@ impl Config {
         if let Some(growth) = &places.growth {
             q = &q * growth;
         }
-        let mut a = shares.attention([&q, &k, &v], layer.sinks.as_ref(), &options).permute(&[0, 2, 1, 3]).reshape(&[t, c.heads * hd]);
+        let mut a = shares.attention([&q, &k, &v], layer.sinks.as_ref(), places.apart.as_ref(), &options).permute(&[0, 2, 1, 3]).reshape(&[t, c.heads * hd]);
         if let Some(gate) = &gate {
             a = &a * gate;
         }
@@ -1998,7 +2111,7 @@ impl Config {
         options: &AttentionOptions,
         shares: &mut Shares,
     ) -> Option<Tensor> {
-        if !self.causal || layer.gated || layer.sinks.is_some() || places.growth.is_some() || self.clamp.is_some() || shares.pool.iter().len() + shares.own.len() != 1 {
+        if !self.causal || places.apart.is_some() || layer.gated || layer.sinks.is_some() || places.growth.is_some() || self.clamp.is_some() || shares.pool.iter().len() + shares.own.len() != 1 {
             return None;
         }
         let all = [&layer.q, &layer.k, &layer.v];
@@ -2008,7 +2121,9 @@ impl Config {
             _ => return None,
         };
         let norms = match (&layer.q_norm, &layer.k_norm) {
-            (Some(q), Some(k)) if [q, k].iter().all(|w| w.len() == self.head_dim) => Some(([q, k], self.eps)),
+            (Some(q), Some(k)) if self.norm == NormKind::Rms && [q, k].iter().all(|n| n.scale.len() == self.head_dim) => {
+                Some(([&q.scale, &k.scale], self.eps))
+            }
             (None, None) => None,
             _ => return None,
         };
@@ -2073,6 +2188,23 @@ impl Model {
         Model::read(&Reader::new(w), config)
     }
 
+    /// Reads the layers, with what `config` can only know from them.
+    fn stack(w: &Reader, config: &mut Config, layers: usize) -> Result<Vec<Layer>> {
+        let inside = &w.within(config.within);
+        if let Some(Distance::Buckets { values, buckets, .. }) = &mut config.distance {
+            // The first layer has those of all, and GGUF does not say which of the two feed-forward layers T5 has.
+            let table = inside.tensor("blk.0.attn_rel_b.weight")?;
+            if table.shape() != [*buckets, config.heads] {
+                return Err(Error::Format(format!("blk.0.attn_rel_b of {:?} is not supported", table.shape())));
+            }
+            *values = table.to_dtype(DType::F32).to_vec();
+            if inside.contains("blk.0.ffn_gate.weight") {
+                (config.gated, config.activation) = (true, Activation::Gelu);
+            }
+        }
+        (0..layers).map(|i| Layer::load(inside, i, config, i)).collect()
+    }
+
     fn read(w: &Reader, mut config: Config) -> Result<Model> {
         if w.contains("rope_freqs.weight") {
             // LLaMA 3.1 and later: divisors of the rotary frequencies.
@@ -2080,7 +2212,8 @@ impl Model {
         }
         let looped = config.looped.as_ref().map(|shape| Looped::load(w, &config, shape)).transpose()?;
         let layers = if looped.is_some() { 0 } else { config.layers };
-        let layers = (0..layers).map(|i| Layer::load(w, i, &config, i)).collect::<Result<_>>()?;
+        let untouched = config.clone();
+        let layers = Model::stack(w, &mut config, layers)?;
         // Without a product to do with it, the table stays in the memory of the host: a step reads a row of it
         // per text, and in a model of 8B it would take 630 MiB of the GPU.
         let embd = match w.contains(HEAD) {
@@ -2093,7 +2226,7 @@ impl Model {
         let head = if w.contains(HEAD) { Some(w.weight(HEAD)?) } else { None };
         let device = head.as_ref().map_or(embd.device(), Weight::device);
         let norm = match config.norm_last {
-            true => Norm::load(w, "output_norm", &config, device)?,
+            true => Norm::load(&w.within(config.within), "output_norm", &config, device)?,
             // Only for its device.
             false => Norm { scale: Tensor::ones(&[1], device), shift: None },
         };
@@ -2106,6 +2239,26 @@ impl Model {
             None => (TABLE, w.weight_on(TABLE, norm.scale.device())?),
         };
         let output = Linear { name: name.into(), weight, bias: w.find("output.bias")? };
+        let writer = config.writer.as_ref().map(|writer| -> Result<_> {
+            let mut config = untouched.of_writer(writer, name == TABLE);
+            let layers = Model::stack(w, &mut config, writer.layers)?;
+            Ok(Box::new(Model {
+                embd: embd.clone(),
+                norm: Norm::load(&w.within(config.within), "output_norm", &config, norm.scale.device())?,
+                output: output.clone(),
+                first: First::default(),
+                after: After::default(),
+                layers,
+                looped: None,
+                config,
+                adapters: Vec::new(),
+                pager: None,
+                lender: None,
+                copies: Vec::new(),
+                writer: None,
+            }))
+        });
+        let writer = writer.transpose()?;
         Ok(Model {
             embd,
             norm,
@@ -2119,6 +2272,7 @@ impl Model {
             pager: None,
             lender: None,
             copies: Vec::new(),
+            writer,
         })
     }
 
@@ -2382,6 +2536,9 @@ impl Model {
         if self.looped.is_some() {
             return Err(Error::Format("a model whose layers repeat does not change its adapters".into()));
         }
+        if self.writer.is_some() {
+            return Err(Error::Format("the adapters of a model that reads a text whole and then writes do not change".into()));
+        }
         let (mut layers, mut output) = (self.layers.clone(), self.output.clone());
         let end = layers.len();
         for (i, layer) in layers.iter_mut().enumerate() {
@@ -2402,6 +2559,7 @@ impl Model {
             pager: self.pager.clone(),
             lender: self.lender.clone(),
             copies: self.copies.clone(),
+            writer: None,
         })
     }
 
@@ -2420,6 +2578,7 @@ impl Model {
         // With a dynamic scale the angles change with the length, and after a norm they are not a turn any more.
         let normed = |l: &Layer| matches!(&l.mixer, Mixer::Attention(a) if a.k_norm.is_some());
         self.looped.is_none()
+            && self.writer.is_none()
             && self.config.dynamic.is_none()
             && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Attention(_)) && l.beside.is_none())
             && !(self.config.rotate_first && self.layers.iter().any(normed))
@@ -2456,6 +2615,14 @@ impl Model {
 
     /// An empty sequence. `cache` is the type keys and values are stored in.
     pub fn session(&self, cache: Option<DType>) -> Session {
+        match &self.writer {
+            Some(writer) => Session { written: Some(Box::new(Written::new(writer.session(cache)))), ..Session::of(Vec::new()) },
+            None => self.session_here(cache),
+        }
+    }
+
+    /// The state of these layers, without those that write if they are others.
+    fn session_here(&self, cache: Option<DType>) -> Session {
         let c = cache.map_or_else(KvCache::new, KvCache::with_dtype);
         if let Some(shape) = &self.config.looped {
             let [attentions, products] = shape.caches();
@@ -2477,6 +2644,8 @@ impl Model {
             },
             points: Vec::new(),
             pos: 0,
+            written: None,
+            crossed: Vec::new(),
         }
     }
 
@@ -2485,6 +2654,10 @@ impl Model {
     /// Long inputs go through the layers in parts of [`BATCH`] tokens, as in llama.cpp: the scores
     /// of attention take memory in proportion to the tokens of a part times all the ones before.
     pub fn forward(&self, tokens: &[u32], s: &mut Session) -> Tensor {
+        if self.writer.is_some() {
+            let logits = self.forward_batch(None, &mut [Part { tokens, session: s, logits: 1 }]);
+            return logits.expect("no tokens to run").reshape(&[self.vocabulary()]);
+        }
         let parts = tokens.chunks(BATCH).enumerate();
         let (count, end) = (tokens.len().div_ceil(BATCH), s.len() + tokens.len());
         let last = parts.map(|(i, part)| self.last(self.embed(part), None, s, end, i + 1 == count)).last();
@@ -2499,6 +2672,10 @@ impl Model {
     /// All the tokens go through the layers together: it is for the caller to keep them to about
     /// [`BATCH`].
     pub fn forward_batch(&self, next: Option<Next>, parts: &mut [Part]) -> Option<Tensor> {
+        if let Some(writer) = &self.writer {
+            assert!(next.is_none(), "a pool has no state for this model");
+            return self.answer(writer, parts);
+        }
         let mut end = next.as_ref().map_or(0, |n| n.ids.len());
         let mut last: Vec<u32> = (0..end as u32).collect();
         let mut tokens = next.as_ref().map_or(Vec::new(), |n| n.tokens.to_vec());
@@ -2521,6 +2698,9 @@ impl Model {
 
     /// The same with keys and values stored as `cache`.
     pub(crate) fn logits_with(&self, tokens: &[u32], first: usize, count: usize, cache: Option<DType>) -> Tensor {
+        if let Err(why) = self.continues() {
+            panic!("{why}");
+        }
         if self.looped.is_some() || cache.is_some() {
             let wanted = Vec::from_iter(first as u32..(first + count) as u32);
             let own = &mut [(tokens.len(), &mut self.session(cache))];
@@ -2730,12 +2910,13 @@ impl Model {
             };
             let mut guest = guests.iter_mut();
             let own_shares = own.iter_mut().map(|(rows, s)| match guest.next() {
-                Some((cache, delta, mamba)) => Own { rows: *rows, cache, delta: Some(delta), mamba: Some(mamba) },
+                Some((cache, delta, mamba)) => Own { rows: *rows, cache, delta: Some(delta), mamba: Some(mamba), crossed: None },
                 None => Own {
                     rows: *rows,
                     cache: &mut s.caches[i],
                     delta: s.deltas.get_mut(i),
                     mamba: s.mambas.get_mut(i),
+                    crossed: s.crossed.get(i),
                 },
             });
             let mut shares = Shares { pool: pool.take_if(|_| aside.is_none()), own: own_shares.collect() };

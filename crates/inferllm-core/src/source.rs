@@ -52,7 +52,7 @@ impl Naming {
 
 /// An error if an adapter does not have the names of the files of the model.
 fn of_the_format(adapter: &Adapter, hugging_face: bool) -> Result<()> {
-    let gguf = |name: &String| name.starts_with("blk.") || [TABLE, HEAD].contains(&name.as_str());
+    let gguf = |name: &String| ["blk.", "enc.blk.", "dec.blk."].iter().any(|start| name.starts_with(start)) || [TABLE, HEAD, "token_types.weight"].contains(&name.as_str());
     match adapter.pairs.keys().chain(adapter.whole.keys()).any(|name| hugging_face == gguf(name)) {
         true => Err(bad(
             "a GGUF model needs an adapter in GGUF, and a directory of Hugging Face one of PEFT: \
@@ -84,6 +84,8 @@ pub struct Source {
     lend: bool,
     /// Whether a GPU keeps copies of experts of the CPU.
     copies: bool,
+    /// The matrices that Sentence Transformers keeps in files of their own, by their names in GGUF.
+    dense: Vec<(String, Tensor)>,
 }
 
 /// Whether a weight, without the number of its layer, is of one of the experts: all together, or one by one as in the first
@@ -117,6 +119,12 @@ pub fn hugging_face_name(arch: &str, gguf: &str) -> Option<String> {
         }
     }
     let (module, end) = gguf.rsplit_once('.')?;
+    for (theirs, ours, modules) in arch.sides {
+        if let Some((layer, module)) = module.strip_prefix(ours).and_then(|m| m.strip_prefix('.')?.split_once('.')) {
+            let (name, _) = modules.iter().find(|(_, ours)| *ours == module)?;
+            return layer.parse::<usize>().ok().map(|i| format!("{theirs}.{i}.{name}.{end}"));
+        }
+    }
     let Some(rest) = module.strip_prefix("blk.") else {
         let found = arch.outside.iter().find(|(_, ours)| *ours == module);
         return found.map(|(theirs, _)| format!("{theirs}.{end}"));
@@ -150,10 +158,22 @@ fn heads_of(metadata: &Metadata, arch: &Arch) -> usize {
     metadata.get(&format!("{}.attention.head_count", arch.name)).and_then(Value::as_u64).unwrap_or(0) as usize
 }
 
+/// Where [`Source::open_with`] tells [`names`] that the table of embeddings has the name of the part of T5 that reads.
+const TABLE_OF_READER: &str = "table_of_reader";
+
 /// From the names of Hugging Face to those of GGUF, and what GGUF stores in another way. If `tied`,
 /// the output matrix is left out. `heads` are those of the queries, and `config` is `config.json`.
 fn names(tied: bool, arch: &Arch, moe: bool, heads: usize, config: &Json) -> Result<Remap> {
-    let remap = names_after(Remap::new(), tied, arch, moe, config)?;
+    let mut remap = Remap::new();
+    // Layers that guess several tokens at once come after the others.
+    let (layers, more) = (config["num_hidden_layers"].as_u64().unwrap_or(0), config["num_nextn_predict_layers"].as_u64());
+    for i in layers..layers + more.unwrap_or(0).min(8) {
+        remap = remap.exclude(&format!("^model\\.layers\\.{i}\\."))?;
+    }
+    if config[TABLE_OF_READER] == true {
+        remap = remap.rename("^encoder\\.embed_tokens\\.", "shared.")?;
+    }
+    let remap = names_after(remap, tied, arch, moe, config)?;
     if !arch.by_head {
         return Ok(remap);
     }
@@ -234,6 +254,12 @@ fn names_after(mut remap: Remap, tied: bool, arch: &Arch, moe: bool, config: &Js
     for (theirs, ours) in arch.layer.iter().copied().flatten() {
         let from = format!("^{root}\\.layers\\.(\\d+)\\.{}\\.", escape(theirs));
         remap = remap.rename(&from, &format!("blk.$1.{ours}."))?;
+    }
+    for (theirs, ours, modules) in arch.sides {
+        for (module, name) in *modules {
+            let from = format!("^{}\\.(\\d+)\\.{}\\.", escape(theirs), escape(module));
+            remap = remap.rename(&from, &format!("{ours}.$1.{name}."))?;
+        }
     }
     for (theirs, ours) in arch.outside {
         remap = remap.rename(&format!("^{}\\.", escape(theirs)), &format!("{ours}."))?;
@@ -380,13 +406,17 @@ impl Source {
             };
             adapters.iter().map(one).collect()
         };
-        // PEFT changes only the table, and llama.cpp does not take it.
-        let shared = |weights: &Weights| match table && !weights.contains(HEAD) {
+        // PEFT changes only the table, and llama.cpp does not take it. Models that do not write have no such matrix.
+        let writes = |metadata: &Metadata| {
+            let causal = |arch: &str| metadata.get(&format!("{arch}.attention.causal")).and_then(Value::as_bool);
+            metadata.get("general.architecture").and_then(Value::as_str).and_then(causal) != Some(false)
+        };
+        let shared = |weights: &Weights, metadata: &Metadata| match table && !weights.contains(HEAD) && writes(metadata) {
             true => Err(bad("an adapter of the table of embeddings, which is also the output matrix, is not supported")),
             false => Ok(()),
         };
         if let Some(g) = weights.gguf() {
-            shared(&weights)?;
+            shared(&weights, &g.metadata)?;
             let mut metadata = g.metadata.clone();
             // llama.cpp's converter says that StableLM goes in parallel whenever `config.json` does not say it, and looks at
             // the second norm, which only those in series have.
@@ -405,6 +435,7 @@ impl Source {
                 experts: None,
                 lend: true,
                 copies: false,
+                dense: Vec::new(),
             });
         }
         let dir = if path.is_dir() {
@@ -414,20 +445,22 @@ impl Source {
         };
         let whole = read_json(&dir.join("config.json"))?;
         let part = whole["text_config"].is_object();
-        let config = config::complete(&config::text_config(whole));
+        let mut config = config::complete(&config::text_config(whole));
+        if let Some(name) = config["architectures"][0].as_str().filter(|name| name.ends_with("Model") && weights.contains("classifier.weight")) {
+            // The first rerankers of Jina do not say that they have it.
+            config["architectures"][0] = format!("{name}ForSequenceClassification").into();
+        }
+        // Files of T5 without the part that writes may have the table by its other name.
+        config[TABLE_OF_READER] = (weights.contains("encoder.embed_tokens.weight") && !weights.contains("shared.weight")).into();
         let mut metadata = config::model_metadata(&config)?;
         let arch = metadata["general.architecture"].as_str().and_then(arch::named).expect("it was translated");
         let moe = metadata.contains_key(&format!("{}.expert_count", arch.name));
         let heads = heads_of(&metadata, arch);
         // If an adapter changes one of the two, they are no longer the same.
         let tied = config["tie_word_embeddings"] == true && !table && !head && repeats_the_table(path, arch, &config)?;
-        // Layers that guess several tokens at once come after the others.
-        let (layers, more) = (config["num_hidden_layers"].as_u64().unwrap_or(0), config["num_nextn_predict_layers"].as_u64());
-        let weights = (layers..layers + more.unwrap_or(0).min(8))
-            .try_fold(weights, |w, i| w.remap(Remap::new().exclude(&format!("^model\\.layers\\.{i}\\."))?))?;
         let weights = weights.remap(names(tied, arch, moe, heads, &config)?)?;
         check(&weights, &config, arch.name)?;
-        shared(&weights)?;
+        shared(&weights, &metadata)?;
         let optional = |name: &str| {
             let path = dir.join(name);
             if path.is_file() {
@@ -441,7 +474,8 @@ impl Source {
             about["chat_template"] = template.into();
         }
         metadata.extend(vocabulary::tokenizer(dir, &about, &config)?);
-        metadata.extend(config::pooling(dir, arch)?);
+        let (pooling, dense) = config::modules(dir, arch)?;
+        metadata.extend(pooling);
         Ok(Source {
             weights,
             metadata,
@@ -454,6 +488,7 @@ impl Source {
             experts: None,
             lend: true,
             copies: false,
+            dense,
         })
     }
 
@@ -501,7 +536,7 @@ impl Source {
         if !setup.devices.is_split() && (self.experts.is_none() || config.moe.is_none()) {
             return Ok(self);
         }
-        if config.looped.is_some() {
+        if config.looped.is_some() || !config.within.is_empty() {
             return Err(bad(format!("{} cannot be shared out among devices: choose one", config.arch)));
         }
         let mut blocks = Blocks::new("blk.")
@@ -590,6 +625,7 @@ impl Source {
     pub fn load(&self) -> Result<Model> {
         let mut model = Model::whole(&self.weights, self.config()?)?;
         model.attach(&self.adapters);
+        model.add_dense(&self.dense);
         if let Some(memory) = Device::cpu().free_memory() {
             let room = (memory.free as usize).saturating_sub(self.state + WORK);
             let gib = |bytes: usize| bytes as f64 / (1u64 << 30) as f64;
@@ -652,7 +688,7 @@ impl Source {
                 .map("\\.attn_k\\.", move |t| interleave(t, kv_heads))?;
         }
         let weights = self.weights.to(&Device::cpu()).remap(remap)?;
-        let mut tensors = BTreeMap::new();
+        let mut tensors: BTreeMap<String, Tensor> = self.dense.into_iter().collect();
         for name in weights.names() {
             let Weight::Tensor(t) = weights.weight(name)? else {
                 let storage = weights.info(name).and_then(|i| i.loads);
