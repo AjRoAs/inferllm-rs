@@ -455,7 +455,8 @@ impl Source {
 
     /// Keeps the CPU computing its layers with long inputs too. Otherwise, with layers on a GPU and on the CPU, as in
     /// `cuda:0+cpu`, the GPU also computes those of the CPU when it reads 32 tokens or more: their weights go there
-    /// one after another, from the memory or the file, if there is room for three.
+    /// one after another, from the memory or the file, if there is room for three. Experts go one by one, if they get
+    /// as many tokens.
     pub fn keep_layers(&mut self) {
         self.lend = false;
     }

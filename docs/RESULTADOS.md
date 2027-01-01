@@ -532,7 +532,21 @@ Tokens por segundo al escribir. El texto es el mismo que con memoria de sobra. C
 - **Dos fallos corregidos:** los GGUF `qwen2moe` y `qwen3moe` se rechazaban. Y si el archivo no decía si los pesos de los expertos elegidos suman 1, se escalaban siempre; Qwen2-MoE no lo hace.
 - **Velocidad:** las salidas de los expertos se juntan de una vez. Con 64 expertos del tamaño de los de Qwen3-30B-A3B en `Q8_0`, 2 capas y 512 tokens de prompt, de 2109 y 2329 tokens/s a 2662 y 2575 (dos pasadas alternas). Al generar de uno en uno no cambia: la diferencia es menor que el ruido.
 
-Sin probar: GPU y modelos reales.
+### Expertos en el tipo del archivo
+
+1 de enero de 2027, el mismo procesador de 4 hilos. Qwen3-0.6B-MoE `Q4_K_M` (32 expertos, 392 MiB), prompt de 370 tokens y 48 generados, dos rondas alternadas.
+
+| | Carga | Memoria propia | Prompt, tokens/s | Generar, tokens/s |
+|---|---:|---:|---:|---:|
+| Antes | 12,4 s | 1.675 MiB | 178 | 13,6 |
+| Ahora | 0,0 s | 670 MiB | 162 | 24,2 |
+| llama.cpp | | | 227 | 54,9 |
+
+- **El fallo:** los GGUF con los expertos de una capa en un solo tensor, que son los habituales, los abrían a `f32` al cargar. Ya no estaban en el archivo, así que tampoco se podían leer del disco.
+- **Perplejidad** con 12 trozos: 44,06 antes y 43,90 ahora, con un error de 2,7.
+- **llama.cpp sigue por delante** en este modelo, 2,3 veces al generar. Sin investigar.
+
+Sin probar: una GPU real. Con Vulkan por software y los expertos en la CPU, el texto es el mismo con `--no-op-offload` y sin ella.
 
 ## Un archivo por arquitectura
 

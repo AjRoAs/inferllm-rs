@@ -415,6 +415,11 @@ impl Linear {
         })
     }
 
+    fn to_device(&self, device: &Device) -> Linear {
+        let bias = self.bias.as_ref().map(|b| b.to_device(device));
+        Linear { name: self.name.clone(), weight: self.weight.to_device(device), bias }
+    }
+
     pub fn forward(&self, x: &Tensor) -> Tensor {
         seen(&self.name, x);
         self.biased(self.weight.product(x))
@@ -462,6 +467,8 @@ pub(crate) struct MoeLayer {
     pub shared: Option<([Linear; 3], Option<Linear>)>,
     pub top_k: usize,
     pub normalize: bool,
+    /// Whether the device of the rest of the layer computes the experts that get many tokens: see [`Model::lend`].
+    pub lend: bool,
 }
 
 impl MoeLayer {
@@ -473,17 +480,19 @@ impl MoeLayer {
             weight: Weight::Tensor(t),
             bias: None,
         };
+        // As it is stored, and in the file if it is mapped: opened in F32, experts of 4 bits would take 7 times more.
+        let part = |t: &Tensor, e: usize| t.narrow_stored(e, 1).squeeze(&[0]);
         let experts = if w.contains(&p("ffn_gate_up_exps.weight")) {
             let gu = w.tensor(&p("ffn_gate_up_exps.weight"))?;
             let dn = w.tensor(&p("ffn_down_exps.weight"))?;
             let inter = gu.shape()[1] / 2;
             (0..c.experts)
                 .map(|e| {
-                    let ge = gu.index_axis(0, e as isize);
+                    let ge = part(&gu, e);
                     [
-                        mk(p(&format!("ffn_gate.{e}.weight")), ge.narrow(0, 0, inter)),
-                        mk(p(&format!("ffn_up.{e}.weight")), ge.narrow(0, inter, inter)),
-                        mk(p(&format!("ffn_down.{e}.weight")), dn.index_axis(0, e as isize)),
+                        mk(p(&format!("ffn_gate.{e}.weight")), ge.narrow_stored(0, inter)),
+                        mk(p(&format!("ffn_up.{e}.weight")), ge.narrow_stored(inter, inter)),
+                        mk(p(&format!("ffn_down.{e}.weight")), part(&dn, e)),
                     ]
                 })
                 .collect()
@@ -494,9 +503,9 @@ impl MoeLayer {
             (0..c.experts)
                 .map(|e| {
                     [
-                        mk(p(&format!("ffn_gate.{e}.weight")), g.index_axis(0, e as isize)),
-                        mk(p(&format!("ffn_up.{e}.weight")), u.index_axis(0, e as isize)),
-                        mk(p(&format!("ffn_down.{e}.weight")), d.index_axis(0, e as isize)),
+                        mk(p(&format!("ffn_gate.{e}.weight")), part(&g, e)),
+                        mk(p(&format!("ffn_up.{e}.weight")), part(&u, e)),
+                        mk(p(&format!("ffn_down.{e}.weight")), part(&d, e)),
                     ]
                 })
                 .collect()
@@ -539,6 +548,7 @@ impl MoeLayer {
             shared,
             top_k: c.top_k,
             normalize: c.normalize,
+            lend: false,
         })
     }
 
@@ -565,31 +575,50 @@ impl MoeLayer {
         let k = self.top_k;
         // The experts can be on the CPU, with the rest of the layer on a GPU: what goes there and back is one row per token.
         let (from, there) = (h.device(), self.experts[0][0].weight.device());
-        let (moved, shares) = match there != from {
-            true => (h.to_dtype(DType::F32).to_device(there), routing.weights.to_device(there)),
-            false => (h.clone(), routing.weights),
-        };
         let mut buckets: Vec<(Vec<u32>, Vec<u32>)> = vec![(Vec::new(), Vec::new()); self.experts.len()];
         for (slot, &expert) in assigned.iter().enumerate() {
             buckets[expert as usize].0.push((slot / k) as u32);
             buckets[expert as usize].1.push(slot as u32);
         }
+        // What the experts of some buckets add, computed on `device`.
         // As `forja::nn::Moe`: all are gathered and put back at once, because adding those of each expert copies the output.
-        let gathered: Vec<u32> = buckets.iter().flat_map(|b| b.0.iter().copied()).collect();
-        let gathered = moved.select(&gathered);
-        let (mut at, mut parts, mut back) = (0, Vec::new(), vec![0; tokens * k]);
-        for (expert, (toks, slots)) in self.experts.iter().zip(&buckets) {
-            if toks.is_empty() {
-                continue;
+        let run = |device: &Device, h: &Tensor, shares: &Tensor, mine: &dyn Fn(usize) -> bool| {
+            let mine = || self.experts.iter().zip(&buckets).filter(|(_, b)| !b.0.is_empty() && mine(b.0.len()));
+            let gathered: Vec<u32> = mine().flat_map(|(_, b)| b.0.iter().copied()).collect();
+            let count = gathered.len();
+            let (mut at, mut parts, mut back) = (0, Vec::new(), vec![count as u32; tokens * k]);
+            let gathered = h.select(&gathered);
+            for (expert, (toks, slots)) in mine() {
+                let x = gathered.narrow(0, at, toks.len());
+                let y = match expert[0].weight.device() == device {
+                    true => MoeLayer::run_expert(expert, &x, gelu),
+                    false => MoeLayer::run_expert(&expert.each_ref().map(|l| l.to_device(device)), &x, gelu),
+                };
+                parts.push(y.to_dtype(DType::F32));
+                slots.iter().zip(at..).for_each(|(&slot, i)| back[slot as usize] = i as u32);
+                at += toks.len();
             }
-            let x = gathered.narrow(0, at, toks.len());
-            parts.push(MoeLayer::run_expert(expert, &x, gelu).to_dtype(DType::F32));
-            slots.iter().zip(at..).for_each(|(&slot, i)| back[slot as usize] = i as u32);
-            at += toks.len();
-        }
-        let parts = Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0);
-        let each = parts.index_select(0, &back).reshape(&[tokens, k, embd]);
-        let mut out = (&each * &shares.unsqueeze(-1)).sum_axis(1).reshape(&[tokens, embd]).to_device(from);
+            if count < tokens * k {
+                // For the slots of the experts that are not here.
+                parts.push(Tensor::zeros(&[1, embd], device));
+            }
+            let parts = Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0);
+            let each = parts.index_select(0, &back).reshape(&[tokens, k, embd]);
+            (&each * &shares.unsqueeze(-1)).sum_axis(1).reshape(&[tokens, embd])
+        };
+        let many = |tokens: usize| self.lend && tokens >= LENT;
+        let counts = || buckets.iter().map(|b| b.0.len()).filter(|&n| n > 0);
+        // What the host needs goes first: reading it later would wait for the experts at work on the GPU.
+        let moved = counts().any(|n| !many(n)).then(|| match there != from {
+            true => (h.to_dtype(DType::F32).to_device(there), routing.weights.to_device(there)),
+            false => (h.clone(), routing.weights.clone()),
+        });
+        let lent = counts().any(many).then(|| run(from, h, &routing.weights, &many));
+        let own = moved.map(|(h, shares)| run(there, &h, &shares, &|n| !many(n)).to_device(from));
+        let mut out = match (lent, own) {
+            (Some(a), Some(b)) => &a + &b,
+            (a, b) => a.or(b).expect("every token has an expert"),
+        };
         if let Some((shared, sgate)) = &self.shared {
             let mut s = MoeLayer::run_expert(shared, h, gelu).to_dtype(DType::F32);
             if let Some(sg) = sgate {
@@ -736,18 +765,32 @@ impl Layer {
     }
     /// Whether [`Layer::lent`] knows all that it has.
     fn lendable(&self) -> bool {
-        matches!((&self.mixer, &self.feed), (Mixer::Attention(_), Feed::Dense { .. }))
+        matches!((&self.mixer, &self.feed), (Mixer::Attention(_), Feed::Dense { .. } | Feed::Moe(_)))
     }
-    /// Of its matrices.
-    fn bytes(&self) -> usize {
-        self.linears().iter().map(|l| l.weight.bytes()).sum()
+    /// Its experts, if they are on the CPU.
+    fn apart(&self) -> &[[Linear; 3]] {
+        match &self.feed {
+            Feed::Moe(m) if *m.experts[0][0].weight.device() == Device::cpu() => &m.experts,
+            _ => &[],
+        }
     }
-    /// A copy on another device.
+    /// The most that lending it takes at once: its matrices, or one of its experts.
+    fn lent_bytes(&self) -> usize {
+        let bytes = |all: &[&Linear]| all.iter().map(|l| l.weight.bytes()).sum::<usize>();
+        let experts = self.apart().iter().map(|e| bytes(&e.each_ref()));
+        let all = if *self.device() == Device::cpu() && self.lendable() { bytes(&self.linears()) } else { 0 };
+        all.saturating_sub(experts.clone().sum()).max(experts.max().unwrap_or(0))
+    }
+    /// A copy on another device, except for the experts, which go there when they are used.
     fn lent(&self, device: &Device) -> Layer {
         let mut all = self.clone();
-        for l in all.linears_mut() {
-            l.weight = l.weight.to_device(device);
-            l.bias = l.bias.as_ref().map(|b| b.to_device(device));
+        let experts = match &mut all.feed {
+            Feed::Moe(m) => std::mem::take(&mut m.experts),
+            _ => Vec::new(),
+        };
+        all.linears_mut().into_iter().for_each(|l| *l = l.to_device(device));
+        if let Feed::Moe(m) = &mut all.feed {
+            m.experts = experts;
         }
         let Mixer::Attention(a) = &mut all.mixer else { unreachable!("only layers of attention are lent") };
         let norms = [&mut a.q_norm, &mut a.k_norm, &mut all.attn_post_norm, &mut all.ffn_norm, &mut all.ffn_post_norm];
@@ -1491,17 +1534,31 @@ impl Model {
     /// if its driver does not tell. Says whether there was any layer to lend and the room was enough, or `None` if
     /// there was nothing to do.
     ///
-    /// shortcut: layers of experts, of linear attention and of Mamba are not lent. They need their own copies and states there.
+    /// Experts on the CPU go one by one, and only those that get so many tokens: the CPU computes the others meanwhile.
+    ///
+    /// shortcut: layers of linear attention and of Mamba are not lent. They need copies of their states there.
     pub(crate) fn lend(&mut self, room: impl Fn(&Device, usize) -> Option<usize>) -> Option<bool> {
-        let (host, others): (Vec<&Layer>, Vec<&Layer>) = self.layers.iter().partition(|l| *l.device() == Device::cpu());
-        let largest = host.iter().filter(|l| l.lendable()).map(|l| l.bytes()).max()?;
-        let mut gpus = others.iter().map(|l| l.device()).chain([self.norm.device()]).filter(|d| **d != Device::cpu());
-        let gpu = gpus.next()?.clone();
-        let there = others.iter().filter(|l| *l.device() == gpu).count();
+        let largest = self.layers.iter().map(Layer::lent_bytes).max().filter(|&most| most > 0)?;
+        let on = |gpu: &Device| self.layers.iter().filter(|l| l.device() == gpu).count();
+        let devices = self.layers.iter().map(Layer::device).chain([self.norm.device()]);
+        let gpus: Vec<&Device> = devices.filter(|d| **d != Device::cpu()).collect();
+        let gpu = (*gpus.first()?).clone();
         // The one that computes, the one on its way and the one that ends.
-        let fits = room(&gpu, there).is_none_or(|room| room >= 3 * largest);
-        self.lender = fits.then_some(gpu);
+        let fits = gpus.iter().all(|gpu| room(gpu, on(gpu)).is_none_or(|room| room >= 3 * largest));
+        if fits {
+            self.lend_to(gpu);
+        }
         Some(fits)
+    }
+
+    fn lend_to(&mut self, gpu: Device) {
+        self.lender = Some(gpu);
+        for l in &mut self.layers {
+            let apart = !l.apart().is_empty();
+            if let Feed::Moe(m) = &mut l.feed {
+                m.lend = apart;
+            }
+        }
     }
 
     /// Notes which adapters the weights came with, in the order they were added.
@@ -1899,6 +1956,40 @@ mod tests {
         all.map(|(from, to, len)| Piece { from, to, len }).to_vec()
     }
 
+    /// The experts of a file, which has those of a layer in one tensor, stay in its type and in the file.
+    #[test]
+    fn experts_keep_their_type() {
+        use super::{MoeConfig, MoeLayer, Reader};
+        use forja::{DType, Device, Rng, Tensor};
+        let (cpu, mut rng) = (Device::cpu(), Rng::new(3));
+        let (up, down) = ([5, 32, 64], [5, 64, 32]);
+        let names = [("gate_exps", up), ("up_exps", up), ("down_exps", down)];
+        let all = names.map(|(n, shape)| {
+            let t = Tensor::randn(&shape, &mut rng, &cpu).to_dtype(DType::Q8_0);
+            (format!("blk.0.ffn_{n}.weight"), t)
+        });
+        // Those that keep two matrices in one, too.
+        let both = [("blk.1.ffn_gate_up_exps.weight", [5, 64, 64]), ("blk.1.ffn_down_exps.weight", down)];
+        let both = both.map(|(n, shape)| (n.to_string(), Tensor::randn(&shape, &mut rng, &cpu).to_dtype(DType::Q8_0)));
+        let gates = [0, 1].map(|i| (format!("blk.{i}.ffn_gate_inp.weight"), Tensor::randn(&[5, 64], &mut rng, &cpu)));
+        let file = std::env::temp_dir().join(format!("inferllm-experts-{}.gguf", std::process::id()));
+        let tensors = all.iter().chain(&both).chain(&gates).cloned().collect();
+        forja::io::gguf::save(&file, &Default::default(), &tensors).unwrap();
+        let weights = forja::io::Weights::open(&file).unwrap();
+        let load = |i| MoeLayer::load(&Reader::new(&weights), i, MoeConfig { experts: 5, top_k: 2, normalize: true }).unwrap();
+        let halves = [0, 32].map(|at| (String::new(), both[0].1.to_dtype(DType::F32).narrow(1, at, 32)));
+        for (i, want) in [&all, &[halves[0].clone(), halves[1].clone(), both[1].clone()]].into_iter().enumerate() {
+            for (e, expert) in load(i).experts.iter().enumerate() {
+                for (l, (_, want)) in expert.iter().zip(want) {
+                    let forja::io::Weight::Tensor(t) = &l.weight else { panic!("a tensor") };
+                    assert_eq!((t.dtype(), t.is_mapped()), (DType::Q8_0, weights.is_mapped()), "{}", l.name);
+                    assert_eq!(t.to_vec(), want.index_axis(0, e as isize).to_vec(), "{}", l.name);
+                }
+            }
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
+
     /// Layers that are on the CPU and computed on the device of the tests give what they give on the CPU, and leave their
     /// keys and values there, whatever comes before and after and with several texts at once.
     #[test]
@@ -1908,19 +1999,22 @@ mod tests {
         let device = Device::open(&id).unwrap();
         // Of sums of up to 256 products in F32, a few of them one after another.
         let sums = if device == Device::cpu() { 0.0 } else { 2e-5 };
-        for name in ["llama", "qwen2", "qwen3", "gemma2", "gemma3", "mistral3", "qwen3moe", "qwen35"] {
+        for name in ["llama", "qwen2", "qwen3", "gemma2", "gemma3", "mistral3", "qwen2moe", "qwen3moe", "mixtral", "qwen35"] {
             let dir = format!("{}/../../tests/data/small-{name}", env!("CARGO_MANIFEST_DIR"));
             let file = std::path::Path::new(&dir).join("model.gguf");
             let setup = forja::Setup::from_args(&mut vec!["--device=cpu".to_string()]).unwrap();
-            let mut model = Source::open(if file.is_file() { file } else { dir.into() }, &setup).unwrap().load().unwrap();
+            let source = Source::open(if file.is_file() { file } else { dir.into() }, &setup).unwrap();
+            let (model, mut lending) = (source.load().unwrap(), source.load().unwrap());
             assert!(model.lender.is_none());
-            let text: Vec<u32> = (0..150).map(|t| ((t * t * 7 + t) % model.vocabulary()) as u32).collect();
+            lending.lend_to(device.clone());
+            // Experts on two sides are added in another order.
+            let sums = if model.config.moe.is_some() { 2e-5 } else { sums };
+            let text: Vec<u32> = (0..210).map(|t| ((t * t * 7 + t) % model.vocabulary()) as u32).collect();
             for cache in [None, Some(forja::DType::F16)] {
-                let mut run = |lender: Option<Device>| {
-                    model.lender = lender;
+                let run = |model: &super::Model| {
                     let mut sessions = [model.session(cache), model.session(cache)];
                     let mut out = Vec::new();
-                    for (one, two) in [(3, 2), (LENT, 1), (1, 1), (40, 20), (2, 0)] {
+                    for (one, two) in [(3, 2), (LENT, 1), (1, 1), (100, 20), (60, 3), (2, 0)] {
                         let at = sessions.each_ref().map(|s| s.len());
                         let [a, b] = &mut sessions;
                         let mut parts = vec![Part { tokens: &text[at[0]..at[0] + one], session: a, logits: 1 }];
@@ -1936,7 +2030,7 @@ mod tests {
                     }
                     out
                 };
-                let (want, got) = (run(None), run(Some(device.clone())));
+                let (want, got) = (run(&model), run(&lending));
                 // Next to a half, the smallest difference rounds to the next F16.
                 let most = if cache.is_some() && sums > 0.0 { sums + 2f32.powi(-10) } else { sums };
                 assert_eq!(want.len(), got.len());
