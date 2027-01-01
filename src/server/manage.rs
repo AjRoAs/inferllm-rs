@@ -162,6 +162,9 @@ impl Options {
         if let Some(layers) = self.experts {
             source.experts_on_cpu(layers);
         }
+        if self.keep_layers {
+            source.keep_layers();
+        }
         let (tokenizer, whole) = (source.tokenizer()?, source.config()?.context);
         let template = match &wish.template {
             Some(text) => Some(source.template_of(text)?),

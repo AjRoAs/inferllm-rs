@@ -52,6 +52,7 @@ const OPTIONS: &[Opt] = &[
     with(&["-ngl", "--gpu-layers", "--n-gpu-layers"], ALL),
     flag(&["--cpu-moe", "-cmoe"], RUN),
     with(&["--n-cpu-moe", "-ncmoe"], RUN),
+    flag(&["--no-op-offload"], RUN),
     with(&["--dtype"], ALL),
     with(&["--quant"], ALL),
     with(&["--imatrix"], ALL),
@@ -170,6 +171,7 @@ const IDLE: &[Opt] = &[
     flag(&["--jinja"], ALL),
     flag(&["--mmap"], ALL),
     flag(&["--no-mmap"], ALL),
+    flag(&["--op-offload"], RUN),
     flag(&["--mlock"], ALL),
     flag(&["--warmup"], ALL),
     flag(&["--no-warmup"], ALL),
@@ -634,6 +636,7 @@ mod tests {
         for (line, want) in [("generate", None), ("serve -cmoe", Some(usize::MAX)), ("cli --n-cpu-moe 7", Some(7))] {
             assert_eq!(args(line).unwrap().experts().unwrap(), want, "{line}");
         }
+        assert!(args("serve --no-op-offload").unwrap().has("--no-op-offload") && args("serve --op-offload").is_ok());
         let cache = |line: &str| args(line).unwrap().cache().map(str::to_string).ok();
         assert_eq!(cache("generate").as_deref(), Some("f32"));
         assert_eq!(cache("generate -ctk f16 -ctv f16").as_deref(), Some("f16"));

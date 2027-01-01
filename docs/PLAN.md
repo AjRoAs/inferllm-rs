@@ -168,7 +168,7 @@ Las imágenes y el audio son entrada no fiable: límite de bytes, de píxeles y 
 |---|---|---|
 | Expertos en la GPU sin leer los índices en la CPU | llama.cpp, vLLM | En forja. Primero medir: hoy se calculan de uno en uno |
 | Expertos en RAM y el resto en la GPU | llama.cpp, Strata, inferrax | Hecho: los justos para que quepa lo demás, o `--n-cpu-moe`. Falta medirlo en una GPU, y tener en ella los más usados |
-| Capas densas en SSD | llama.cpp (por el mapeo) | Hecho en CPU (`forja::io::Pager`). Falta leer del SSD a la GPU |
+| Capas densas en SSD | llama.cpp (por el mapeo) | Hecho en CPU (`forja::io::Pager`), y con `cuda:0+cpu` van del SSD a la GPU al leer prompts. Falta medirlo en una GPU, y las capas de expertos, Mamba y atención lineal. Al escribir, token a token, las calcula la CPU: el PCIe suele ir más lento que la RAM |
 | Expertos en SSD | Strata, inferrax | Después del anterior |
 | Caché KV en 8 y 4 bits | llama.cpp, vLLM | 8 bits hecho (`--cache q8_0`), con kernels de CPU y GPU. Falta probarlo y medirlo en una GPU real. En 4 bits las claves [rompen Qwen3](RESULTADOS.md#caché-en-4-bits-descartada); solo valdría para los valores, con un 24 % menos de memoria |
 | Descargar la caché KV a RAM y disco | Strata, vLLM | Las conversaciones que nadie usa ya van a los dos (`--cache-ram`, `--cache-disk`); falta la de un texto que se está escribiendo |

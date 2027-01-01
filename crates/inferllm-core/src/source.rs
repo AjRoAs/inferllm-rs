@@ -51,6 +51,8 @@ pub struct Source {
     state: usize,
     /// In how many layers, the first ones, the experts are on the CPU. `None` for as few as possible.
     experts: Option<usize>,
+    /// Whether a GPU computes the layers of the CPU for long inputs.
+    lend: bool,
 }
 
 /// Whether a weight, without the number of its layer, is of one of the experts: all together, or one by one as in the first
@@ -334,6 +336,7 @@ impl Source {
                 adapters: attached(&Remap::new()),
                 state: 0,
                 experts: None,
+                lend: true,
             });
         }
         let dir = if path.is_dir() {
@@ -374,6 +377,7 @@ impl Source {
             adapters: attached(&names(tied, arch, moe)?),
             state: 0,
             experts: None,
+            lend: true,
         })
     }
 
@@ -449,6 +453,13 @@ impl Source {
         self.experts = Some(layers);
     }
 
+    /// Keeps the CPU computing its layers with long inputs too. Otherwise, with layers on a GPU and on the CPU, as in
+    /// `cuda:0+cpu`, the GPU also computes those of the CPU when it reads 32 tokens or more: their weights go there
+    /// one after another, from the memory or the file, if there is room for three.
+    pub fn keep_layers(&mut self) {
+        self.lend = false;
+    }
+
     /// Changes how many times the middle of the model runs for each token, if it is one that does.
     pub fn set_loops(&mut self, loops: usize) -> Result<()> {
         let config = self.config()?;
@@ -482,6 +493,16 @@ impl Source {
                     "the memory does not hold the model: {layers} of its layers, {:.1} GiB, are read from the file in every step",
                     gib(bytes)
                 );
+            }
+        }
+        if self.lend {
+            let layers = model.config.layers;
+            let room = |gpu: &Device, there: usize| {
+                let free = gpu.free_memory()?.free as usize;
+                Some(free.saturating_sub(self.state / layers * there + WORK))
+            };
+            if model.lend(room) == Some(false) {
+                eprintln!("the GPU has no room to read long texts for the layers of the CPU, which will do it itself");
             }
         }
         Ok(model)

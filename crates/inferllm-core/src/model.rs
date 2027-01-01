@@ -734,6 +734,26 @@ impl Layer {
     pub fn device(&self) -> &Device {
         self.attn_norm.device()
     }
+    /// Whether [`Layer::lent`] knows all that it has.
+    fn lendable(&self) -> bool {
+        matches!((&self.mixer, &self.feed), (Mixer::Attention(_), Feed::Dense { .. }))
+    }
+    /// Of its matrices.
+    fn bytes(&self) -> usize {
+        self.linears().iter().map(|l| l.weight.bytes()).sum()
+    }
+    /// A copy on another device.
+    fn lent(&self, device: &Device) -> Layer {
+        let mut all = self.clone();
+        for l in all.linears_mut() {
+            l.weight = l.weight.to_device(device);
+            l.bias = l.bias.as_ref().map(|b| b.to_device(device));
+        }
+        let Mixer::Attention(a) = &mut all.mixer else { unreachable!("only layers of attention are lent") };
+        let norms = [&mut a.q_norm, &mut a.k_norm, &mut all.attn_post_norm, &mut all.ffn_norm, &mut all.ffn_post_norm];
+        norms.into_iter().flatten().chain([&mut all.attn_norm]).for_each(|t| *t = t.to_device(device));
+        all
+    }
     pub fn linears(&self) -> Vec<&Linear> {
         let mut all = match &self.mixer {
             Mixer::Attention(a) => vec![&a.q, &a.k, &a.v, &a.out],
@@ -804,7 +824,12 @@ pub struct Model {
     adapters: Vec<Attached>,
     /// With layers on the CPU that do not fit in memory.
     pager: Option<Arc<Pager>>,
+    /// The GPU that computes the layers of the CPU for long inputs: see [`Model::lend`].
+    lender: Option<Device>,
 }
+
+/// The tokens from which a GPU computes a layer of the CPU, as in llama.cpp: the weights go there once for all of them.
+const LENT: usize = 32;
 
 /// A LoRA adapter that a model was loaded with.
 #[derive(Clone, Debug, Default)]
@@ -1433,6 +1458,7 @@ impl Model {
             config,
             adapters: Vec::new(),
             pager: None,
+            lender: None,
         })
     }
 
@@ -1458,6 +1484,24 @@ impl Model {
         let output = stored(&self.output).filter(|t| t.is_mapped()).map_or(0, |t| t.dtype().bytes(t.len()));
         self.pager = Pager::new(&blocks, room.saturating_sub(output)).map(Arc::new);
         self.pager.as_ref().map(|p| (p.blocks(), p.bytes()))
+    }
+
+    /// Has the GPU of other layers compute those of the CPU for inputs of [`LENT`] tokens or more, one after another: the
+    /// weights stay where they are and are copied for that while. `room` says the bytes that a GPU has for it, `None`
+    /// if its driver does not tell. Says whether there was any layer to lend and the room was enough, or `None` if
+    /// there was nothing to do.
+    ///
+    /// shortcut: layers of experts, of linear attention and of Mamba are not lent. They need their own copies and states there.
+    pub(crate) fn lend(&mut self, room: impl Fn(&Device, usize) -> Option<usize>) -> Option<bool> {
+        let (host, others): (Vec<&Layer>, Vec<&Layer>) = self.layers.iter().partition(|l| *l.device() == Device::cpu());
+        let largest = host.iter().filter(|l| l.lendable()).map(|l| l.bytes()).max()?;
+        let mut gpus = others.iter().map(|l| l.device()).chain([self.norm.device()]).filter(|d| **d != Device::cpu());
+        let gpu = gpus.next()?.clone();
+        let there = others.iter().filter(|l| *l.device() == gpu).count();
+        // The one that computes, the one on its way and the one that ends.
+        let fits = room(&gpu, there).is_none_or(|room| room >= 3 * largest);
+        self.lender = fits.then_some(gpu);
+        Some(fits)
     }
 
     /// Notes which adapters the weights came with, in the order they were added.
@@ -1521,6 +1565,7 @@ impl Model {
             looped: None,
             adapters: Vec::new(),
             pager: self.pager.clone(),
+            lender: self.lender.clone(),
         })
     }
 
@@ -1779,7 +1824,22 @@ impl Model {
         let text = positions.iter().zip(first..).all(|(p, i)| *p == [i; 3]);
         let stretched = self.config.dynamic.is_some() && lengths.iter().any(|l| l.1 > self.config.context);
         let mut places = None;
+        // shortcut: not with a pool, whose texts write a token each. A prompt read in the same step stays on the CPU too.
+        let lender = self.lender.as_ref().filter(|_| pool.is_none() && x.shape()[0] >= LENT);
+        // The new keys and values of the last layer that was lent. They come back once the next one is at work, so
+        // that the GPU does not wait.
+        let mut owed: Option<(usize, Vec<KvCache>)> = None;
+        let settle = |owed: Option<(usize, Vec<KvCache>)>, own: &mut [(usize, &mut Session)]| {
+            let Some((i, new)) = owed else { return };
+            for ((_, s), new) in own.iter_mut().zip(new) {
+                let (k, v) = new.to_device(&Device::cpu()).get().expect("new positions");
+                s.caches[i].append(&k, &v);
+            }
+        };
         for (i, layer) in self.layers.iter().enumerate() {
+            let lender = lender.filter(|_| *layer.device() == Device::cpu() && layer.lendable());
+            let lent = lender.map(|gpu| layer.lent(gpu));
+            let layer = lent.as_ref().unwrap_or(layer);
             let device = layer.device();
             if let Some(pager) = &self.pager {
                 pager.enter(i);
@@ -1796,22 +1856,35 @@ impl Model {
                 });
             }
             let pool = pool.as_mut().map(|(pool, step)| (&mut **pool, step, i));
+            let mut guests: Vec<KvCache> = match lender {
+                Some(gpu) => own.iter().map(|(_, s)| s.caches[i].to_device(gpu)).collect(),
+                None => Vec::new(),
+            };
+            let mut guest = guests.iter_mut();
             let own_shares = own.iter_mut().map(|(rows, s)| Own {
                 rows: *rows,
-                cache: &mut s.caches[i],
+                cache: guest.next().unwrap_or(&mut s.caches[i]),
                 delta: s.deltas.get_mut(i),
                 mamba: s.mambas.get_mut(i),
             });
             let mut shares = Shares { pool, own: own_shares.collect() };
             let places = places.as_ref().expect("just made");
-            if i + 1 == self.layers.len() {
-                let y = self.config.step_for(layer, &x, places, &mut shares, wanted);
+            let last = i + 1 == self.layers.len();
+            let y = match last {
+                true => self.config.step_for(layer, &x, places, &mut shares, wanted),
+                false => Some(self.config.step(layer, &x, places, &mut shares)),
+            };
+            drop(shares);
+            let new = own.iter().zip(&guests).map(|((rows, _), c)| c.narrow(c.len() - rows, *rows)).collect();
+            settle(owed.replace((i, new)).filter(|(_, new)| !new.is_empty()), own);
+            if last {
+                settle(owed.filter(|(_, new)| !new.is_empty()), own);
                 for (rows, s) in own.iter_mut() {
                     s.pos += *rows;
                 }
                 return y;
             }
-            x = self.config.step(layer, &x, places, &mut shares);
+            x = y.expect("all the rows");
         }
         unreachable!("a model has layers")
     }
@@ -1824,6 +1897,56 @@ mod tests {
 
     fn pieces(all: [(usize, usize, usize); 3]) -> Vec<Piece> {
         all.map(|(from, to, len)| Piece { from, to, len }).to_vec()
+    }
+
+    /// Layers that are on the CPU and computed on the device of the tests give what they give on the CPU, and leave their
+    /// keys and values there, whatever comes before and after and with several texts at once.
+    #[test]
+    fn lent_layers_compute_the_same() {
+        use super::{Device, LENT, Part};
+        let id = std::env::var("FORJA_TEST_DEVICE").unwrap_or_else(|_| "cpu".into());
+        let device = Device::open(&id).unwrap();
+        // Of sums of up to 256 products in F32, a few of them one after another.
+        let sums = if device == Device::cpu() { 0.0 } else { 2e-5 };
+        for name in ["llama", "qwen2", "qwen3", "gemma2", "gemma3", "mistral3", "qwen3moe", "qwen35"] {
+            let dir = format!("{}/../../tests/data/small-{name}", env!("CARGO_MANIFEST_DIR"));
+            let file = std::path::Path::new(&dir).join("model.gguf");
+            let setup = forja::Setup::from_args(&mut vec!["--device=cpu".to_string()]).unwrap();
+            let mut model = Source::open(if file.is_file() { file } else { dir.into() }, &setup).unwrap().load().unwrap();
+            assert!(model.lender.is_none());
+            let text: Vec<u32> = (0..150).map(|t| ((t * t * 7 + t) % model.vocabulary()) as u32).collect();
+            for cache in [None, Some(forja::DType::F16)] {
+                let mut run = |lender: Option<Device>| {
+                    model.lender = lender;
+                    let mut sessions = [model.session(cache), model.session(cache)];
+                    let mut out = Vec::new();
+                    for (one, two) in [(3, 2), (LENT, 1), (1, 1), (40, 20), (2, 0)] {
+                        let at = sessions.each_ref().map(|s| s.len());
+                        let [a, b] = &mut sessions;
+                        let mut parts = vec![Part { tokens: &text[at[0]..at[0] + one], session: a, logits: 1 }];
+                        if two > 0 {
+                            parts.push(Part { tokens: &text[at[1] + 9..at[1] + 9 + two], session: b, logits: two.min(2) });
+                        }
+                        out.push(forja::no_grad(|| model.forward_batch(None, &mut parts)).unwrap().to_vec());
+                    }
+                    for c in sessions.iter().flat_map(|s| &s.caches) {
+                        let Some((k, v)) = c.get() else { continue };
+                        assert!(*k.device() == Device::cpu() && *v.device() == Device::cpu());
+                        out.extend([k.to_vec(), v.to_vec()]);
+                    }
+                    out
+                };
+                let (want, got) = (run(None), run(Some(device.clone())));
+                // Next to a half, the smallest difference rounds to the next F16.
+                let most = if cache.is_some() && sums > 0.0 { sums + 2f32.powi(-10) } else { sums };
+                assert_eq!(want.len(), got.len());
+                for (i, (want, got)) in want.iter().zip(&got).enumerate() {
+                    let top = want.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                    let e = want.iter().zip(got).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                    assert!(e <= most * top, "{name} in {cache:?}, {i}: {e} of {top}");
+                }
+            }
+        }
     }
 
     /// The keys and values of the first layer depend only on each token and its position: those that move are the ones

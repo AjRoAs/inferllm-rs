@@ -358,7 +358,7 @@ Las pruebas de `tests/models.rs` contra llama.cpp y transformers (con GPTQ, AWQ 
 | Llama 3.2 1B `f32` | 8 de 16 | 3 | 60 / 157 (0,27 a 0,43) | 7,5 / 2,5 (1,21 a 2,99) |
 | Llama 3.2 1B `f32`, repetido | 8 de 16 | 3 | 63 / 154 (0,31 a 0,41) | 8,4 / 7,3 (0,51 a 2,89) |
 
-- **Leer el prompt es 2,5 a 4 veces más lento.** No es por repartir: con todo en la CPU la proporción es la misma (0,38). llama.cpp además sube a la GPU los pesos de las capas de la CPU cuando el prompt es largo; sin eso (`-nopo 1`) sigue ganando en Llama 3.2 1B (0,34).
+- **Leer el prompt es 2,5 a 4 veces más lento.** No es por repartir: con todo en la CPU la proporción es la misma (0,38). llama.cpp además sube a la GPU los pesos de las capas de la CPU cuando el prompt es largo; sin eso (`-nopo 1`) sigue ganando en Llama 3.2 1B (0,34). Desde el 1 de enero de 2027 inferllm-rs también lo hace; la tabla es anterior y no se ha repetido.
 - **Generar:** en el modelo de 8B en `f32`, inferllm-rs va a menos de la mitad. En los otros dos las rondas se contradicen, y no se puede decir quién gana.
 - **Repartir frente a la CPU sola,** Qwen3-8B `f32` con 17 capas en la GPU y todos los hilos, una medida: 1,8 tokens/s contra 0,8.
 

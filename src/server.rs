@@ -91,6 +91,8 @@ pub struct Options {
     pub cache: Option<DType>,
     /// In how many layers of a model with experts, the first ones, they stay on the CPU. `None` for as few as possible.
     pub experts: Option<usize>,
+    /// Whether the CPU computes its layers with long prompts too: see [`Source::keep_layers`](crate::Source::keep_layers).
+    pub keep_layers: bool,
     /// What clients must send as `Authorization: Bearer`.
     pub key: Option<String>,
     /// Options of a request to generate, for those that do not give them: `temperature`, `n_predict`...

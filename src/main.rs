@@ -439,6 +439,7 @@ fn serve(
         },
         cache,
         experts: args.experts()?,
+        keep_layers: args.has("--no-op-offload"),
         key: args
             .text("--api-key", "--api-key-file")?
             .map(|key| key.trim().to_string())
@@ -561,6 +562,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(layers) = args.experts()? {
         source.experts_on_cpu(layers);
+    }
+    if args.has("--no-op-offload") {
+        source.keep_layers();
     }
     let template = |source: &Source| match &own {
         Some(text) => source.template_of(text),
