@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "note": "The text of Qwen3.5 in GGUF from LLaMA, for tests/external.rs. A directory needs the base qwen35, for the sizes and the tensors of the linear attention.",
+  "name": "my-qwen35",
+  "base": "llama",
+  "interleaved": false,
+  "layer": {
+    "norm": {"before_feed": "post_attention_norm"},
+    "attention": {"kind": "linear"}
+  },
+  "layers": [{"every": 4, "at": 3, "attention": {"kind": "attention"}}]
+}

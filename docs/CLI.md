@@ -92,6 +92,7 @@ Entre paréntesis, los otros nombres que valen.
 | `--dtype` | `f32`, `f16`, `bf16`, `tf32`. Con `tf32` las GPU de NVIDIA (CUDA y Vulkan) leen antes los prompts, a cambio de redondear las activaciones: [medidas](RESULTADOS.md#dory-20-dory2) |
 | `--quant` | Cuantiza al cargar: `q4_k`, `q4_k,output=q8_0` |
 | `--imatrix` | Matriz de importancia para `--quant` |
+| `--arch` | Una arquitectura que el programa no trae, en JSON ([formato](ARQUITECTURAS.md#arquitectura-externa-sin-tocar-el-código)). Avisa de que nadie la ha comparado: puede cargar bien y dar textos malos. En `serve` vale para todos los modelos que se carguen. No va en `translate` |
 | `--lora`, `--lora-scaled` | Adaptadores LoRA: `ARCHIVO,...` y `ARCHIVO:FUERZA,...`, que se pueden repetir. Con un modelo GGUF, un adaptador GGUF; con un directorio de Hugging Face, uno de PEFT. No vale en `gptq`, `awq`, `tokenize` ni `template`. [Más](#adaptadores-lora) |
 | `-t` (`--threads`) | Hilos de la CPU |
 

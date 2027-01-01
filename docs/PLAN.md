@@ -23,9 +23,9 @@ Igual se leyeron, sin ejecutarlos, los que dicen ser más rápidos: [RustingStra
 | 0 | Hecha: `qwen2moe` y `qwen3moe` en GGUF ([resultado](RESULTADOS.md#qwen2-moe-y-qwen3-moe)) | — | Los dos tienen modelo pequeño y dan los logits de la referencia |
 | 0b | Hecha: separar el motor y absorber `translate-rs` | — | Los tests de aquí y los de `speak-rs`, `view-rs` y `translate-rs` pasan sin cambiar una tolerancia |
 | 1 | Hecha: un archivo por arquitectura ([resultado](RESULTADOS.md#un-archivo-por-arquitectura)) | 0, 0b | Las de hoy pasan sus tests sin cambiar una tolerancia, y no son más lentas |
-| 1b | Arquitectura externa con `--arch ARCHIVO.json` | 1 | `llama`, `gemma2` y `qwen35` escritas en JSON dan los mismos logits, bit a bit, que las de serie |
+| 1b | Hecha: arquitectura externa con `--arch ARCHIVO.json` | 1 | `llama`, `gemma2` y `qwen35` escritas en JSON dan los mismos logits, bit a bit, que las de serie |
 | 2 | Tokenizadores y plantillas | — | Cada `pre` conocido da los tokens de la referencia |
-| 3 | Oleadas 1, 2 y 3: denso, LayerNorm y MoE | 1, 2 | Cada una, en `pequeño` como mínimo |
+| 3 | Empezada, 17 densas nuevas ([cuáles](ARQUITECTURAS.md#lista)). Oleadas 1, 2 y 3: denso, LayerNorm y MoE | 1, 2 | Cada una, en `pequeño` como mínimo |
 | 4 | Servidor: lo que falta | — | Cada ruta tiene test contra la respuesta de la referencia |
 | 4b | Velocidad: lanzar el paso de una vez y repartir los prompts | — | Mismos logits, y medido contra lo de hoy en Windows |
 | 5 | LoRA | 1 | Mismos logits que PEFT y llama.cpp |
@@ -70,13 +70,13 @@ El repo `translate-rs` está archivado. Sus tareas pendientes están en [TAREAS.
 
 ## Fase 1b: arquitectura externa
 
-`--arch ARCHIVO.json` define una arquitectura sin recompilar, combinando las piezas que haya. El formato y sus límites están en [ARQUITECTURAS.md](ARQUITECTURAS.md#arquitectura-externa-sin-tocar-el-código).
+**Hecha (1-1-2027).** `--arch ARCHIVO.json` define una arquitectura sin recompilar, combinando las piezas que haya. El formato y sus límites están en [ARQUITECTURAS.md](ARQUITECTURAS.md#arquitectura-externa-sin-tocar-el-código).
 
-1. Leer el archivo y construir el mismo `Plan` que los descriptores de Rust, con `base`, claves y reglas por capa.
-2. Comprobar las formas de los tensores contra el plan antes de reservar memoria.
+1. Leer el archivo y construir el mismo `Arch` y el mismo `Config` que los descriptores de Rust, con `base`, claves y reglas por capa.
+2. Comprobar las formas de los tensores contra el `Config` antes de leerlos.
 3. La opción en todas las órdenes que cargan un modelo, y su sitio en `docs/CLI.md`.
-4. Tests: las tres de serie escritas en JSON, y archivos hechos para romperlo, como los de las plantillas.
-5. El script que la compara con la referencia.
+4. Tests: las tres de serie escritas en JSON, y archivos hechos para romperlo, como los de las plantillas (`tests/external.rs`).
+5. El script que la compara con la referencia: `scripts/compare_transformers.py --arch`.
 
 El `pre` del tokenizador tiene que ser uno conocido: es cosa de la fase 2. Las piezas de las fases 7 y 11 se podrán usar desde el archivo según se escriban.
 

@@ -22,7 +22,7 @@ mod thinking;
 mod nfc;
 pub mod tokenizer;
 
-pub use arch::architectures;
+pub use arch::{architectures, load_architecture};
 pub use batch::Batch;
 pub use chat::Chat;
 pub use grammar::Grammar;

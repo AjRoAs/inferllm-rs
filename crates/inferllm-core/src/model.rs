@@ -202,7 +202,10 @@ impl Config {
         let name = g.get("general.architecture").and_then(Value::as_str).unwrap_or("");
         let arch = arch::named(name)
             .ok_or_else(|| Error::Format(format!("architecture {name:?} is not supported")))?;
-        (arch.build)(&Keys { arch, all: g })
+        let k = Keys { arch, all: g };
+        let Some(plan) = arch.plan else { return (arch.build)(&k) };
+        plan.check_layers(&k)?;
+        plan.apply((arch.build)(&k)?, &k)
     }
 
     /// Without heads: for those that have no attention, and to start from.

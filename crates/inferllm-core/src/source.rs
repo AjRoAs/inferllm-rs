@@ -7,7 +7,7 @@
 pub(crate) mod config;
 mod vocabulary;
 
-use crate::arch::{self, Arch, whole};
+use crate::arch::{self, Arch, Plan, whole};
 use crate::delta::DeltaState;
 use crate::mamba::MambaState;
 use crate::model::{Attached, HEAD, Layer, Reader, Shares, TABLE};
@@ -483,6 +483,9 @@ impl Source {
     /// The sizes of the model.
     pub fn config(&self) -> Result<Config> {
         let mut config = Config::from_metadata(&self.metadata)?;
+        if arch::named(&config.arch).is_some_and(|a| a.plan.is_some()) {
+            Plan::check_shapes(&self.weights, &config)?;
+        }
         if self.dir.is_some() {
             // The rows of queries and keys are read as they are: reordering them, as the converter
             // to GGUF does, would open the weights that are in blocks.

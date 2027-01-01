@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "note": "Gemma 2 from LLaMA, for tests/external.rs. Not its 27B model, which scales the scores in another way.",
+  "name": "my-gemma2",
+  "hugging_face": ["my_gemma2"],
+  "base": "llama",
+  "interleaved": false,
+  "input": {"scale": {"key": "embedding_length", "as": "sqrt"}},
+  "layer": {
+    "norm": {"offset": 1},
+    "feed": {"activation": "gelu_tanh"},
+    "attention": {"window": {"key": "attention.sliding_window"}, "cap": {"key": "attn_logit_softcapping"}}
+  },
+  "layers": [{"note": "The last of every two reads all the text.", "every": 2, "at": 1, "attention": {"window": null}}],
+  "output": {"cap": {"key": "final_logit_softcapping"}},
+  "tensors": {
+    "post_attention_layernorm": "post_attention_norm",
+    "pre_feedforward_layernorm": "ffn_norm",
+    "post_feedforward_layernorm": "post_ffw_norm"
+  },
+  "keys": {
+    "attn_logit_softcapping": "attn_logit_softcapping",
+    "final_logit_softcapping": "final_logit_softcapping"
+  }
+}

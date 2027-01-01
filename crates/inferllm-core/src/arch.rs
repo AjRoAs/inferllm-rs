@@ -9,6 +9,7 @@ mod command_r;
 mod dory2;
 mod ernie4_5;
 mod exaone4;
+mod external;
 mod gemma;
 mod gemma2;
 mod gemma3;
@@ -33,6 +34,9 @@ mod seed_oss;
 mod smollm3;
 mod stablelm;
 mod starcoder2;
+
+pub use external::load_architecture;
+pub(crate) use external::Plan;
 
 use crate::model::{Config, NormKind};
 use crate::source::Metadata;
@@ -128,6 +132,8 @@ pub(crate) struct Arch {
     pub norm_offset: f32,
     /// What else GGUF stores in another way.
     pub remap: fn(Remap) -> Result<Remap>,
+    /// What a file of `--arch` changes of all this.
+    pub plan: Option<&'static Plan>,
 }
 
 impl Arch {
@@ -143,7 +149,7 @@ impl Arch {
         defaults: |_| {},
         translate: config::usual,
         activations: &[("hidden_act", &["silu"]), ("hidden_activation", &["silu"])],
-        norm_eps: ("rms_norm_eps", "attention.layer_norm_rms_epsilon"),
+        norm_eps: ("rms_norm_eps", RMS_EPS),
         local_rope: false,
         partial_rope: false,
         query_growth: false,
@@ -156,6 +162,7 @@ impl Arch {
         outside: &[("model.embed_tokens", "token_embd"), ("model.norm", "output_norm"), ("lm_head", "output")],
         norm_offset: 0.0,
         remap: Ok,
+        plan: None,
     };
 }
 
@@ -185,7 +192,8 @@ const COMMON: Names = &[
     ("mlp.gate_up_proj", "ffn_gate_up"),
 ];
 
-/// What GGUF calls the epsilon of LayerNorm.
+/// What GGUF calls the epsilon of RMSNorm, and that of LayerNorm.
+const RMS_EPS: &str = "attention.layer_norm_rms_epsilon";
 const LAYER_EPS: &str = "attention.layer_norm_epsilon";
 
 /// [`Config::usual`] with LayerNorm.
@@ -229,14 +237,19 @@ fn refuse_if(s: &Settings, key: &str) -> Result<()> {
     if s.config[key] == true { config::refuse(key) } else { Ok(()) }
 }
 
+/// The built-in ones, and those of files.
+fn all() -> impl Iterator<Item = &'static Arch> {
+    ALL.into_iter().chain(external::loaded())
+}
+
 /// The names in GGUF of the architectures that there are.
 pub fn architectures() -> impl Iterator<Item = &'static str> {
-    ALL.iter().map(|a| a.name)
+    all().map(|a| a.name)
 }
 
 /// By its name in GGUF.
 pub(crate) fn named(name: &str) -> Option<&'static Arch> {
-    ALL.into_iter().find(|a| a.name == name)
+    all().find(|a| a.name == name)
 }
 
 /// That of the models that also read images and say that they are `outer`.
@@ -247,7 +260,7 @@ pub(crate) fn around(outer: &str) -> Option<&'static Arch> {
 /// By the `model_type` of `config.json`, and that of the whole model if it is a part of another.
 pub(crate) fn of_hugging_face(kind: &str, within: Option<&str>) -> Option<&'static Arch> {
     let part = within.and_then(around).filter(|a| a.outer.is_some_and(|(_, inner)| inner == kind));
-    part.or_else(|| ALL.into_iter().find(|a| a.hugging_face.contains(&kind)))
+    part.or_else(|| all().find(|a| a.hugging_face.contains(&kind)))
 }
 
 /// That of a model whose names are the common ones.

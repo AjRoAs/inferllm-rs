@@ -511,6 +511,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let path = server::from_hub(&name, args.get(file), token.as_deref(), args.has("--offline"))?;
         args.set_model(option, path.into_os_string().into_string().map_err(|path| format!("{path:?} is not UTF-8"))?);
     }
+    if let Some(file) = args.get("--arch") {
+        let name = inferllm_rs::load_architecture(file)?;
+        eprintln!("warning: nobody has compared the architecture {name} of {file} with a reference: a file that loads can still write bad text");
+    }
     let command = args.command.as_str();
     let flag = |name: &str| args.get(name).map(str::to_string);
     let has = |name: &str| args.has(name);

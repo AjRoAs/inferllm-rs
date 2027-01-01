@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "note": "LLaMA, for tests/external.rs. It says also what its base does already.",
+  "name": "my-llama",
+  "hugging_face": ["my_llama"],
+  "base": "llama",
+  "interleaved": true,
+  "input": {"scale": null},
+  "layer": {
+    "flow": "serial",
+    "norm": {"kind": "rms", "before": true, "before_feed": "ffn_norm", "offset": 0},
+    "feed": {"activation": "silu", "gated": true},
+    "attention": {"kind": "attention", "rotate": true, "window": null, "scale": null, "cap": null, "clamp": null},
+    "residual": {"scale": null}
+  },
+  "output": {"scale": {"key": "logit_scale", "default": null, "as": "inverse"}, "cap": null},
+  "root": "model",
+  "tensors": {"self_attn.q_proj": "attn_q", "post_attention_layernorm": "ffn_norm", "lm_head": "output"},
+  "keys": {"attention.layer_norm_rms_epsilon": "rms_norm_eps"}
+}

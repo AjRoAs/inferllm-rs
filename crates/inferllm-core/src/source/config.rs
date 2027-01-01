@@ -107,7 +107,12 @@ pub(super) fn model_metadata(config: &Json) -> Result<Metadata> {
     let Some(arch) = arch_of(config) else {
         return refuse(&format!("model type {:?}", config["model_type"].as_str().unwrap_or_default()));
     };
-    (arch.translate)(arch, &complete(config))
+    let config = complete(config);
+    let out = (arch.translate)(arch, &config)?;
+    if let Some(plan) = arch.plan {
+        plan.check_kinds(&config, &out)?;
+    }
+    Ok(out)
 }
 
 /// That of the architectures with attention.
@@ -180,11 +185,20 @@ pub(crate) fn usual(arch: &Arch, config: &Json) -> Result<Metadata> {
         put("expert_weights_norm", Value::Bool(norm));
     }
     let (theirs, ours) = arch.norm_eps;
+    if arch.plan.is_some() && !config[theirs].is_number() {
+        return refuse(&format!("{} without {theirs}", arch.name));
+    }
     let eps = config[theirs].as_f64().unwrap_or(1e-6);
     put(ours, Value::F32(eps as f32));
 
     for (key, v) in (arch.extra)(&settings)? {
         put(key, v);
+    }
+    for &(ours, theirs) in arch.plan.iter().flat_map(|p| &p.keys).filter(|(key, _)| *key != ours) {
+        // Without it there is no key, and the file of the architecture says what then.
+        if let Some(v) = value(&config[theirs]) {
+            put(ours, v);
+        }
     }
     if let Some((window, each)) = (arch.windows)(config, layers as usize)? {
         put("attention.sliding_window", Value::U32(window));
@@ -231,6 +245,19 @@ pub(crate) fn usual(arch: &Arch, config: &Json) -> Result<Metadata> {
         Some(other) => return refuse(&format!("rope scaling {other:?}")),
     }
     Ok(out)
+}
+
+/// Something of `config.json` in GGUF, `None` if it is not there or GGUF has nothing like it.
+fn value(v: &Json) -> Option<Value> {
+    Some(match v {
+        Json::Bool(b) => Value::Bool(*b),
+        Json::String(s) => Value::String(s.clone()),
+        Json::Array(all) => Value::Array(all.iter().map(value).collect::<Option<_>>()?),
+        v => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(n) => Value::U32(n),
+            None => Value::F32(v.as_f64()? as f32),
+        },
+    })
 }
 
 /// Keys of GGUF, without the name of the architecture, and their values.

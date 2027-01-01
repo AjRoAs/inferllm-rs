@@ -44,6 +44,7 @@ const fn flag(names: &'static [&'static str], commands: &'static [&'static str])
 
 const OPTIONS: &[Opt] = &[
     with(&["-m", "--model"], ALL),
+    with(&["--arch"], ALL),
     with(&["-hf", "--hf-repo", "-hfr"], HUB),
     with(&["-hff", "--hf-file"], HUB),
     with(&["-hft", "--hf-token"], HUB),

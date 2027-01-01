@@ -1,14 +1,15 @@
 """Greedy generation from directories of Hugging Face against transformers.
 
 Usage: python scripts/compare_transformers.py INFERLLM DIR [DIR ...] [--device cpu]
-       [--torch-device cpu] [-n 64] [--long BOXES ...]
+       [--torch-device cpu] [-n 64] [--long BOXES ...] [--arch FILE.json]
 
 Needs torch and transformers, with gptqmodel for GPTQ and AWQ models and bitsandbytes for its own.
 Both sides compute in f32. For every prompt it compares the tokens of the prompt and of the text,
 and then scores the text of transformers with both: the mean difference of the log probabilities
 of the ten most likely tokens. Exits with 1 if a text differs by more than a tie: a gap of
 `--tie` logits between the two tokens, on both sides. `--long 380` runs prompts of 380 facts, about
-8500 tokens, in place of those of prompts.py. The two programs do not hold the model at the same time.
+8500 tokens, in place of those of prompts.py. `--arch` is an architecture in JSON that this program does not
+have, to know whether it is right. The two programs do not hold the model at the same time.
 """
 
 import argparse
@@ -30,8 +31,9 @@ ap.add_argument("--torch-device", default="cpu")
 ap.add_argument("-n", type=int, default=64)
 ap.add_argument("--tie", type=float, default=0.02)
 ap.add_argument("--long", type=int, nargs="*", default=[])
+ap.add_argument("--arch")
 args = ap.parse_args()
-options = ["--device", args.device]
+options = ["--device", args.device, *(["--arch", args.arch] if args.arch else [])]
 prompts = [long_prompt(n) for n in args.long] or PROMPTS
 
 

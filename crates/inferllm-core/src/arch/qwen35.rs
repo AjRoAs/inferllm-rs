@@ -1,7 +1,7 @@
 //! The text of Qwen3.5: three of every four layers have the linear attention of [`crate::delta`], and the attention of
 //! the others has a gate.
 
-use super::{Arch, COMMON, whole, with_states};
+use super::{Arch, COMMON, Keys, whole, with_states};
 use crate::delta::DeltaShape;
 use crate::model::Config;
 use crate::source::config::{self, Pairs, Settings, refuse};
@@ -15,16 +15,7 @@ pub(super) const ARCH: Arch = Arch {
     outer: Some(("qwen3_5", "qwen3_5_text")),
     build: |k| {
         let mut c = Config::usual(k)?;
-        let shape = DeltaShape {
-            heads: k.int("ssm.time_step_rank")?,
-            key: k.int("ssm.state_size")?,
-            value: k.int("ssm.inner_size")? / k.int("ssm.time_step_rank")?.max(1),
-            kernel: k.int("ssm.conv_kernel")?,
-        };
-        if shape.heads != k.int("ssm.group_count")? || shape.heads * shape.kernel == 0 {
-            let why = "linear attention with several values for each key is not supported";
-            return Err(Error::Format(why.into()));
-        }
+        let shape = shape(k)?;
         let every = k.num("full_attention_interval").map_or(4, |n| n as usize).max(1);
         let linear = match k.get("attention.recurrent_layers") {
             Some(Value::Array(each)) if each.len() >= c.layers => {
@@ -60,6 +51,21 @@ pub(super) const ARCH: Arch = Arch {
     },
     ..Arch::USUAL
 };
+
+/// The sizes of the linear attention.
+pub(super) fn shape(k: &Keys) -> Result<DeltaShape> {
+    let shape = DeltaShape {
+        heads: k.int("ssm.time_step_rank")?,
+        key: k.int("ssm.state_size")?,
+        value: k.int("ssm.inner_size")? / k.int("ssm.time_step_rank")?.max(1),
+        kernel: k.int("ssm.conv_kernel")?,
+    };
+    if shape.heads != k.int("ssm.group_count")? || shape.heads * shape.kernel == 0 {
+        let why = "linear attention with several values for each key is not supported";
+        return Err(Error::Format(why.into()));
+    }
+    Ok(shape)
+}
 
 fn linear_attention(s: &Settings) -> Result<Pairs> {
     if s.config["attn_output_gate"] == false {
