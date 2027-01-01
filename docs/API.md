@@ -167,8 +167,9 @@ Con `reasoning_budget_tokens`, lo que el modelo escribe entre `<think>` y `</thi
 - **Con 0** cierra el pensamiento en cuanto empieza. Para no pensar es mejor `enable_thinking: false`, si la plantilla lo tiene.
 - **Un mensaje ayuda,** porque cortar en seco puede dejar peor la respuesta: `"\n\nSe acabó el tiempo, contesto ya.\n"`.
 - **El mensaje y `</think>` no cuentan** para este límite, pero sí para `max_tokens`. Cada `<think>` empieza la cuenta de cero.
+- **No cuenta lo que no es pensar:** si Ministral 3, Gemma 4 o Cohere empiezan una llamada sin cerrar el pensamiento, el límite deja de contar.
 - **No corta un carácter por la mitad:** puede pasarse algún token.
-- **Solo vale para `<think>`.** En un modelo que piensa con otras marcas no hace nada, y pedir otras en `reasoning_budget_start_tag` o `reasoning_budget_end_tag` es un error.
+- **Con las marcas de cada modelo:** si su vocabulario tiene las de Ministral 3, Gemma 4, Cohere (North, Command R7B y A) o gpt-oss, son esas, y si no, `<think>`. Pedir otras en `reasoning_budget_start_tag` o `reasoning_budget_end_tag` es un error.
 - **La gramática va antes:** si no deja cerrar, no se cierra, y si el prompt acaba en `<think>` se escribe ella sin pensar. Las [que esperan](#gramáticas-que-esperan) no estorban.
 
 ### Listas de opciones y expresiones regulares

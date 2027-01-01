@@ -1991,6 +1991,11 @@ fn channels() {
         assert_eq!((&one["finish_reason"], &message["reasoning_content"]), (&json!("tool_calls"), &json!("why")), "{one}");
         assert_eq!(message["tool_calls"][0]["function"], json!({"name": "f", "arguments": "{}"}));
     }
+    // The limit to thinking, with the first of the marks that the model has: its prompt is in the middle of a thought.
+    let cut = json!({"prompt": "a<|START_THINKING|>", "max_tokens": 9, "temperature": 0, "logit_bias": {"120": 100},
+        "reasoning_budget_tokens": 3, "reasoning_budget_start_tag": "<|START_THINKING|>", "preserved_tokens": ["<|END_THINKING|>"]});
+    let cut = post(address, "/v1/completions", cut).json();
+    assert_eq!(cut["choices"][0]["text"], "xxx<|END_THINKING|>xxxxx", "{cut}");
     for text in [text, section] {
         let body = json!({"input": "a", "grammar": text});
         let output = post(address, "/v1/responses", body).json()["output"].clone();

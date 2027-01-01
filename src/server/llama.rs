@@ -669,10 +669,14 @@ pub(super) fn tune(body: &Map<String, Json>, sampler: &mut Sampler, context: usi
         time: u64::try_from(time).ok().filter(|&ms| ms > 0).map(Duration::from_millis),
         indent: whole(body, &["n_indent"], 0, 0)? as usize,
     };
-    for (name, tag) in [("start_tag", "<think>"), ("end_tag", "</think>"), ("end_tags", "</think>")] {
+    for (name, start) in [("start_tag", true), ("end_tag", false), ("end_tags", false)] {
         let name = format!("reasoning_budget_{name}");
-        if given(&name).is_some_and(|v| *v != tag && *v != json!([tag])) {
-            return bad(format!("{name} can only be {tag}"));
+        if let Some(v) = given(&name) {
+            let (open, ends) = Thinking::marks(&face.tokenizer);
+            let tag = if start { &open } else { ends[0] };
+            if *v != tag && *v != json!([tag]) && (start || *v != json!(ends)) {
+                return bad(format!("{name} can only be {tag}"));
+            }
         }
     }
     let message = match given("reasoning_budget_message") {

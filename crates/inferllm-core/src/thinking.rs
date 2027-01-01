@@ -4,18 +4,25 @@ use crate::Tokenizer;
 use crate::tokenizer::Edges;
 use std::sync::Arc;
 
-const START: &str = "<think>";
-const END: &str = "</think>";
+/// What a model thinks between: a token that only those that use it have, the rest of the start, and the ends. The first
+/// end is the one that is written, and the others are what follows a thought that has none. `<think>` is for the rest.
+const MARKS: [(&str, &str, &[&str]); 5] = [
+    ("<think>", "", &["</think>"]),
+    ("[THINK]", "", &["[/THINK]", "[TOOL_CALLS]"]),
+    ("<|channel>", "thought", &["<channel|>", "<|tool_call>"]),
+    ("<|START_THINKING|>", "", &["<|END_THINKING|>", "<|START_TEXT|>", "<|START_RESPONSE|>", "<|START_ACTION|>"]),
+    ("<|channel|>", "analysis<|message|>", &["<|end|>"]),
+];
 
-/// Ends what a model writes between `<think>` and `</think>` when it has so many tokens, as llama.cpp does: from then
-/// on, the next tokens are a message, if there is one, and `</think>`. Each `<think>` counts from zero. It goes in
-/// [`Sampler::thinking`](crate::Sampler::thinking).
+/// Ends what a model writes between `<think>` and `</think>`, or its own [marks](Thinking::marks), when it has so many
+/// tokens, as llama.cpp does: from then on, the next tokens are a message, if there is one, and `</think>`. Each
+/// `<think>` counts from zero. It goes in [`Sampler::thinking`](crate::Sampler::thinking).
 #[derive(Clone, Debug)]
 pub struct Thinking {
     budget: usize,
     start: Vec<u32>,
-    end: Vec<u32>,
-    /// The message and `end`.
+    ends: Vec<Vec<u32>>,
+    /// The message and the first of `ends`.
     last: Vec<u32>,
     edges: Arc<Edges>,
     state: State,
@@ -35,9 +42,10 @@ enum State {
 
 impl Thinking {
     pub fn new(tokenizer: &Tokenizer, budget: usize, message: &str) -> Thinking {
-        let end = tokenizer.encode_raw(END, true);
+        let (start, ends) = Thinking::marks(tokenizer);
+        let ends: Vec<_> = ends.iter().map(|end| tokenizer.encode_raw(end, true)).collect();
         let mut last = tokenizer.encode_raw(message, true);
-        last.extend(&end);
+        last.extend(&ends[0]);
         let edges = tokenizer.edges.get_or_init(|| {
             let mut edges = Edges::default();
             for id in 0..tokenizer.vocab_size() as u32 {
@@ -50,7 +58,14 @@ impl Thinking {
             }
             edges.into()
         });
-        Thinking { budget, start: tokenizer.encode_raw(START, true), end, last, edges: edges.clone(), state: State::Out }
+        Thinking { budget, start: tokenizer.encode_raw(&start, true), ends, last, edges: edges.clone(), state: State::Out }
+    }
+
+    /// What the model of `tokenizer` starts to think with, and what can end it, first the one that this writes.
+    pub fn marks(tokenizer: &Tokenizer) -> (String, &'static [&'static str]) {
+        let has = |mark: &str| matches!(tokenizer.encode_raw(mark, true)[..], [id] if tokenizer.token(id) == mark);
+        let (mark, rest, ends) = MARKS.iter().find(|(mark, ..)| has(mark)).unwrap_or(&MARKS[0]);
+        (format!("{mark}{rest}"), ends)
     }
 
     fn begin(&self, used: usize) -> State {
@@ -73,7 +88,7 @@ impl Thinking {
             match self.state {
                 State::Out if text.ends_with(&self.start) => self.begin(0),
                 State::Out => State::Out,
-                _ if text.ends_with(&self.end) => State::Out,
+                _ if self.ends.iter().any(|end| text.ends_with(end)) => State::Out,
                 State::In(1) | State::Half if half => State::Half,
                 State::In(1) | State::Half => State::Ending(0),
                 State::In(left) => State::In(left - 1),
@@ -110,7 +125,7 @@ mod tests {
         let new = |budget| Thinking {
             budget,
             start: vec![1],
-            end: vec![2],
+            ends: vec![vec![2], vec![10]],
             last: vec![8, 9, 2],
             edges: Edges { blanks: [3].into(), halves: [4].into() }.into(),
             state: State::Out,
@@ -130,6 +145,8 @@ mod tests {
         assert_eq!(run(0, &[1, 3], &[5, 5, 5, 6], false), [8, 9, 2, 6]);
         // It ends by itself, and thinks again.
         assert_eq!(run(2, &[7], &[5, 5, 5, 1, 5, 2, 5, 5, 1, 5, 5, 0, 0, 0, 6], false), [5, 5, 5, 1, 5, 2, 5, 5, 1, 5, 5, 8, 9, 2, 6]);
+        // It ends with something else.
+        assert_eq!(run(2, &[1], &[5, 10, 5, 5, 5], false), [5, 10, 5, 5, 5]);
         // Characters are whole.
         assert_eq!(run(1, &[1], &[4, 4, 5, 5, 5, 5, 6], false), [4, 4, 5, 8, 9, 2, 6]);
         // Not thinking.
