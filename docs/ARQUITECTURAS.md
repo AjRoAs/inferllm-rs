@@ -1,6 +1,6 @@
 # Arquitecturas: un archivo cada una
 
-Es la fase 1 del [plan](PLAN.md). **Hecho:** el registro, un archivo para cada una de las 38 de hoy, el error por tensores que nadie lee y el archivo externo (fase 1b). **Sin hacer:** las piezas que ninguna de esas 38 usa.
+Es la fase 1 del [plan](PLAN.md). **Hecho:** el registro, un archivo para cada una de las 43 de hoy, el error por tensores que nadie lee y el archivo externo (fase 1b). **Sin hacer:** las piezas que ninguna de esas 43 usa.
 
 ## ¿Se puede?
 
@@ -32,7 +32,7 @@ El resto del motor no pregunta nunca de qué arquitectura es un modelo: lee los 
 
 `Config` es el plan del modelo: lo que cambia de una capa a otra (la ventana, la atención lineal, si giran las posiciones) ya es una lista con un valor por capa.
 
-**Las piezas que faltan** se escriben con la primera arquitectura que las pida, en las fases 3, 6 y 7. Hoy hay los tres esquemas, las cuatro normas, FFN con compuerta o sin ella (todas las activaciones menos xIELU), escalas de entrada, de cada suma y de salida, expertos con softmax o sigmoide, atención GQA, MLA, delta, Mamba 1 y el grafo de Dory. Los expertos, solo con compuerta SiLU, o la de gpt-oss, que va acotada. Esta es la lista completa a la que se quiere llegar:
+**Las piezas que faltan** se escriben con la primera arquitectura que las pida, en las fases 3, 6 y 7. Hoy hay los tres esquemas, las cuatro normas, FFN con compuerta o sin ella (todas las activaciones menos xIELU), escalas de entrada, de cada suma y de salida, expertos con softmax o sigmoide, atención GQA, MLA, delta, Mamba 1 y 2 (en lugar de la atención o a la vez), RWKV 7 y el grafo de Dory. Los expertos, solo con compuerta SiLU, o la de gpt-oss, que va acotada. Esta es la lista completa a la que se quiere llegar:
 
 | Pieza | Variantes |
 |---|---|
@@ -123,7 +123,7 @@ inferllm-rs generate -m modelo.gguf --arch mi-arch.json -p "Hola"
 
 | Campo | Qué dice |
 |---|---|
-| `version`, `name`, `base` | Obligatorios. `name` es el `general.architecture` del GGUF. `base`, una de serie (no `mamba` ni `dory2`): lo que no se nombra queda como en ella |
+| `version`, `name`, `base` | Obligatorios. `name` es el `general.architecture` del GGUF. `base`, una de serie (no `mamba`, `mamba2`, `rwkv7` ni `dory2`, ni un híbrido): lo que no se nombra queda como en ella |
 | `hugging_face` | Los `model_type` que abre en un directorio |
 | `interleaved` | Giran juntos los valores vecinos de una cabeza, como en `llama` de GGUF, o los de sus dos mitades |
 | `same_rows` | Con `interleaved`, si los archivos de Hugging Face ya tienen las filas de `q` y `k` en ese orden |
@@ -179,7 +179,7 @@ En **negrita**, las que ya funcionan.
 | 3 | Expertos en todas sus formas | 47 | **`mistral3`** (sin expertos), `afmoe`, `arctic`, `bailingmoe`, `bailingmoe2`, `beam`, `bienenelfe1`, `clef-omni`, **`cohere2moe`**, `dbrx`, `deepseek`, **`dots1`**, `ergo`, **`ernie4_5-moe`**, `exaone-moe`, `flint`, **`glm4moe`**, **`gpt-oss`**, **`granite`** (sin expertos), `granite_swa`, **`granitemoe`**, `graniteswitch`, `grok`, `grovemoe`, `hunyuan-moe`, `hy_v3`, `k2-horizon`, `kolibri1`, `laguna`, `llama4`, `maion-coder`, `maple`, `mellum`, `mimo2`, `minicpm`, `minicpm5_moe`, `minimax-m2`, `minimax-m3`, `muse-spark`, **`olmoe`**, **`phi3`** (hasta 4K o 16K), `phimoe`, **`qwen2moe`**, **`qwen3moe`**, `qwen3vlmoe`, `smallthinker`, `step35` |
 | 4 | Sin máscara causal, atención cruzada, difusión de texto | 16 | `bert`, `dream`, `eurobert`, `gemma-embedding`, `jina-bert-v2`, `jina-bert-v3`, `llama-embed`, `llada`, `llada-moe`, `modern-bert`, `neo-bert`, `nomic-bert`, `nomic-bert-moe`, `rnd1`, `t5`, `t5encoder` |
 | 5 | MLA | 5 | **`deepseek2`** (con V3), `deepseek2-ocr`, `minicpm3`, `mistral4`, `plm` |
-| 6 | Estados recurrentes: Mamba 2, RWKV, delta, KDA, convolución corta | 28 | **`mamba`**, **`qwen35`**, `arwkv7`, `bailingmoe3`, `clef`, `clover_moe`, `falcon-h1`, `granitehybrid`, `inkling2`, `inkling2_loop`, `jamba`, `kimi-linear`, `lfm2`, `lfm2moe`, `lfm3`, `mamba2`, `metis16`, `minimax-01`, `nemotron_h`, `nemotron_h_moe`, `plamo2`, `quark`, `qwen35moe`, `qwen3next`, `rwkv6`, `rwkv6qwen2`, `rwkv7`, `zaya1` |
+| 6 | Estados recurrentes: Mamba 2, RWKV, delta, KDA, convolución corta | 28 | **`mamba`**, **`mamba2`**, **`rwkv7`**, **`granitehybrid`**, **`falcon-h1`**, **`jamba`**, **`qwen35`**, `arwkv7`, `bailingmoe3`, `clef`, `clover_moe`, `inkling2`, `inkling2_loop`, `kimi-linear`, `lfm2`, `lfm2moe`, `lfm3`, `metis16`, `minimax-01`, `nemotron_h`, `nemotron_h_moe`, `plamo2`, `quark`, `qwen35moe`, `qwen3next`, `rwkv6`, `rwkv6qwen2`, `zaya1` |
 | 7 | Embeddings por capa, capas en bucle | 4 | `gemma-embedding2`, `gemma3n`, `gemma4`, `nanbeige` |
 | 8 | Atención dispersa, hiperconexiones, engram | 18 | `clef2`, `deepseek32`, `deepseek4`, `deepseek41`, `dots3note`, `glm-dsa`, `glm-loop`, `glm5-next`, `hy_v4`, `hy_v4_flash`, `kimi-k3`, `kimi-k31`, `limite`, `mistral-large4`, `nemochonk`, `qwen4exp`, `raon1`, `xing4_0` |
 | Draft | Fase 8 del plan | 3 | `dflash`, `eagle3`, `gemma4-assistant` |
@@ -203,6 +203,19 @@ También están en nivel `pequeño`, comprobadas del mismo modo (el GGUF de llam
 - **Las capas que adivinan varios tokens** (`nextn`, MTP) de DeepSeek V3 y GLM no se usan.
 - **`gpt-oss`** tiene en cada cabeza una puntuación fija que no mira a ningún token (`self_attn.sinks`). Sus pesos MXFP4 se leen del GGUF. El directorio de Hugging Face que los trae empaquetados (`gate_up_proj_blocks` y `_scales`, como los publicados) es un error: usa el GGUF. Uno en `bf16` o `f32` sí se abre. El servidor separa sus [canales](API.md#conversación); `chat` los enseña con sus marcas.
 - **`deepseek`** (V1) no está: transformers 5.27 no tiene su clase.
+
+Las cinco con estado recurrente (`mamba2`, `rwkv7`, `granitehybrid`, `falcon-h1` y `jamba`):
+
+- **Comprobado** con modelos pequeños, igual que las anteriores: contra transformers en `f64`, y contra el GGUF que escribe el convertidor de llama.cpp. Diferencia máxima con ese GGUF, 9e-6.
+- **`rwkv7`** solo se abre desde GGUF: transformers no tiene su clase. Los logits pequeños son de una implementación aparte en PyTorch (`scripts/gen_small_rwkv7.py`), que coincide con llama.cpp con cabezas de 64, las de todos los modelos publicados. Con cabezas más pequeñas llama.cpp da otros logits en CPU.
+- **Con modelos publicados,** solo en CPU, 4 textos de 48 tokens contra llama.cpp:
+  - Jamba-tiny-dev `Q4_K_M`: el mismo texto en los 4.
+  - RWKV7-Goose-World2.8-0.1B `Q8_0`: el mismo en 3. En el otro, los dos tokens en que se separan están casi empatados.
+  - granite-4.0-h-350m `Q4_K_M` y Falcon-H1-Tiny-90M-Instruct `Q8_0`: los 4 textos se separan pronto, por el redondeo de los pesos cuantizados. Con los mismos pesos pasados a `f32`, el token más probable es el mismo en todas las posiciones (147 y 155), y los logits difieren como mucho en 0,015 de 53 y en 0,83 de 120. En Falcon-H1 [quien se separa de transformers es llama.cpp](RESULTADOS.md#modelos-publicados-de-las-arquitecturas-nuevas).
+  - mamba2-130m en `f32`: los logits de transformers, a 0,00004 como mucho.
+- **Sin comprobar en llama.cpp:** el GGUF que escribe `convert` de los que tienen expertos (`jamba`, `granitehybrid`), que llama.cpp no abre porque espera las matrices de los expertos de otra forma. Los demás sí los abre.
+- **`falcon-h1`** con embeddings atados tiene dos factores para una sola matriz. Aquí se usa el de la salida (`falcon-h1.logit_scale` en el GGUF que escribe `convert`); el convertidor de llama.cpp lo pierde, y eso cambia el efecto de la temperatura.
+- **Son un error:** límites en `time_step_limit`, y en `falcon-h1` los bias y `mamba_norm_before_gate` con norma.
 
 **`dory2`** no está en esa lista: llama.cpp la tiene en el pull request 32766.
 

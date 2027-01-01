@@ -42,7 +42,7 @@ pub(super) const ARCH: Arch = Arch {
         ("mlp.experts.down_proj_bias", "ffn_down_exps.bias"),
     ],
     // Its matrices multiply on the right, and the columns of the gate alternate with those of the other.
-    remap: |remap| {
+    remap: |remap, _| {
         let apart = |t: forja::Tensor, axis: usize| {
             let mut shape = t.shape().to_vec();
             shape[axis] /= 2;

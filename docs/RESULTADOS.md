@@ -630,6 +630,10 @@ Las diferencias son menores que las que hay entre dos rondas del mismo programa.
 
 - **DeepSeek V2 Lite** en `f32` no cabe en esta máquina. Entre inferllm-rs y llama.cpp hay 0,52 a 0,54 de media, y 0,43 entre llama.cpp leyendo los tokens juntos y llama.cpp leyéndolos de uno en uno: con 2 bits, el modelo cambia mucho con cualquier redondeo.
 
+- **Mamba 2 130M** (`AntonV/mamba2-130m-hf`) en `f32`, contra transformers en `f64`: 0,00004 como mucho entre los 10 primeros candidatos de 53 posiciones.
+- **Falcon-H1 Tiny 90M Instruct:** con el directorio original, 0,00001 como mucho contra transformers en `f64`. Con su GGUF en `BF16` tampoco se separa (menos de 0,0001) de transformers con esos mismos pesos; llama.cpp, 0,027 de media y 0,15 como mucho, y hasta 0,22 con su caché en `f16`. De ahí sale la diferencia de hasta 0,83 entre los dos programas que se vio en un texto.
+- **Jamba, RWKV 7 y Granite 4 H:** [en ARQUITECTURAS.md](ARQUITECTURAS.md#lista).
+
 Sin probar: un modelo publicado de las otras arquitecturas (V3, R1 y gpt-oss entre ellas), y textos largos.
 
 ## Dory 2.0 (`dory2`)

@@ -47,6 +47,6 @@ pub(super) const ARCH: Arch = Arch {
     layer: &[EXPERTS, COMMON, &[("post_attention_layernorm", "ffn_norm")]],
     alone: &[("mlp.moe_statics.e_score_correction_bias", "exp_probs_b.bias")],
     // What guesses several tokens at once.
-    remap: |remap| remap.exclude("^model\\.mtp_"),
+    remap: |remap, _| remap.exclude("^model\\.mtp_"),
     ..ernie4_5::ARCH
 };

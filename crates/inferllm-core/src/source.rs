@@ -68,6 +68,8 @@ pub struct Source {
     pub metadata: Metadata,
     /// The directory, if it is one of Hugging Face.
     pub dir: Option<PathBuf>,
+    /// Its `config.json`.
+    config: Json,
     /// Whether the file has the table of embeddings again as the output matrix.
     tied: bool,
     /// Whether the text is a part of a model that also reads images.
@@ -149,9 +151,9 @@ fn heads_of(metadata: &Metadata, arch: &Arch) -> usize {
 }
 
 /// From the names of Hugging Face to those of GGUF, and what GGUF stores in another way. If `tied`,
-/// the output matrix is left out. `heads` are those of the queries.
-fn names(tied: bool, arch: &Arch, moe: bool, heads: usize) -> Result<Remap> {
-    let remap = names_after(Remap::new(), tied, arch, moe)?;
+/// the output matrix is left out. `heads` are those of the queries, and `config` is `config.json`.
+fn names(tied: bool, arch: &Arch, moe: bool, heads: usize, config: &Json) -> Result<Remap> {
+    let remap = names_after(Remap::new(), tied, arch, moe, config)?;
     if !arch.by_head {
         return Ok(remap);
     }
@@ -166,10 +168,10 @@ fn names(tied: bool, arch: &Arch, moe: bool, heads: usize) -> Result<Remap> {
 /// to those that [`Model::with_config`] reads. For a language model inside a larger network: rename
 /// its part to these names first.
 pub fn gguf_names(remap: Remap, tied: bool) -> Result<Remap> {
-    names_after(remap, tied, arch::usual(), false)
+    names_after(remap, tied, arch::usual(), false, &Json::Null)
 }
 
-fn names_after(mut remap: Remap, tied: bool, arch: &Arch, moe: bool) -> Result<Remap> {
+fn names_after(mut remap: Remap, tied: bool, arch: &Arch, moe: bool, config: &Json) -> Result<Remap> {
     let escape = |s: &str| s.replace('.', "\\.");
     for (from, to) in GPTQMODEL {
         if moe && from == r"\.mlp\.(gate|up|down)\." {
@@ -238,7 +240,7 @@ fn names_after(mut remap: Remap, tied: bool, arch: &Arch, moe: bool) -> Result<R
     if offset != 0.0 {
         remap = remap.map("norm\\.weight$", move |t| &whole(t) + offset)?;
     }
-    (arch.remap)(remap)?
+    (arch.remap)(remap, config)?
         // Older files keep the frequencies, which the configuration gives.
         .exclude("rotary_emb\\.inv_freq$")?
         // For activations and caches in 4 or 8 bits, which stay in floating point here.
@@ -260,7 +262,8 @@ fn check(weights: &Weights, config: &Json, arch: &str) -> Result<()> {
         let known = (name.ends_with(".weight")
             || name.ends_with(".bias")
             || name.ends_with(".ssm_a")
-            || name.ends_with(".ssm_d"))
+            || name.ends_with(".ssm_d")
+            || name.ends_with(".ffn_norm"))
             && hugging_face_name(arch, name).is_some();
         if !known {
             return Err(bad(format!("tensor {name} is not supported{method}")));
@@ -280,8 +283,8 @@ fn check(weights: &Weights, config: &Json, arch: &str) -> Result<()> {
 
 /// Whether the output matrix is a copy of the table of embeddings. If a file says that they are
 /// the same but has two that differ, transformers uses both.
-fn repeats_the_table(path: &Path, arch: &Arch) -> Result<bool> {
-    let w = Weights::open(path)?.remap(names(false, arch, false, 0)?)?;
+fn repeats_the_table(path: &Path, arch: &Arch, config: &Json) -> Result<bool> {
+    let w = Weights::open(path)?.remap(names(false, arch, false, 0, config)?)?;
     if !w.contains(HEAD) || w.info(TABLE) != w.info(HEAD) {
         return Ok(false);
     }
@@ -316,7 +319,12 @@ fn bad(why: impl std::fmt::Display) -> Error {
 
 fn read_json(path: &Path) -> Result<Json> {
     let text = std::fs::read(path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
-    serde_json::from_slice(&text).map_err(|e| bad(format!("{}: {e}", path.display())))
+    // Python also writes `Infinity`, which is not JSON: Mamba 2 has one. It goes in as a text.
+    let quoted = || {
+        let text = String::from_utf8(text.clone()).ok()?.replace(" Infinity", " \"Infinity\"");
+        serde_json::from_str(&text).ok()
+    };
+    serde_json::from_slice(&text).or_else(|e| quoted().ok_or_else(|| bad(format!("{}: {e}", path.display()))))
 }
 
 impl Source {
@@ -384,6 +392,7 @@ impl Source {
                 weights,
                 metadata,
                 dir: None,
+                config: Json::Null,
                 tied: false,
                 part: false,
                 adapters: attached(&Remap::new()),
@@ -406,12 +415,12 @@ impl Source {
         let moe = metadata.contains_key(&format!("{}.expert_count", arch.name));
         let heads = heads_of(&metadata, arch);
         // If an adapter changes one of the two, they are no longer the same.
-        let tied = config["tie_word_embeddings"] == true && !table && !head && repeats_the_table(path, arch)?;
+        let tied = config["tie_word_embeddings"] == true && !table && !head && repeats_the_table(path, arch, &config)?;
         // Layers that guess several tokens at once come after the others.
         let (layers, more) = (config["num_hidden_layers"].as_u64().unwrap_or(0), config["num_nextn_predict_layers"].as_u64());
         let weights = (layers..layers + more.unwrap_or(0).min(8))
             .try_fold(weights, |w, i| w.remap(Remap::new().exclude(&format!("^model\\.layers\\.{i}\\."))?))?;
-        let weights = weights.remap(names(tied, arch, moe, heads)?)?;
+        let weights = weights.remap(names(tied, arch, moe, heads, &config)?)?;
         check(&weights, &config, arch.name)?;
         shared(&weights)?;
         let optional = |name: &str| {
@@ -433,7 +442,8 @@ impl Source {
             dir: Some(dir.to_path_buf()),
             tied,
             part,
-            adapters: attached(&names(tied, arch, moe, heads)?),
+            adapters: attached(&names(tied, arch, moe, heads, &config)?),
+            config,
             state: 0,
             experts: None,
             lend: true,
@@ -448,7 +458,7 @@ impl Source {
             Some(_) => {
                 let arch = self.metadata["general.architecture"].as_str().and_then(arch::named).expect("it was translated");
                 let moe = self.metadata.contains_key(&format!("{}.expert_count", arch.name));
-                Some(names(self.tied, arch, moe, heads_of(&self.metadata, arch))?)
+                Some(names(self.tied, arch, moe, heads_of(&self.metadata, arch), &self.config)?)
             }
         };
         Ok(Naming(remap))
@@ -623,7 +633,7 @@ impl Source {
         }
         let config = Config::from_metadata(&self.metadata)?;
         let arch = arch::named(&config.arch).expect("it was read");
-        let mut remap = names(self.tied, arch, config.moe.is_some(), config.heads)?;
+        let mut remap = names(self.tied, arch, config.moe.is_some(), config.heads, &self.config)?;
         if config.rope.interleaved && !arch.same_rows {
             let (heads, kv_heads) = (config.heads, config.kv_heads);
             remap = remap
@@ -640,6 +650,15 @@ impl Source {
                     "{name}: GGUF has no {storage}, choose another with --quant"
                 )));
             };
+            // llama.cpp has in two the matrix of Granite whose first half is the gate.
+            if let ("granitehybrid", Some(layer)) = (arch.name, name.strip_suffix(".ffn_up.weight")) {
+                let (w, half) = (weights.weight(name)?, t.shape()[0] / 2);
+                for (part, at) in [("gate", 0), ("up", half)] {
+                    let Weight::Tensor(t) = w.rows(at, half)? else { unreachable!("it was one") };
+                    tensors.insert(format!("{layer}.ffn_{part}.weight"), t);
+                }
+                continue;
+            }
             // llama.cpp multiplies by vectors in F32 only.
             let t = if t.rank() == 1 {
                 t.to_dtype(DType::F32)
@@ -881,7 +900,7 @@ mod tests {
         forja::io::save(&file, &theirs.map(one).into()).unwrap();
         let w = Weights::open(&file)
             .unwrap()
-            .remap(names(false, arch::usual(), false, 0).unwrap())
+            .remap(names(false, arch::usual(), false, 0, &Json::Null).unwrap())
             .unwrap();
         let ours = [
             "blk.1.attn_k",

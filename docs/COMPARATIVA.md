@@ -4,38 +4,37 @@ A 1 de enero de 2027. La columna de llama.cpp sale de leer sus fuentes (las de l
 
 - ✅ está, y comprobado
 - 🟡 está a medias, o sin probar en un modelo publicado o en ese hardware
-- 🔧 escribiéndose ahora
 - ❌ no está
 
 ## Familias de modelos
 
 ✅ es un modelo publicado, comparado con llama.cpp o transformers. 🟡, solo un modelo pequeño con pesos al azar, comparado con transformers. **llama.cpp tiene todas estas** menos Dory 2.0. Solo texto: aquí no hay imagen ni sonido. La lista entera, con las que nadie ha empezado, está en [ARQUITECTURAS.md](ARQUITECTURAS.md#lista).
 
-| Familia | Funciona | En obras 🔧 | Falta ❌ |
-|---|---|---|---|
-| LLaMA y derivados (Falcon 3, SmolLM 2, DeepSeek Coder) | ✅ `llama` | | LLaMA 4 |
-| Mistral | ✅ Mistral, Ministral 3 · 🟡 Mixtral | | Mistral 4, Mistral Large 4 |
-| Qwen | ✅ Qwen 2.5, Qwen 3 · 🟡 Qwen3-MoE (uno de 0,6B funciona, sin comparar su texto), Qwen2-MoE, Qwen 3.5 | | Qwen3-Next, Qwen 3.5 MoE, los de imagen |
-| Gemma | ✅ 1, 2 y 3 | | 3n, 4 |
-| DeepSeek | ✅ V2 · 🟡 V3, R1 | | V1, V3.2, V4 |
-| OpenAI | 🟡 gpt-oss | | GPT-2 |
-| GLM | 🟡 GLM 4; GLM 4.5 a 4.7 (`glm4moe`) | | GLM 5, ChatGLM |
-| Phi | 🟡 Phi 2, Phi 3 (hasta 4K o 16K) | | Phi 3 de 128K, Phi MoE |
-| Cohere | 🟡 Command R, Command R7B (`cohere2`), `cohere2moe` | | |
-| AllenAI | ✅ OLMo 2 · 🟡 OLMo, OLMo 3, OLMoE | | |
-| IBM Granite | ✅ Granite 4 denso · ✅ Granite 3 con expertos · 🟡 Granite 3 | Granite 4 híbrido | Granite Switch y SWA |
-| Baidu ERNIE 4.5 | ✅ denso · 🟡 con expertos | | |
-| NVIDIA | ✅ Dory 2.0 (llama.cpp, en un pull request) · 🟡 Nemotron | | Nemotron-H |
-| LG EXAONE | 🟡 EXAONE 4 | | EXAONE 3, MoE |
-| Stability y EleutherAI | ✅ Pythia (`gptneox`), StableLM 2 | | |
-| Código | 🟡 StarCoder 2 | | StarCoder 1, CodeShell, Refact |
-| Otras densas | 🟡 SmolLM 3, Seed-OSS, Arcee, Hunyuan (Hy-MT2) | | InternLM 2, Baichuan, Bloom, MPT, Orion... |
-| Otros expertos | 🟡 dots.llm1 | | MiniMax, Kimi, Grok, DBRX, Hunyuan MoE... |
-| Recurrentes | ✅ Mamba | Mamba 2, RWKV 7 | RWKV 6, LFM 2, Kimi Linear |
-| Híbridas | | Falcon-H1, Jamba | Plamo 2, Zaya |
-| Encoders y embeddings | | | BERT, ModernBERT, T5, Jina, Nomic |
-| Difusión de texto | | | Dream, LLaDA |
-| **Una que el programa no trae** | ✅ `--arch ARCHIVO.json`, sin recompilar; llama.cpp no lo tiene | | |
+| Familia | Funciona | Falta ❌ |
+|---|---|---|
+| LLaMA y derivados (Falcon 3, SmolLM 2, DeepSeek Coder) | ✅ `llama` | LLaMA 4 |
+| Mistral | ✅ Mistral, Ministral 3 · 🟡 Mixtral | Mistral 4, Mistral Large 4 |
+| Qwen | ✅ Qwen 2.5, Qwen 3 · 🟡 Qwen3-MoE (uno de 0,6B funciona, sin comparar su texto), Qwen2-MoE, Qwen 3.5 | Qwen3-Next, Qwen 3.5 MoE, los de imagen |
+| Gemma | ✅ 1, 2 y 3 | 3n, 4 |
+| DeepSeek | ✅ V2 · 🟡 V3, R1 | V1, V3.2, V4 |
+| OpenAI | 🟡 gpt-oss | GPT-2 |
+| GLM | 🟡 GLM 4; GLM 4.5 a 4.7 (`glm4moe`) | GLM 5, ChatGLM |
+| Phi | 🟡 Phi 2, Phi 3 (hasta 4K o 16K) | Phi 3 de 128K, Phi MoE |
+| Cohere | 🟡 Command R, Command R7B (`cohere2`), `cohere2moe` | |
+| AllenAI | ✅ OLMo 2 · 🟡 OLMo, OLMo 3, OLMoE | |
+| IBM Granite | ✅ Granite 4, denso e híbrido (4 H), y Granite 3 con expertos · 🟡 Granite 3 | Granite Switch y SWA |
+| Baidu ERNIE 4.5 | ✅ denso · 🟡 con expertos | |
+| NVIDIA | ✅ Dory 2.0 (llama.cpp, en un pull request) · 🟡 Nemotron | Nemotron-H |
+| LG EXAONE | 🟡 EXAONE 4 | EXAONE 3, MoE |
+| Stability y EleutherAI | ✅ Pythia (`gptneox`), StableLM 2 | |
+| Código | 🟡 StarCoder 2 | StarCoder 1, CodeShell, Refact |
+| Otras densas | 🟡 SmolLM 3, Seed-OSS, Arcee, Hunyuan (Hy-MT2) | InternLM 2, Baichuan, Bloom, MPT, Orion... |
+| Otros expertos | 🟡 dots.llm1 | MiniMax, Kimi, Grok, DBRX, Hunyuan MoE... |
+| Recurrentes | ✅ Mamba, Mamba 2, RWKV 7 | RWKV 6, LFM 2, Kimi Linear |
+| Híbridas | ✅ Falcon-H1, Jamba | Plamo 2, Zaya |
+| Encoders y embeddings | | BERT, ModernBERT, T5, Jina, Nomic |
+| Difusión de texto | | Dream, LLaDA |
+| **Una que el programa no trae** | ✅ `--arch ARCHIVO.json`, sin recompilar; llama.cpp no lo tiene | |
 
 ## Archivos y cuantización
 

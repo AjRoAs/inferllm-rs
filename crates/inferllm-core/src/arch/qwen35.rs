@@ -46,8 +46,8 @@ pub(super) const ARCH: Arch = Arch {
     ],
     alone: &[("linear_attn.A_log", "ssm_a"), ("linear_attn.dt_bias", "ssm_dt.bias")],
     // All the norms but that of the linear attention are stored as what is added to 1.
-    remap: |remap| {
-        with_states(remap.map("(^output|_q|_k|attn|attention)_norm\\.weight$", |t| &whole(t) + 1.0)?)
+    remap: |remap, config| {
+        with_states(remap.map("(^output|_q|_k|attn|attention)_norm\\.weight$", |t| &whole(t) + 1.0)?, config)
     },
     ..Arch::USUAL
 };

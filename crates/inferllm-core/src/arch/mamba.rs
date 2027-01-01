@@ -1,7 +1,7 @@
 //! Mamba 1: every layer is one of [`crate::mamba`], with neither attention nor a feed-forward layer.
 
-use super::{Arch, with_states};
-use crate::mamba::MambaShape;
+use super::{Arch, Keys, with_states};
+use crate::mamba::{MambaShape, Place, Recurrent, RecurrentKind};
 use crate::model::Config;
 use crate::source::Metadata;
 use crate::source::config::{int, need};
@@ -17,12 +17,7 @@ pub(super) const ARCH: Arch = Arch {
         let or = |key: &str, usual: usize| k.num(key).map_or(usual, |v| v as usize);
         let mut c = Config::plain(k.arch.name, layers, embd, or("context_length", 4096));
         c.eps = k.num("attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32;
-        c.mamba = Some(MambaShape {
-            inner: or("ssm.inner_size", embd * 2),
-            state: or("ssm.state_size", 16),
-            conv: or("ssm.conv_kernel", 4),
-            dt_rank: or("ssm.time_step_rank", embd.div_ceil(16)),
-        });
+        c.recurrent = Some(Recurrent { kind: RecurrentKind::Mamba(shape(k)?), layers: vec![true; layers], place: Place::Alone });
         Ok(c)
     },
     translate,
@@ -40,6 +35,19 @@ pub(super) const ARCH: Arch = Arch {
     remap: with_states,
     ..Arch::USUAL
 };
+
+/// The sizes of the layers.
+pub(super) fn shape(k: &Keys) -> Result<MambaShape> {
+    let embd = k.int("embedding_length")?;
+    let or = |key: &str, usual: usize| k.num(key).map_or(usual, |v| v as usize);
+    Ok(MambaShape {
+        inner: or("ssm.inner_size", embd * 2),
+        state: or("ssm.state_size", 16),
+        conv: or("ssm.conv_kernel", 4),
+        dt_rank: or("ssm.time_step_rank", embd.div_ceil(16)),
+        norms: None,
+    })
+}
 
 fn translate(arch: &Arch, config: &Json) -> Result<Metadata> {
     let embd = need(config, "hidden_size")?;

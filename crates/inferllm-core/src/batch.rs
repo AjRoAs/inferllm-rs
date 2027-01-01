@@ -1377,7 +1377,7 @@ mod tests {
     /// with room on the host only those of the step are read again, or those since a point if the state is linear.
     #[test]
     fn texts_go_on_after_a_step_cut_short() {
-        for name in ["small-qwen3moe", "small-qwen35", "small-mamba"] {
+        for name in ["small-qwen3moe", "small-qwen35", "small-mamba", "small-mamba2", "small-granitehybrid-experts", "small-falcon-h1"] {
             let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data").join(name);
             let source = Source::open(dir, &forja::Setup::from_args(&mut vec!["--device=cpu".to_string()]).unwrap()).unwrap();
             let (model, tokenizer) = (source.load().unwrap(), source.tokenizer().unwrap());
@@ -1434,7 +1434,7 @@ mod tests {
     /// prompts of several steps, others beside them, what the caches have and steps cut short.
     #[test]
     fn prompts_have_logprobs() {
-        for name in ["small-qwen3moe", "small-qwen35", "small-mamba"] {
+        for name in ["small-qwen3moe", "small-qwen35", "small-mamba", "small-mamba2", "small-granitehybrid-experts", "small-falcon-h1"] {
             let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data").join(name);
             let source = Source::open(dir, &forja::Setup::from_args(&mut vec!["--device=cpu".to_string()]).unwrap()).unwrap();
             let (model, tokenizer) = (source.load().unwrap(), source.tokenizer().unwrap());

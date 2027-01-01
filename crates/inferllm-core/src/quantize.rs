@@ -45,7 +45,7 @@ pub fn quantize(
     mut each: impl FnMut(usize),
 ) -> Result<BTreeMap<String, Tensor>> {
     let c = &model.config;
-    if c.delta.is_some() || c.mamba.is_some() || c.moe.is_some() || c.latent.is_some() || c.looped.is_some() {
+    if c.delta.is_some() || c.recurrent.is_some() || c.moe.is_some() || c.latent.is_some() || c.looped.is_some() {
         let why = "GPTQ and AWQ of a model with linear or latent attention, Mamba or MoE are not supported";
         return Err(Error::Format(why.into()));
     }
@@ -165,7 +165,7 @@ fn distance(inputs: &[Tensor], exact: &[Tensor], run: impl Fn(&Tensor) -> Tensor
 fn attention(layer: &mut Layer) -> &mut Attention {
     match &mut layer.mixer {
         Mixer::Attention(a) => a,
-        Mixer::Delta(_) | Mixer::Mamba(_) | Mixer::Latent(_) => unreachable!("refused before"),
+        Mixer::Delta(_) | Mixer::Recurrent(_) | Mixer::Latent(_) => unreachable!("refused before"),
     }
 }
 
