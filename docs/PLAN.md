@@ -167,7 +167,7 @@ Las imágenes y el audio son entrada no fiable: límite de bytes, de píxeles y 
 | Qué | Lo tienen | Notas |
 |---|---|---|
 | Expertos en la GPU sin leer los índices en la CPU | llama.cpp, vLLM | En forja. Primero medir: hoy se calculan de uno en uno |
-| Expertos en RAM y el resto en la GPU | llama.cpp, Strata, inferrax | Hecho: los justos para que quepa lo demás, o `--n-cpu-moe`. Falta medirlo en una GPU, y tener en ella los más usados |
+| Expertos en RAM y el resto en la GPU | llama.cpp, Strata, inferrax | Hecho: los justos para que quepa lo demás, o `--n-cpu-moe`, con copias en la GPU de los más usados. Falta medirlo en una GPU, y ver si entonces conviene sacar los expertos de más capas: con los justos sobra poco sitio para copias |
 | Capas densas en SSD | llama.cpp (por el mapeo) | Hecho en CPU (`forja::io::Pager`), y con `cuda:0+cpu` van del SSD a la GPU al leer prompts. Los expertos van de uno en uno, y solo los que reciben 32 tokens o más. También las de Mamba y atención lineal, cuyo estado vuelve a la RAM. Falta medirlo en una GPU. Al escribir, token a token, las calcula la CPU: el PCIe suele ir más lento que la RAM |
 | Expertos en SSD | Strata, inferrax | Hecho en CPU (`forja::io::Residents`): los más usados se quedan en la RAM y los demás se leen al usarlos. De 3 a 4 veces más rápido que antes si faltan 100 MiB de 490 ([medidas](RESULTADOS.md#expertos-que-no-caben-en-la-ram)). Falta medirlo con un modelo de muchos GiB |
 | Caché KV en 8 y 4 bits | llama.cpp, vLLM | 8 bits hecho (`--cache q8_0`), con kernels de CPU y GPU. Falta probarlo y medirlo en una GPU real. En 4 bits las claves [rompen Qwen3](RESULTADOS.md#caché-en-4-bits-descartada); solo valdría para los valores, con un 24 % menos de memoria |
@@ -175,11 +175,11 @@ Las imágenes y el audio son entrada no fiable: límite de bytes, de píxeles y 
 | Repartir cada matriz entre GPU | llama.cpp, vLLM | `forja::collective` ya tiene las sumas y los repartos |
 | Paralelismo de datos y de expertos, varias máquinas | vLLM | `forja-remote` es la base. Lo último |
 
-**Expertos fuera de la GPU:** una caché con tope, que protege a los que se reutilizan. Los que usa el paso en curso no se pueden desalojar, y la lectura anticipada se detiene si no cabe: en inferrax los pisaba y daba logits malos sin error ([issue 55](https://github.com/erfanzar/inferrax/issues/55)). El test compara los logits con una caché menor que los expertos de una capa. Antes de diseñarla hay que medir PCIe: inferrax trabaja con memoria unificada.
+**Expertos fuera de la GPU** (hecho, sin medir: `Copies` en `model.rs`, con la cuenta de `forja::io::Uses`): una caché con tope, que protege a los que se reutilizan. Los que usa el paso en curso no se pueden desalojar, y la lectura anticipada se detiene si no cabe: en inferrax los pisaba y daba logits malos sin error ([issue 55](https://github.com/erfanzar/inferrax/issues/55)). El test compara los logits con una caché menor que los expertos de una capa. Antes de diseñarla hay que medir PCIe: inferrax trabaja con memoria unificada.
 
 - **El experto que falta se calcula en la CPU**, a la vez que la GPU, en vez de copiarlo: así lo hacen Strata, RustingStrata, bloomery y ktransformers.
-- **Los residentes se eligen por uso reciente**, y se cambian solo entre pasos y con margen, para que no vayan y vengan. bloomery dice pasar de 29 a 44 tokens/s con esto en DeepSeek V4.1. Para los tests hace falta un modo con los expertos fijos.
-- **La caché KV y los expertos se reparten la misma VRAM**: el reparto se decide junto.
+- **Los residentes se eligen por uso reciente**, y se cambian solo entre pasos y con margen, para que no vayan y vengan. bloomery dice pasar de 29 a 44 tokens/s con esto en DeepSeek V4.1. Aquí entre dos pasadas van como mucho 64 MiB, y un experto echa a otro si recibe 32 tokens recientes más. Los tests los dejan fijos.
+- **La caché KV y los expertos se reparten la misma VRAM**: el reparto se decide junto. La caché va primero: su sitio se aparta al cargar, la memoria libre se mide en cada pasada, y si se acaba, las copias se quedan en la mitad. Con pesos en bloques de 4 bits, la CPU y la GPU no redondean igual, así que con copias el texto puede cambiar como cambia entre las dos: con Qwen3-0.6B-MoE `Q4_K_M` y Vulkan por software, en 66 tokens, la perplejidad es 174,8 con todos los expertos en la CPU y 177,5 con copias (error de 86).
 - **En SSD, dejar la caché de páginas al sistema.** A bloomery le fue peor con `mlock`, con `O_DIRECT` y con más lectura anticipada.
 
 ## Qué falta en forja

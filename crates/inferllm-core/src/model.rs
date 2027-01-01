@@ -14,14 +14,14 @@ use crate::arch::{self, Keys};
 use crate::delta::{DeltaNet, DeltaShape, DeltaState};
 use crate::dory::{LoopShape, Looped};
 use crate::mamba::{MambaLayer, MambaShape, MambaState};
-use crate::source::{Metadata, ROPE_FACTORS};
+use crate::source::{Metadata, ROPE_FACTORS, WORK};
 use forja::io::gguf::{Gguf, Value};
-use forja::io::{LowRank, Pager, Residents, Weight, Weights};
+use forja::io::{LowRank, Pager, Residents, Uses, Weight, Weights};
 use forja::nn::{AttentionOptions, KvCache, KvPool, PoolStep, Projected, Rope, Yarn, route};
 use forja::{DType, Device, Error, Result, Tensor};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 /// How a model reads more positions than it was trained with.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -473,6 +473,79 @@ pub(crate) struct MoeLayer {
     pub kept: Option<(Arc<Residents>, usize)>,
     /// Bytes that the rest of the model reads from the file.
     pub rest: usize,
+    /// With experts on the CPU and the rest of the layer on a GPU: those that it has copies of, and the number of the first
+    /// one of this layer there.
+    pub copies: Option<(Arc<Copies>, usize)>,
+}
+
+/// An expert that a GPU has a copy of.
+type Copied = Option<Arc<[Linear; 3]>>;
+
+/// The experts of the CPU that are used the most, copied on the GPU that has the rest of their layers. Which ones only
+/// depends on what the model has read since it was loaded and on the memory that is free.
+pub(crate) struct Copies {
+    device: Device,
+    experts: Vec<[Linear; 3]>,
+    state: Mutex<Copying>,
+}
+
+struct Copying {
+    uses: Uses,
+    copied: Vec<Copied>,
+    /// Bytes that they may take.
+    most: usize,
+    /// Bytes that are copied between two passes; with 0 they are always the same.
+    step: usize,
+}
+
+/// The bytes of experts that go to a GPU before a pass: a few milliseconds.
+const COPIED: usize = 64 << 20;
+
+impl Copies {
+    fn state(&self) -> MutexGuard<'_, Copying> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Before a pass, changes some experts for others that are used more. Never later: those that a pass uses are there
+    /// until it ends. The memory is measured again, because the caches grow and come first, and so do other programs.
+    fn change(&self) {
+        let s = &mut *self.state();
+        let free = self.device.free_memory().map(|m| (s.uses.held() + m.free as usize).saturating_sub(WORK));
+        let gone = s.uses.resize(free.map_or(s.most, |free| free.min(s.most)));
+        gone.into_iter().for_each(|i| s.copied[i] = None);
+        if s.step == 0 {
+            return;
+        }
+        // A copy pays when the expert gets so many tokens more than without it.
+        let (gone, come) = s.uses.change(s.step, LENT as f64);
+        gone.into_iter().for_each(|i| s.copied[i] = None);
+        for i in come {
+            s.copied[i] = Some(Arc::new(self.experts[i].each_ref().map(|l| l.to_device(&self.device))));
+        }
+    }
+
+    /// Notes how many tokens each expert gets, from number `first` on, and gives the copies that there are of them.
+    fn take(&self, first: usize, tokens: impl Iterator<Item = usize>) -> Vec<Copied> {
+        let s = &mut *self.state();
+        let one = |(i, tokens)| {
+            if tokens == 0 {
+                return None;
+            }
+            s.uses.add(i, tokens);
+            s.copied[i].clone()
+        };
+        (first..).zip(tokens).map(one).collect()
+    }
+
+    /// Leaves half of what it has, for good. Says whether there was something.
+    fn halve(&self) -> bool {
+        let s = &mut *self.state();
+        let held = s.uses.held();
+        s.most = held / 2;
+        let gone = s.uses.resize(s.most);
+        gone.into_iter().for_each(|i| s.copied[i] = None);
+        held > 0
+    }
 }
 
 /// The bytes of experts that are asked to the disk before they are used: enough for it to have several reads to do.
@@ -558,6 +631,7 @@ impl MoeLayer {
             lend: false,
             kept: None,
             rest: 0,
+            copies: None,
         })
     }
 
@@ -595,10 +669,14 @@ impl MoeLayer {
             buckets[expert as usize].0.push((slot / k) as u32);
             buckets[expert as usize].1.push(slot as u32);
         }
-        // What the experts of some buckets add, computed on `device`.
+        let copied = match &self.copies {
+            Some((copies, first)) => copies.take(*first, buckets.iter().map(|b| b.0.len())),
+            None => vec![None; buckets.len()],
+        };
+        // What some of the experts add, computed on `device`.
         // As `forja::nn::Moe`: all are gathered and put back at once, because adding those of each expert copies the output.
         let run = |device: &Device, h: &Tensor, shares: &Tensor, mine: &dyn Fn(usize) -> bool| {
-            let mine: Vec<usize> = (0..buckets.len()).filter(|&e| !buckets[e].0.is_empty() && mine(buckets[e].0.len())).collect();
+            let mine: Vec<usize> = (0..buckets.len()).filter(|&e| !buckets[e].0.is_empty() && mine(e)).collect();
             let gathered: Vec<u32> = mine.iter().flat_map(|&e| buckets[e].0.iter().copied()).collect();
             let count = gathered.len();
             let gathered = h.select(&gathered);
@@ -609,7 +687,7 @@ impl MoeLayer {
                 ends.push(at + buckets[e].1.len());
             }
             let compute = |n: usize| {
-                let expert = &self.experts[mine[n]];
+                let expert = copied[mine[n]].as_deref().unwrap_or(&self.experts[mine[n]]);
                 let x = gathered.narrow(0, ends[n], ends[n + 1] - ends[n]);
                 let y = match expert[0].weight.device() == device {
                     true => MoeLayer::run_expert(expert, &x, gelu),
@@ -621,19 +699,20 @@ impl MoeLayer {
             let mut parts: Vec<Tensor> = Vec::new();
             while parts.len() < mine.len() {
                 let (from, mut to) = (parts.len(), mine.len());
+                let read = |e: &&usize| copied[**e].is_none();
                 if let Some((kept, first)) = &self.kept {
                     // As many as are asked to the disk at once.
                     let mut coming = 0;
                     let more = |&&e: &&usize| {
-                        coming += kept.bytes(first + e);
+                        coming += if read(&&e) { kept.bytes(first + e) } else { 0 };
                         coming <= ASKED
                     };
                     to = from + mine[from..].iter().take_while(more).count().max(1);
-                    mine[from..to].iter().for_each(|e| kept.ask(first + e));
+                    mine[from..to].iter().filter(read).for_each(|e| kept.ask(first + e));
                 }
                 parts.extend(device.at_once(&costs[from..to], |i| compute(from + i)));
                 if let Some((kept, first)) = &self.kept {
-                    mine[from..to].iter().for_each(|e| kept.used(first + e));
+                    mine[from..to].iter().filter(read).for_each(|e| kept.used(first + e));
                 }
             }
             if count < tokens * k {
@@ -644,15 +723,19 @@ impl MoeLayer {
             let each = parts.index_select(0, &back).reshape(&[tokens, k, embd]);
             (&each * &shares.unsqueeze(-1)).sum_axis(1).reshape(&[tokens, embd])
         };
-        let many = |tokens: usize| self.lend && tokens >= LENT;
-        let counts = || buckets.iter().map(|b| b.0.len()).filter(|&n| n > 0);
+        let many = |e: usize| copied[e].is_some() || self.lend && buckets[e].0.len() >= LENT;
+        let used = || (0..buckets.len()).filter(|&e| !buckets[e].0.is_empty());
         // What the host needs goes first: reading it later would wait for the experts at work on the GPU.
-        let moved = counts().any(|n| !many(n)).then(|| match there != from {
+        let moved = used().any(|e| !many(e)).then(|| match there != from {
             true => (h.to_dtype(DType::F32).to_device(there), routing.weights.to_device(there)),
             false => (h.clone(), routing.weights.clone()),
         });
-        let lent = counts().any(many).then(|| run(from, h, &routing.weights, &many));
-        let own = moved.map(|(h, shares)| run(there, &h, &shares, &|n| !many(n)).to_device(from));
+        let lent = used().any(many).then(|| run(from, h, &routing.weights, &many));
+        if lent.is_some() && moved.is_some() {
+            // At the same time: what the GPU has to do must be on its way.
+            from.flush().unwrap_or_else(|e| panic!("{e}"));
+        }
+        let own = moved.map(|(h, shares)| run(there, &h, &shares, &|e| !many(e)).to_device(from));
         let mut out = match (lent, own) {
             (Some(a), Some(b)) => &a + &b,
             (a, b) => a.or(b).expect("every token has an expert"),
@@ -908,6 +991,8 @@ pub struct Model {
     pager: Option<Arc<Pager>>,
     /// The GPU that computes the layers of the CPU for long inputs: see [`Model::lend`].
     lender: Option<Device>,
+    /// One for each GPU with layers whose experts are on the CPU.
+    copies: Vec<Arc<Copies>>,
 }
 
 /// The tokens from which a GPU computes a layer of the CPU, as in llama.cpp: the weights go there once for all of them.
@@ -1562,6 +1647,7 @@ impl Model {
             adapters: Vec::new(),
             pager: None,
             lender: None,
+            copies: Vec::new(),
         })
     }
 
@@ -1634,6 +1720,62 @@ impl Model {
         }
     }
 
+    /// Keeps on each GPU copies of the experts on the CPU of its layers that are used the most, in what `room` leaves after
+    /// what [`Model::lend`] needs. They change between passes, and the CPU computes the experts that are missing at the same
+    /// time as the GPU the others. Says the bytes that they may take, and those of all the experts of the CPU.
+    pub(crate) fn copy_experts(&mut self, room: impl Fn(&Device, usize) -> Option<usize>) -> Option<(usize, usize)> {
+        let apart = || self.layers.iter().filter(|l| !l.apart().is_empty());
+        // The strength of an adapter can change, and a copy would stay as it was.
+        if apart().flat_map(Layer::apart).flatten().any(|l| matches!(l.weight, Weight::Lora(_))) {
+            return None;
+        }
+        let largest = self.layers.iter().map(Layer::lent_bytes).max()?;
+        let mut gpus: Vec<Device> = Vec::new();
+        for gpu in apart().map(Layer::device).filter(|d| **d != Device::cpu()) {
+            if !gpus.contains(gpu) {
+                gpus.push(gpu.clone());
+            }
+        }
+        let (mut most, mut all) = (0, 0);
+        for gpu in gpus {
+            let count = self.layers.iter().filter(|l| *l.device() == gpu).count();
+            // Without knowing what is free, none.
+            let room = room(&gpu, count).map_or(0, |room| room.saturating_sub(3 * largest));
+            let bytes = self.copy_to(&gpu, room, COPIED);
+            most += room.min(bytes);
+            all += bytes;
+        }
+        (most > 0).then_some((most, all))
+    }
+
+    /// [`Model::copy_experts`] on one GPU, with `most` bytes and `step` of them at a time. Says the bytes of the experts.
+    fn copy_to(&mut self, gpu: &Device, most: usize, step: usize) -> usize {
+        let of = |l: &&mut Layer| l.device() == gpu && !l.apart().is_empty();
+        let mut layers: Vec<&mut Layer> = self.layers.iter_mut().filter(of).collect();
+        let experts: Vec<[Linear; 3]> = layers.iter().flat_map(|l| l.apart()).cloned().collect();
+        let sizes: Vec<usize> = experts.iter().map(|e| e.iter().map(|l| l.weight.bytes()).sum()).collect();
+        let all = sizes.iter().sum();
+        if sizes.iter().min().is_none_or(|&least| least > most) {
+            return all;
+        }
+        let state = Copying { copied: vec![None; sizes.len()], uses: Uses::new(sizes, most), most, step };
+        let copies = Arc::new(Copies { device: gpu.clone(), experts, state: Mutex::new(state) });
+        let mut first = 0;
+        for l in &mut layers {
+            if let Feed::Moe(m) = &mut l.feed {
+                m.copies = Some((copies.clone(), first));
+                first += m.experts.len();
+            }
+        }
+        self.copies.push(copies);
+        all
+    }
+
+    /// Gives back half of the memory of the copies of experts, if there are any, and they do not take it again.
+    pub(crate) fn fewer_copies(&self) -> bool {
+        self.copies.iter().filter(|c| c.halve()).count() > 0
+    }
+
     /// Notes which adapters the weights came with, in the order they were added.
     pub(crate) fn attach(&mut self, adapters: &[Attached]) {
         self.adapters = adapters.to_vec();
@@ -1696,6 +1838,7 @@ impl Model {
             adapters: Vec::new(),
             pager: self.pager.clone(),
             lender: self.lender.clone(),
+            copies: self.copies.clone(),
         })
     }
 
@@ -1932,6 +2075,7 @@ impl Model {
             own.iter_mut().for_each(|(rows, s)| s.pos += *rows);
             return x;
         }
+        self.copies.iter().for_each(|c| c.change());
         let mut positions = Vec::new();
         let mut pool = next.map(|(pool, ids)| {
             let step = pool.step(ids);
@@ -2186,6 +2330,78 @@ mod tests {
                     assert!(e <= most * top, "{name} in {cache:?}, {i}: {e} of {top}");
                 }
             }
+        }
+    }
+
+    /// With the experts on the CPU and the rest on the device of the tests, and there copies of fewer experts than a layer
+    /// has: whichever they are, and however they change, the logits are those of the CPU.
+    #[test]
+    fn copies_of_experts_compute_the_same() {
+        use super::{Copies, Device, LENT, Part};
+        let id = std::env::var("FORJA_TEST_DEVICE").unwrap_or_else(|_| "cpu".into());
+        let device = Device::open(&id).unwrap();
+        for name in ["qwen2moe", "qwen3moe", "mixtral"] {
+            let dir = format!("{}/../../tests/data/small-{name}", env!("CARGO_MANIFEST_DIR"));
+            let setup = forja::Setup::from_args(&mut vec!["--device=cpu".to_string()]).unwrap();
+            let source = Source::open(dir, &setup).unwrap();
+            let model = source.load().unwrap();
+            let split = |most: usize, step: usize| {
+                let mut split = source.load().unwrap();
+                split.layers.iter_mut().for_each(|l| *l = l.lent(&device));
+                split.lend_to(device.clone());
+                split.copy_to(&device, most, step);
+                split
+            };
+            let text: Vec<u32> = (0..300).map(|t| ((t * t * 7 + t) % model.vocabulary()) as u32).collect();
+            let run = |model: &super::Model, seen: &mut dyn FnMut(Vec<usize>)| {
+                let (mut session, mut at, mut out) = (model.session(None), 0, Vec::new());
+                for rows in [LENT + 8, 1, 1, 3, 70, 1, 2, 1, 1, 9, 1, 1, 1, 50, 1, 1] {
+                    let part = Part { tokens: &text[at..at + rows], session: &mut session, logits: rows.min(4) };
+                    out.extend(forja::no_grad(|| model.forward_batch(None, &mut [part])).unwrap().to_vec());
+                    at += rows;
+                    model.copies.iter().for_each(|c| seen(held(c)));
+                }
+                out
+            };
+            fn held(c: &Copies) -> Vec<usize> {
+                let s = c.state();
+                let held: Vec<usize> = (0..s.copied.len()).filter(|&i| s.copied[i].is_some()).collect();
+                let bytes = |&i: &usize| c.experts[i].iter().map(|l| l.weight.bytes()).sum::<usize>();
+                assert!(s.step == 0 || held.iter().map(bytes).sum::<usize>() == s.uses.held() && s.uses.held() <= s.most);
+                held
+            }
+            let want = run(&model, &mut |_| panic!("the CPU has no copies"));
+            let top = want.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            // As in the test above: sums of up to 256 products in F32, a few of them one after another.
+            let same = |got: &[f32], what: &str| {
+                let e = want.iter().zip(got).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                assert!(want.len() == got.len() && e <= 2e-5 * top, "{name}, {what}: {e} of {top}");
+            };
+            let each = model.layers[0].apart()[0].iter().map(|l| l.weight.bytes()).sum::<usize>();
+            let count = model.layers[0].apart().len();
+
+            let changing = split(2 * each + each / 2, each);
+            let mut seen = Vec::new();
+            same(&run(&changing, &mut |now| seen.push(now)), "changing");
+            assert!(count > 2 && seen[0].is_empty() && seen[1].len() == 1 && seen[2..].iter().all(|s| s.len() == 2), "{seen:?}");
+            // Without memory they go, and do not come back.
+            assert!(changing.fewer_copies());
+            same(&run(&changing, &mut |now| assert!(now.len() <= 1)), "fewer");
+            while changing.fewer_copies() {}
+            same(&run(&changing, &mut |now| assert!(now.is_empty())), "none");
+
+            // Always the same ones: some of a layer, all of one, and all.
+            for fixed in [vec![0, count + 1], (0..count).collect(), (0..2 * count).collect()] {
+                let model = split(usize::MAX, 0);
+                let copies = &model.copies[0];
+                for &i in &fixed {
+                    copies.state().copied[i] = Some(copies.experts[i].each_ref().map(|l| l.to_device(&device)).into());
+                }
+                let got = run(&model, &mut |now| assert_eq!(now, fixed));
+                same(&got, &format!("{fixed:?}"));
+                assert!(got == run(&model, &mut |_| ()), "what it read before changes the logits");
+            }
+            assert!(split(each - 1, each).copies.is_empty(), "no room for one");
         }
     }
 

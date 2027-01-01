@@ -980,7 +980,7 @@ impl<'a> Batch<'a> {
     }
 
     /// After a step of `takes` cut short, which leaves caches half written. Without memory, those that nobody uses go
-    /// first, after what the draft model has, and then the newest text goes back to the queue until another one ends; what they had waits on the host,
+    /// first, after the copies of experts and what the draft model has, and then the newest text goes back to the queue until another one ends; what they had waits on the host,
     /// if it may: see [`Batch::park`]. The others go on from where they were. A text that does not fit alone, not even
     /// with nothing else on the device, fails, and so do all of them if the device has another problem.
     fn recover(&mut self, e: Error, takes: &[usize], events: &mut Vec<(u64, Event)>) {
@@ -1003,6 +1003,10 @@ impl<'a> Batch<'a> {
                 }
             };
             slot.seen.truncate(len);
+        }
+        // The CPU can compute the experts that the GPU has copies of.
+        if self.model.fewer_copies() {
+            return;
         }
         // What the draft model has read can be read again soon, and the texts do without it.
         if let Some(drafter) = self.drafter.as_mut().filter(|d| !d.paused) {
