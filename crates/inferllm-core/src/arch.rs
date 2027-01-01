@@ -5,17 +5,23 @@
 
 mod arcee;
 mod cohere2;
+mod cohere2moe;
 mod command_r;
+mod deepseek2;
 mod dory2;
+mod dots1;
 mod ernie4_5;
+mod ernie4_5_moe;
 mod exaone4;
 mod external;
 mod gemma;
 mod gemma2;
 mod gemma3;
 mod glm4;
+mod glm4moe;
 mod gptneox;
 mod granite;
+mod granitemoe;
 mod hunyuan_dense;
 mod llama;
 mod mamba;
@@ -23,6 +29,7 @@ mod mistral3;
 mod nemotron;
 mod olmo;
 mod olmo2;
+mod olmoe;
 mod phi2;
 mod phi3;
 mod qwen2;
@@ -46,7 +53,7 @@ use forja::io::gguf::Value;
 use forja::{DType, Error, Result, Tensor};
 use serde_json::Value as Json;
 
-static ALL: [&Arch; 30] = [
+static ALL: [&Arch; 37] = [
     &llama::ARCH,
     &mistral3::ARCH,
     &qwen2::ARCH,
@@ -77,6 +84,13 @@ static ALL: [&Arch; 30] = [
     &gptneox::ARCH,
     &starcoder2::ARCH,
     &nemotron::ARCH,
+    &deepseek2::ARCH,
+    &glm4moe::ARCH,
+    &dots1::ARCH,
+    &olmoe::ARCH,
+    &granitemoe::ARCH,
+    &ernie4_5_moe::ARCH,
+    &cohere2moe::ARCH,
 ];
 
 /// Names of Hugging Face and what GGUF calls the same.
@@ -191,6 +205,55 @@ const COMMON: Names = &[
     ("post_mlp_layernorm", "post_ffw_norm"),
     ("mlp.gate_up_proj", "ffn_gate_up"),
 ];
+
+/// Where most of the models whose first layers have no experts call those that every token goes through.
+const EXPERTS: Names = &[
+    ("mlp.shared_experts.gate_proj", "ffn_gate_shexp"),
+    ("mlp.shared_experts.up_proj", "ffn_up_shexp"),
+    ("mlp.shared_experts.down_proj", "ffn_down_shexp"),
+];
+const BIAS: Names = &[("mlp.gate.e_score_correction_bias", "exp_probs_b.bias")];
+
+/// The settings of the experts as DeepSeek has them in `config.json`, and others after it.
+fn experts(s: &Settings, sigmoid: bool) -> Result<Pairs> {
+    let c = s.config;
+    let function = if sigmoid { "sigmoid" } else { "softmax" };
+    if c["scoring_func"].as_str().is_some_and(|f| f != function) || c["moe_layer_freq"].as_u64().is_some_and(|n| n != 1) {
+        return config::refuse("another router, or experts in some layers");
+    }
+    let num = |key: &str| config::int(c, key);
+    let mut out = vec![
+        ("feed_forward_length", Value::U32(s.need("intermediate_size")?)),
+        ("expert_feed_forward_length", Value::U32(s.need("moe_intermediate_size")?)),
+        ("leading_dense_block_count", Value::U32(num("first_k_dense_replace").unwrap_or(0))),
+        ("expert_shared_count", Value::U32(num("n_shared_experts").unwrap_or(0))),
+        ("expert_weights_scale", need_factor(s, "routed_scaling_factor")?),
+        ("expert_gating_func", Value::U32(if sigmoid { 2 } else { 1 })),
+    ];
+    if let (true, Some(groups), Some(used)) = (sigmoid, num("n_group"), num("topk_group")) {
+        out.extend([("expert_group_count", Value::U32(groups)), ("expert_group_used_count", Value::U32(used))]);
+    }
+    Ok(out)
+}
+
+/// Puts what each architecture takes for the keys of the experts that a file does not have.
+fn router(c: &mut Config, k: &Keys, sigmoid: bool, normalize: bool) -> Result<()> {
+    let Some(moe) = &mut c.moe else {
+        return Err(Error::Format(format!("{} without experts is not supported", k.arch.name)));
+    };
+    if k.get("expert_weights_norm").is_none() {
+        moe.normalize = normalize;
+    }
+    if k.num("expert_gating_func").is_none_or(|f| f == 0.0) {
+        moe.sigmoid = sigmoid;
+    }
+    Ok(())
+}
+
+/// The number of experts by the name that [`config::usual`] reads.
+fn routed(config: &mut Json) {
+    config["num_experts"] = config["n_routed_experts"].clone();
+}
 
 /// What GGUF calls the epsilon of RMSNorm, and that of LayerNorm.
 const RMS_EPS: &str = "attention.layer_norm_rms_epsilon";

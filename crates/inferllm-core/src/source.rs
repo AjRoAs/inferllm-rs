@@ -364,6 +364,10 @@ impl Source {
         let heads = metadata.get(&format!("{}.attention.head_count", arch.name)).and_then(Value::as_u64).unwrap_or(0) as usize;
         // If an adapter changes one of the two, they are no longer the same.
         let tied = config["tie_word_embeddings"] == true && !table && !head && repeats_the_table(path, arch)?;
+        // Layers that guess several tokens at once come after the others.
+        let (layers, more) = (config["num_hidden_layers"].as_u64().unwrap_or(0), config["num_nextn_predict_layers"].as_u64());
+        let weights = (layers..layers + more.unwrap_or(0).min(8))
+            .try_fold(weights, |w, i| w.remap(Remap::new().exclude(&format!("^model\\.layers\\.{i}\\."))?))?;
         let weights = weights.remap(names(tied, arch, moe, heads)?)?;
         check(&weights, &config, arch.name)?;
         shared(&weights)?;
@@ -414,9 +418,8 @@ impl Source {
         setup.check_parts(&[])?;
         let config = self.config()?;
         config.check_cache(cache.unwrap_or(DType::F32))?;
-        let entries = config.kv_heads * config.head_dim * context.max(64);
-        let each = cache.unwrap_or(DType::F32).bytes(entries);
-        self.state = 2 * each * config.layers;
+        let each = config.cached().map(|head| cache.unwrap_or(DType::F32).bytes(config.kv_heads * head * context.max(64)));
+        self.state = each.iter().sum::<usize>() * config.layers;
         // As in llama.cpp, asking for the experts of a model without them changes nothing.
         if !setup.devices.is_split() && (self.experts.is_none() || config.moe.is_none()) {
             return Ok(self);
@@ -426,7 +429,7 @@ impl Source {
         }
         let mut blocks = Blocks::new("blk.")
             .output(["output.", "output_norm."])
-            .state([each; 2]);
+            .state(each);
         if !self.weights.contains(HEAD) {
             blocks = blocks.tied(TABLE);
         }
@@ -587,6 +590,11 @@ impl Source {
             } else {
                 t
             };
+            if let Some(layer) = name.strip_suffix(".attn_kv_b.weight") {
+                let halves = crate::latent::halves(&t, &config)?;
+                tensors.extend(halves.map(|(part, t)| (format!("{layer}.{part}.weight"), t)));
+                continue;
+            }
             tensors.insert(name.to_string(), t);
         }
         let mut metadata = self.metadata;

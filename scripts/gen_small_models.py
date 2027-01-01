@@ -66,6 +66,28 @@ GEMMA = dict(head_dim=16, tie_word_embeddings=True, sliding_window=9, query_pre_
 TIED = dict(tie_word_embeddings=True)
 # A third of a head of 12 values.
 PARTIAL = dict(rope_type="default", rope_theta=10000.0, partial_rotary_factor=1 / 3)
+# As those published: the first layer without experts, and two experts that every token goes through.
+APART = dict(
+    num_hidden_layers=3, moe_intermediate_size=24, n_routed_experts=8, num_experts_per_tok=3, n_shared_experts=2,
+    first_k_dense_replace=1, routed_scaling_factor=1.5,
+)
+LATENT = dict(**APART, num_key_value_heads=4, kv_lora_rank=20, qk_nope_head_dim=10, qk_rope_head_dim=6, v_head_dim=14)
+
+
+def yarn(scale):
+    """Past the positions that it was trained with."""
+    return dict(
+        rope_type="yarn", rope_theta=10000.0, factor=8.0, original_max_position_embeddings=16, beta_fast=32.0,
+        beta_slow=1.0, mscale=scale, mscale_all_dim=scale)
+
+
+GRANITE = dict(
+    embedding_multiplier=3.0, residual_multiplier=0.4, attention_multiplier=0.2, logits_scaling=2.5,
+    num_local_experts=6, num_experts_per_tok=3)
+# The first layer without experts and the last one without a window.
+COHERE_MOE = dict(
+    tie_word_embeddings=True, head_dim=16, logit_scale=0.5, num_hidden_layers=5, sliding_window=9, num_experts=6,
+    num_experts_per_tok=3, num_shared_experts=2, first_k_dense_replace=1, prefix_dense_intermediate_size=40)
 
 MODELS = {
     "llama": (t.LlamaForCausalLM, lambda: t.LlamaConfig(**usual(rope_parameters=dict(
@@ -119,10 +141,39 @@ MODELS = {
     "gptneox-serial": (t.GPTNeoXForCausalLM, lambda: t.GPTNeoXConfig(**usual(
         layer_norm_eps=1e-5, use_parallel_residual=False, rope_parameters=PARTIAL))),
     "starcoder2": (t.Starcoder2ForCausalLM, lambda: t.Starcoder2Config(**usual(**TIED, sliding_window=9))),
+    "deepseek2": (t.DeepseekV2ForCausalLM, lambda: t.DeepseekV2Config(**usual(
+        **LATENT, q_lora_rank=None, rope_parameters=yarn(0.707)))),
+    "deepseek3": (t.DeepseekV3ForCausalLM, lambda: t.DeepseekV3Config(**usual(
+        **LATENT, q_lora_rank=12, n_group=4, topk_group=2, rope_parameters=yarn(1.0)))),
+    "glm4moe": (t.Glm4MoeForCausalLM, lambda: t.Glm4MoeConfig(**usual(
+        **APART, head_dim=16, attention_bias=True, use_qk_norm=True, n_group=4, topk_group=2))),
+    "dots1": (t.Dots1ForCausalLM, lambda: t.Dots1Config(**usual(**APART, head_dim=16, norm_topk_prob=True))),
+    "olmoe": (t.OlmoeForCausalLM, lambda: t.OlmoeConfig(**usual(num_experts=6, num_experts_per_tok=3))),
+    "granitemoe": (t.GraniteMoeForCausalLM, lambda: t.GraniteMoeConfig(**usual(**GRANITE))),
+    "granitemoe-shared": (t.GraniteMoeSharedForCausalLM, lambda: t.GraniteMoeSharedConfig(**usual(
+        **GRANITE, shared_intermediate_size=40))),
+    # Experts in layers 1 and 3 of 4.
+    "ernie4_5-moe": (t.Ernie4_5_MoeForCausalLM, lambda: t.Ernie4_5_MoeConfig(**usual(
+        num_hidden_layers=4, moe_intermediate_size=24, moe_num_experts=8, moe_k=3, moe_num_shared_experts=2,
+        moe_layer_start_index=1, moe_layer_interval=2, use_bias=True))),
+    "cohere2moe": (t.Cohere2MoeForCausalLM, lambda: t.Cohere2MoeConfig(**usual(
+        **COHERE_MOE, layer_norm_eps=1e-5, rms_norm_eps=None))),
+    "cohere2moe-sigmoid": (t.Cohere2MoeForCausalLM, lambda: t.Cohere2MoeConfig(**usual(
+        **COHERE_MOE, expert_selection_fn="sigmoid", norm_topk_prob=True))),
     "nemotron": (t.NemotronForCausalLM, lambda: t.NemotronConfig(**usual(head_dim=16, attention_bias=True))),
 }
 # Those whose text is a part of a model that also reads images, with the parts that a text does not use.
 OUTER = {"qwen35": "qwen3_5", "gemma3": "gemma3", "mistral3": "mistral3"}
+# Those whose published files have each expert apart.
+EACH = ["qwen2moe", "qwen3moe", "deepseek2", "deepseek3", "glm4moe", "dots1", "olmoe", "ernie4_5-moe", "cohere2moe",
+        "cohere2moe-sigmoid"]
+# What the published files call otherwise.
+PUBLISHED = {
+    "mlp.gate.moe_statics.": "mlp.moe_statics.",
+    "block_sparse_moe.router.weight": "block_sparse_moe.router.layer.weight",
+    "block_sparse_moe.experts.gate_up_proj": "block_sparse_moe.input_linear.weight",
+    "block_sparse_moe.experts.down_proj": "block_sparse_moe.output_linear.weight",
+}
 # The first two that there were have a longer text, other weights and one more token.
 FIRST = ["qwen35", "hunyuan"]
 
@@ -174,9 +225,11 @@ def fill(name, key, p):
     elif "norm" in key:
         zero = name.startswith(("gemma", "nemotron")) or name == "qwen35" and "linear_attn.norm" not in key
         p.copy_((0.0 if zero else 1.0) + (0.3 if first else 0.2) * torch.randn_like(p))
-    elif "gate" in key and name == "mixtral" or key.endswith("mlp.gate.weight"):
+    elif "gate" in key and name == "mixtral" or key.endswith(("mlp.gate.weight", "router.weight")):
         # Well-separated router weights so top-k never ties between f32 and f64.
         p.normal_(0.0, 0.8)
+    elif key.endswith("e_score_correction_bias"):
+        p.normal_(0.0, 0.3)
     else:
         convolution = 0.5 if first else 0.4
         p.normal_(0.0, convolution if "conv1d" in key else 0.15 if "embed" not in key else 1.0)
@@ -228,6 +281,9 @@ def write(name, out):
     with torch.no_grad():
         for key, p in model.named_parameters():
             fill(name, key, p)
+        for key, p in model.named_buffers():
+            if key.endswith("e_score_correction_bias"):
+                p.normal_(0.0, 0.3)
         tensors = {
             k: v.clone().contiguous()
             for k, v in model.state_dict().items()
@@ -238,7 +294,9 @@ def write(name, out):
     target = out / f"small-{name}"
     target.mkdir(parents=True, exist_ok=True)
     written = config.to_dict()
-    if name in ("qwen2moe", "qwen3moe"):
+    for old, new in PUBLISHED.items():
+        tensors = {k.replace(old, new): v for k, v in tensors.items()}
+    if name in EACH:
         tensors = by_expert(tensors)
     if name in OUTER:
         tensors = {k.replace("model.", "model.language_model.", 1): v for k, v in tensors.items()}

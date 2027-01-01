@@ -1,6 +1,6 @@
 # Arquitecturas: un archivo cada una
 
-Es la fase 1 del [plan](PLAN.md). **Hecho:** el registro, un archivo para cada una de las 30 de hoy, el error por tensores que nadie lee y el archivo externo (fase 1b). **Sin hacer:** las piezas que ninguna de esas 30 usa.
+Es la fase 1 del [plan](PLAN.md). **Hecho:** el registro, un archivo para cada una de las 37 de hoy, el error por tensores que nadie lee y el archivo externo (fase 1b). **Sin hacer:** las piezas que ninguna de esas 37 usa.
 
 ## ¿Se puede?
 
@@ -32,7 +32,7 @@ El resto del motor no pregunta nunca de qué arquitectura es un modelo: lee los 
 
 `Config` es el plan del modelo: lo que cambia de una capa a otra (la ventana, la atención lineal, si giran las posiciones) ya es una lista con un valor por capa.
 
-**Las piezas que faltan** se escriben con la primera arquitectura que las pida, en las fases 3, 6 y 7. Hoy hay los tres esquemas, las cuatro normas, FFN con compuerta o sin ella (todas las activaciones menos xIELU), escalas de entrada, de cada suma y de salida, expertos con softmax, atención GQA, delta, Mamba 1 y el grafo de Dory. Los expertos, solo con compuerta SiLU. Esta es la lista completa a la que se quiere llegar:
+**Las piezas que faltan** se escriben con la primera arquitectura que las pida, en las fases 3, 6 y 7. Hoy hay los tres esquemas, las cuatro normas, FFN con compuerta o sin ella (todas las activaciones menos xIELU), escalas de entrada, de cada suma y de salida, expertos con softmax o sigmoide, atención GQA, MLA, delta, Mamba 1 y el grafo de Dory. Los expertos, solo con compuerta SiLU. Esta es la lista completa a la que se quiere llegar:
 
 | Pieza | Variantes |
 |---|---|
@@ -176,9 +176,9 @@ En **negrita**, las que ya funcionan.
 |---|---|---|---|
 | 1 | Ninguna o pequeñas: escalas, FFN sin compuerta, esquemas | 40 | **`llama`** (con Mixtral), **`gemma`**, **`gemma2`**, **`gemma3`**, **`hunyuan-dense`**, **`qwen2`**, **`qwen3`**, `aion`, `apertus`, **`arcee`**, `bitnet`, `chatglm`, `cogvlm`, `deci`, `domynedge`, **`ernie4_5`**, `exaone`, **`exaone4`**, **`glm4`**, `hrm_text`, `hunyuan_vl`, `internlm2`, `maincoder`, `muse-glimmer`, **`olmo2`**, `openelm`, `paddleocr`, `pangu-embedded`, `plamo`, `plamo3`, `qwen`, `qwen2vl`, `qwen3vl`, `ricursive`, **`seed_oss`**, `sensenova_u1`, **`smollm3`**, `spark2_5`, `talkie`, `xverse` |
 | 2 | LayerNorm, posiciones aprendidas, ALiBi | 21 | `baichuan`, `bloom`, `chameleon`, `codeshell`, **`cohere2`**, **`command-r`**, `falcon`, `gpt2`, **`gptneox`**, `jais`, `jais2`, `mpt`, **`nemotron`**, **`olmo`**, `orion`, **`phi2`**, `refact`, **`stablelm`**, `starcoder`, **`starcoder2`**, `vllm-decision2` |
-| 3 | Expertos en todas sus formas | 47 | **`mistral3`** (sin expertos), `afmoe`, `arctic`, `bailingmoe`, `bailingmoe2`, `beam`, `bienenelfe1`, `clef-omni`, `cohere2moe`, `dbrx`, `deepseek`, `dots1`, `ergo`, `ernie4_5-moe`, `exaone-moe`, `flint`, `glm4moe`, `gpt-oss`, **`granite`** (sin expertos), `granite_swa`, `granitemoe`, `graniteswitch`, `grok`, `grovemoe`, `hunyuan-moe`, `hy_v3`, `k2-horizon`, `kolibri1`, `laguna`, `llama4`, `maion-coder`, `maple`, `mellum`, `mimo2`, `minicpm`, `minicpm5_moe`, `minimax-m2`, `minimax-m3`, `muse-spark`, `olmoe`, **`phi3`** (hasta 4K o 16K), `phimoe`, `qwen2moe`, `qwen3moe`, `qwen3vlmoe`, `smallthinker`, `step35` |
+| 3 | Expertos en todas sus formas | 47 | **`mistral3`** (sin expertos), `afmoe`, `arctic`, `bailingmoe`, `bailingmoe2`, `beam`, `bienenelfe1`, `clef-omni`, **`cohere2moe`**, `dbrx`, `deepseek`, **`dots1`**, `ergo`, **`ernie4_5-moe`**, `exaone-moe`, `flint`, **`glm4moe`**, `gpt-oss`, **`granite`** (sin expertos), `granite_swa`, **`granitemoe`**, `graniteswitch`, `grok`, `grovemoe`, `hunyuan-moe`, `hy_v3`, `k2-horizon`, `kolibri1`, `laguna`, `llama4`, `maion-coder`, `maple`, `mellum`, `mimo2`, `minicpm`, `minicpm5_moe`, `minimax-m2`, `minimax-m3`, `muse-spark`, **`olmoe`**, **`phi3`** (hasta 4K o 16K), `phimoe`, **`qwen2moe`**, **`qwen3moe`**, `qwen3vlmoe`, `smallthinker`, `step35` |
 | 4 | Sin máscara causal, atención cruzada, difusión de texto | 16 | `bert`, `dream`, `eurobert`, `gemma-embedding`, `jina-bert-v2`, `jina-bert-v3`, `llama-embed`, `llada`, `llada-moe`, `modern-bert`, `neo-bert`, `nomic-bert`, `nomic-bert-moe`, `rnd1`, `t5`, `t5encoder` |
-| 5 | MLA | 5 | `deepseek2` (con V3), `deepseek2-ocr`, `minicpm3`, `mistral4`, `plm` |
+| 5 | MLA | 5 | **`deepseek2`** (con V3), `deepseek2-ocr`, `minicpm3`, `mistral4`, `plm` |
 | 6 | Estados recurrentes: Mamba 2, RWKV, delta, KDA, convolución corta | 28 | **`mamba`**, **`qwen35`**, `arwkv7`, `bailingmoe3`, `clef`, `clover_moe`, `falcon-h1`, `granitehybrid`, `inkling2`, `inkling2_loop`, `jamba`, `kimi-linear`, `lfm2`, `lfm2moe`, `lfm3`, `mamba2`, `metis16`, `minimax-01`, `nemotron_h`, `nemotron_h_moe`, `plamo2`, `quark`, `qwen35moe`, `qwen3next`, `rwkv6`, `rwkv6qwen2`, `rwkv7`, `zaya1` |
 | 7 | Embeddings por capa, capas en bucle | 4 | `gemma-embedding2`, `gemma3n`, `gemma4`, `nanbeige` |
 | 8 | Atención dispersa, hiperconexiones, engram | 18 | `clef2`, `deepseek32`, `deepseek4`, `deepseek41`, `dots3note`, `glm-dsa`, `glm-loop`, `glm5-next`, `hy_v4`, `hy_v4_flash`, `kimi-k3`, `kimi-k31`, `limite`, `mistral-large4`, `nemochonk`, `qwen4exp`, `raon1`, `xing4_0` |
@@ -186,13 +186,22 @@ En **negrita**, las que ya funcionan.
 | Voz | Fase 9 del plan | 8 | `cohere_asr_v2`, `kokoro`, `moshi`, `pockettts`, `qwen3tts`, `tiny-voca`, `wavtokenizer-dec`, `zonos3` |
 | No aplica | Torre de imagen; nombre sin grafo | 2 | `clip`, `gptj` |
 
-De las que ya funcionan, las 17 añadidas el 1-1-2027 (`granite`, `smollm3`, `ernie4_5`, `seed_oss`, `arcee`, `phi3`, `glm4`, `exaone4`, `olmo`, `olmo2`, `command-r`, `cohere2`, `phi2`, `stablelm`, `gptneox`, `starcoder2` y `nemotron`) están en nivel `pequeño`: ningún modelo publicado se ha probado, y uno con un `pre` que no esté en la fase 2 no se abre.
+De las que ya funcionan, las 17 densas añadidas el 1-1-2027 (`granite`, `smollm3`, `ernie4_5`, `seed_oss`, `arcee`, `phi3`, `glm4`, `exaone4`, `olmo`, `olmo2`, `command-r`, `cohere2`, `phi2`, `stablelm`, `gptneox`, `starcoder2` y `nemotron`) están en nivel `pequeño`: ningún modelo publicado se ha probado, y uno con un `pre` que no esté en la fase 2 no se abre.
 
 - **Comprobado:** logits de transformers en `f64` (a menos de 1e-4), con caché, en varios trozos, varios textos a la vez, y también con el GGUF que escribe el convertidor de llama.cpp de esos mismos pesos (a 1,6e-5 o menos).
 - **`internlm2`, `exaone`, `orion` y `xverse`** saldrían con las piezas de hoy, pero transformers 5.27 no tiene su clase y no hay con qué compararlas.
 - **`gptneox`:** transformers usa la GELU exacta, y aquí también. llama.cpp, su aproximación: los logits no son los mismos.
 - **Son un error:** `phi3` con `longrope`, `su` o `yarn`; `glm4` con posiciones de varios ejes; y `command-r`, `phi2` y `stablelm` con norma en `q` y `k`.
 - **Donde llama.cpp da otros logits:** en `starcoder2` no escribe la ventana y lee todo el texto, y en `smollm3` no lee `attention.rope_pattern`. Aquí se siguen si el archivo los dice, como en transformers.
+
+También están en nivel `pequeño`, comprobadas del mismo modo y además con los expertos en la CPU, `deepseek2` (V2, V3 y R1), `glm4moe` (GLM 4.5 a 4.7), `dots1`, `olmoe`, `granitemoe`, `ernie4_5-moe` y `cohere2moe`:
+
+- **MLA** guarda por token el latente y las posiciones giradas, como llama.cpp: un DeepSeek V3 ocupa 576 números por capa. Los pesos cuantizados lo siguen estando, salvo `attn_kv_b` en los GGUF antiguos que lo traen junto: se abre en `f32`.
+- **YaRN de DeepSeek** necesita `yarn_log_multiplier` en el GGUF, y `mscale` igual a `mscale_all_dim` en `config.json`, como en los publicados. Con otros valores es un error.
+- **Son un error:** los grupos de expertos con softmax; un GGUF `deepseek2` sin MLA; un V2 con `norm_topk_prob`; `olmoe` con `clip_qkv`; `dots1` con ventanas; `ernie4_5-moe` si los expertos acaban antes de la última capa; y `cohere2moe` con las capas densas en otro sitio que al principio, o un GGUF suyo sin la lista de ventanas.
+- **El pre-tokenizador de los `cohere2moe` publicados** no está, así que hoy no se abren.
+- **Las capas que adivinan varios tokens** (`nextn`, MTP) de DeepSeek V3 y GLM no se usan.
+- **`deepseek`** (V1) no está: transformers 5.27 no tiene su clase.
 
 **`dory2`** no está en esa lista: llama.cpp la tiene en el pull request 32766.
 

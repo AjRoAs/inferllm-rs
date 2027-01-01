@@ -25,12 +25,12 @@ Igual se leyeron, sin ejecutarlos, los que dicen ser más rápidos: [RustingStra
 | 1 | Hecha: un archivo por arquitectura ([resultado](RESULTADOS.md#un-archivo-por-arquitectura)) | 0, 0b | Las de hoy pasan sus tests sin cambiar una tolerancia, y no son más lentas |
 | 1b | Hecha: arquitectura externa con `--arch ARCHIVO.json` | 1 | `llama`, `gemma2` y `qwen35` escritas en JSON dan los mismos logits, bit a bit, que las de serie |
 | 2 | Tokenizadores y plantillas | — | Cada `pre` conocido da los tokens de la referencia |
-| 3 | Empezada, 17 densas nuevas ([cuáles](ARQUITECTURAS.md#lista)). Oleadas 1, 2 y 3: denso, LayerNorm y MoE | 1, 2 | Cada una, en `pequeño` como mínimo |
+| 3 | Empezada, 17 densas y 6 de expertos nuevas ([cuáles](ARQUITECTURAS.md#lista)). Oleadas 1, 2 y 3: denso, LayerNorm y MoE | 1, 2 | Cada una, en `pequeño` como mínimo |
 | 4 | Servidor: lo que falta | — | Cada ruta tiene test contra la respuesta de la referencia |
 | 4b | Velocidad: lanzar el paso de una vez y repartir los prompts | — | Mismos logits, y medido contra lo de hoy en Windows |
 | 5 | LoRA | 1 | Mismos logits que PEFT y llama.cpp |
 | 6 | Oleada 4: encoders; embeddings y rerank | 1, 2 | Mismos vectores que transformers |
-| 7 | Oleadas 5, 6 y 7: MLA, recurrentes, por capa y en bucle | 3 | Como la 3 |
+| 7 | Empezada, `deepseek2` con MLA. Oleadas 5, 6 y 7: MLA, recurrentes, por capa y en bucle | 3 | Como la 3 |
 | 8 | Decodificación especulativa completa | 3, 4 | Con temperatura 0, el mismo texto que sin ella, también con prompts de más de 512 tokens |
 | 9 | Imagen, audio y vídeo | 1, 4 | Mismos embeddings que la referencia, y el mismo texto greedy |
 | 10 | Memoria y varios dispositivos | 3 | Mismo texto que en uno solo, y medido |
