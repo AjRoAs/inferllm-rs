@@ -1,8 +1,11 @@
 //! The small model that guesses what the texts of a [`Batch`] will say next. The large one reads the guesses with the
 //! token it would read anyway, and draws from its own logits as always: a guess is right if it is what was drawn. So the
 //! texts are the same as without it, with any sampler or grammar, up to what a step of more rows rounds differently.
+//!
+//! [`repeated`] guesses without a model.
 
 use super::*;
+use std::time::Instant;
 
 /// More tokens than this are read with a cache apart, as a prompt.
 const NEAR: usize = 16;
@@ -25,7 +28,6 @@ pub(super) struct Guess<'t> {
 
 pub(super) struct Drafter<'a> {
     model: &'a Model,
-    pub most: usize,
     /// It stops before a token less likely than this.
     least: f32,
     pool: KvPool,
@@ -33,6 +35,8 @@ pub(super) struct Drafter<'a> {
     sides: Vec<Side>,
     /// After running out of memory, until a text ends.
     pub paused: bool,
+    /// Seconds for each token of the last guesses, if it had nothing else to read.
+    pub each: Option<f64>,
 }
 
 /// Whether `draft` can guess for `target`: their tokens have to be the same, but for some at the end, and both have to
@@ -43,19 +47,36 @@ pub fn can_draft(target: (&Model, &Tokenizer), draft: (&Model, &Tokenizer)) -> R
     if sizes[0].abs_diff(sizes[1]) > 128 || !(5..sizes[0].min(sizes[1]) as u32).all(|id| same(&id)) {
         return Err(Error::Format("the draft model has other tokens than the model".into()));
     }
-    if ![target.0, draft.0].iter().all(|m| m.session(None).can_rewind()) {
-        return Err(Error::Format("a model with linear attention or Mamba does not go with a draft model, nor is one".into()));
+    [target.0, draft.0].into_iter().try_for_each(goes_back)
+}
+
+/// An error if the state of `model` cannot forget the last tokens, which guesses that are wrong need.
+pub fn goes_back(model: &Model) -> Result<()> {
+    match model.session(None).can_rewind() {
+        true => Ok(()),
+        // shortcut: it could go back to a copy of the state and read again the guesses that were right, which is one more
+        // step for each wrong guess.
+        false => Err(Error::Format(
+            "a model with linear attention or Mamba takes no guesses of its tokens, neither of a draft model nor of n-grams, nor is a draft model".into(),
+        )),
     }
-    Ok(())
+}
+
+/// Up to `most` tokens that come after `tokens` if what came after its last `n` the last time that they were there comes
+/// again, and so on.
+pub(super) fn repeated(tokens: &[u32], n: usize, most: usize) -> Vec<u32> {
+    let Some(start) = tokens.len().checked_sub(n).filter(|&start| start > 0) else { return Vec::new() };
+    let found = tokens[..tokens.len() - 1].windows(n).rposition(|w| *w == tokens[start..]);
+    found.map_or(Vec::new(), |at| tokens[at + n..].iter().copied().cycle().take(most).collect())
 }
 
 impl<'a> Drafter<'a> {
-    pub fn new(model: &'a Model, slots: usize, cache: Option<DType>, most: usize, least: f32) -> Drafter<'a> {
+    pub fn new(model: &'a Model, slots: usize, cache: Option<DType>, least: f32) -> Drafter<'a> {
         let empty = model.session(cache);
         let mut pool = KvPool::new();
         pool.reserve(RESERVED);
         let sides = (0..slots).map(|_| Side { cache: Cache::Own(empty.clone()), seen: Vec::new() }).collect();
-        Drafter { model, most, least, pool, empty, sides, paused: false }
+        Drafter { model, least, pool, empty, sides, paused: false, each: None }
     }
 
     /// Forgets all it has read, and gives the memory back.
@@ -66,10 +87,12 @@ impl<'a> Drafter<'a> {
         }
     }
 
-    /// Goes on reading the texts, and returns what it guesses for each slot: nothing while it has not read all.
+    /// Goes on reading the texts, and returns what it guesses for each slot: `None` while it has not read all.
     /// The tokens are fewer than `vocabulary`.
-    pub fn guess(&mut self, texts: &[Guess], tokenizer: &Tokenizer, vocabulary: usize) -> Vec<Vec<u32>> {
-        let mut out = vec![Vec::new(); self.sides.len()];
+    pub fn guess(&mut self, texts: &[Guess], tokenizer: &Tokenizer, vocabulary: usize) -> Vec<Option<Vec<u32>>> {
+        let start = Instant::now();
+        self.each = None;
+        let mut out = vec![None; self.sides.len()];
         let mut takes = vec![0; self.sides.len()];
         let mut ready: Vec<&Guess> = Vec::new();
         let mut room = BATCH;
@@ -105,6 +128,7 @@ impl<'a> Drafter<'a> {
             takes[text.slot] = take;
             if text.most > 0 && take == end - kept {
                 ready.push(text);
+                out[text.slot] = Some(Vec::new());
             }
         }
 
@@ -141,19 +165,28 @@ impl<'a> Drafter<'a> {
         let vocab = self.model.vocabulary();
         let mut found: Vec<(usize, (u32, f32))> =
             last.iter().map(|&(slot, row)| (slot, self.best(&logits[row * vocab..][..vocab]))).collect();
+        // One token is what it reads for the next guess, and two after a step whose guesses were all right.
+        let mut passes = usize::from(!ready.is_empty() && takes.iter().all(|&take| take <= 2));
+        let mut first = if passes > 0 { start } else { Instant::now() };
         loop {
             found.retain(|&(slot, (id, p))| {
                 let text = ready.iter().find(|t| t.slot == slot).expect("it has logits");
                 let good = p >= self.least && (id as usize) < vocabulary && (text.endless || !tokenizer.is_end(id));
+                let guess = out[slot].as_mut().expect("it is ready");
                 if good {
-                    out[slot].push(id);
+                    guess.push(id);
                 }
-                good && out[slot].len() < text.most
+                good && guess.len() < text.most
             });
             if found.is_empty() {
+                self.each = (passes > 0).then(|| first.elapsed().as_secs_f64() / passes as f64);
                 return out;
             }
             let (mut ids, mut tokens) = (Vec::new(), Vec::new());
+            if passes == 0 {
+                first = Instant::now();
+            }
+            passes += 1;
             for &(slot, (token, _)) in &found {
                 let side = &mut self.sides[slot];
                 if let Cache::Own(session) = &side.cache {
@@ -177,5 +210,23 @@ impl<'a> Drafter<'a> {
         let (id, &top) = row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).expect("a vocabulary");
         let p = if self.least > 0.0 { 1.0 / row.iter().map(|x| (x - top).exp()).sum::<f32>() } else { 1.0 };
         (id as u32, p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::repeated;
+
+    #[test]
+    fn what_came_after_the_last_tokens() {
+        let text = [1, 2, 3, 4, 5, 1, 2, 9, 8, 1, 2];
+        assert_eq!(repeated(&text, 2, 3), [9, 8, 1]);
+        // What it guesses counts as read: after the end comes the guess itself.
+        assert_eq!(repeated(&text, 2, 6), [9, 8, 1, 2, 9, 8]);
+        assert_eq!(repeated(&[7, 7, 7], 2, 4), [7; 4]);
+        assert_eq!(repeated(&[5, 6, 5, 6, 5], 1, 3), [6, 5, 6]);
+        for (text, n, most) in [(&text[..], 3, 3), (&text[..], 2, 0), (&text[..], 11, 3), (&text[..], 40, 3), (&[], 1, 3), (&[1], 1, 3)] {
+            assert!(repeated(text, n, most).is_empty(), "{text:?} {n} {most}");
+        }
     }
 }

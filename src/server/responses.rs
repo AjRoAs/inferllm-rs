@@ -349,7 +349,7 @@ impl Server<'_> {
         let number = format!("{:x}_{:x}", self.started, self.answers.fetch_add(1, Relaxed));
         let about = json!({
             "id": format!("resp_{number}"), "object": "response", "created_at": now(), "completed_at": null,
-            "status": "in_progress", "error": null, "incomplete_details": null, "model": self.face.name,
+            "status": "in_progress", "error": null, "incomplete_details": null, "model": self.name,
             "output": [], "usage": null, "store": false, "background": false, "previous_response_id": null,
             "truncation": "disabled", "temperature": short(ask.sampler.temperature), "top_p": short(ask.sampler.top_p),
             "instructions": echo("instructions", Json::Null), "metadata": echo("metadata", json!({})),

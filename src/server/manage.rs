@@ -8,9 +8,9 @@
 //! `curl` downloads, because this program has no TLS.
 
 use super::*;
-use crate::batch::{can_draft, directory, fingerprint};
+use crate::batch::{can_draft, directory, fingerprint, goes_back};
 use crate::model::Config;
-use crate::source::{Lora, Metadata};
+use crate::source::{Lora, Metadata, Naming};
 use forja::Setup;
 use forja::io::gguf::Value;
 use std::fs;
@@ -80,7 +80,7 @@ pub(super) struct Face {
     pub context: usize,
     /// Whether it goes back only to some positions: see [`Text::mark`].
     pub linear: bool,
-    /// Whether a small model guesses for it.
+    /// Whether a small model, or what was written before, guesses for it.
     pub drafts: bool,
     /// The device and the types.
     pub about: String,
@@ -89,6 +89,10 @@ pub(super) struct Face {
     pub strengths: Mutex<Vec<f32>>,
     /// Whether each of them can change.
     pub free: Vec<bool>,
+    /// The adapters that came later, each with the name that requests give as `model`, and its place after those.
+    pub adapters: Mutex<Vec<(String, usize)>>,
+    /// To read them.
+    naming: Naming,
     /// What the slots were doing after the last step.
     pub slots: Mutex<Vec<Option<Working>>>,
     /// How many texts waited for one.
@@ -101,14 +105,15 @@ pub(super) struct Face {
     pub holds: AtomicUsize,
 }
 
-/// The model of a request, which does not leave for another request while this is there.
-pub(super) struct Hold(pub Arc<Face>);
+/// The model of a request, which does not leave for another request while this is there, and the adapter that the
+/// request names, with its place.
+pub(super) struct Hold(pub Arc<Face>, pub Option<(String, usize)>);
 
 impl Hold {
     /// With [`State`] locked: who chooses the model that leaves looks at it.
     pub fn new(face: &Arc<Face>) -> Hold {
         face.holds.fetch_add(1, Relaxed);
-        Hold(face.clone())
+        Hold(face.clone(), None)
     }
 }
 
@@ -123,6 +128,15 @@ impl Face {
     pub fn busy(&self) -> (usize, usize) {
         let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         (slots.iter().flatten().count(), self.waiting.load(Relaxed))
+    }
+
+    pub fn adapters(&self) -> MutexGuard<'_, Vec<(String, usize)>> {
+        self.adapters.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The adapter with a name, and its place.
+    pub fn adapter(&self, name: &str) -> Option<(String, usize)> {
+        self.adapters().iter().find(|(own, _)| own == name).cloned()
     }
 
     /// Whether a request that names a model means this one.
@@ -168,7 +182,7 @@ impl Options {
         if self.copy_experts {
             source.copy_experts();
         }
-        let (tokenizer, whole) = (source.tokenizer()?, source.config()?.context);
+        let (tokenizer, whole, naming) = (source.tokenizer()?, source.config()?.context, source.naming()?);
         let template = match &wish.template {
             Some(text) => Some(source.template_of(text)?),
             None => source.template().inspect_err(|e| eprintln!("no conversations, only completions: {e}")).ok(),
@@ -191,6 +205,9 @@ impl Options {
                     None => None,
                 };
                 let model = source.place(&setup, room, self.cache)?.load()?;
+                if self.ngram.is_some() {
+                    goes_back(&model)?;
+                }
                 if let Some((tokens, small)) = &small {
                     can_draft((&model, &tokenizer), (small, tokens))?;
                 }
@@ -217,11 +234,13 @@ impl Options {
             longest: tokenizer.longest(),
             context,
             linear: !model.session(None).can_rewind(),
-            drafts: draft.is_some(),
+            drafts: draft.is_some() || self.ngram.is_some(),
             about: setup.describe(),
             wish: wish.clone(),
             strengths: Mutex::new(wish.loras.iter().map(|l| l.strength).collect()),
             free: model.adapters().map(|(_, free)| free).collect(),
+            adapters: Mutex::default(),
+            naming,
             slots: Mutex::new(vec![None; self.parallel]),
             waiting: AtomicUsize::new(0),
             orders,
@@ -677,7 +696,7 @@ pub(super) fn method(path: &str) -> Option<&'static str> {
     match path {
         "/models" => Some("GET"),
         "/models/load" | "/models/unload" | "/models/search" | "/models/files" | "/models/download" | "/models/cancel"
-        | "/models/delete" => Some("POST"),
+        | "/models/delete" | "/v1/load_lora_adapter" | "/v1/unload_lora_adapter" => Some("POST"),
         _ => None,
     }
 }
@@ -845,6 +864,24 @@ impl Host<'_> {
                 };
                 let _ = self.changes.send(Change::Unload(face));
             }
+            "/v1/load_lora_adapter" => {
+                let (Some(name), Some(path)) = (text("lora_name")?, text("lora_path")?) else {
+                    return bad("lora_name and lora_path are needed");
+                };
+                if flag(body.get("load_inplace"), "load_inplace")? {
+                    return bad("load_inplace is not supported: unload the adapter first");
+                }
+                self.load_adapter(name, Path::new(&path), text("model")?)?;
+            }
+            "/v1/unload_lora_adapter" => {
+                let name = text("lora_name")?.unwrap_or_default();
+                let state = self.state();
+                let Some((face, (_, place))) = state.loaded.iter().find_map(|face| Some((face, face.adapter(&name)?))) else {
+                    return Err(Refusal(404, format!("there is no adapter {name:?}"), Some("model_not_found")));
+                };
+                face.adapters().retain(|(own, _)| *own != name);
+                let _ = face.orders.send(Order::Forget(place));
+            }
             "/models/search" => {
                 let sort = match text("sort")?.as_deref().unwrap_or("trending") {
                     "trending" => "trendingScore",
@@ -927,6 +964,49 @@ impl Host<'_> {
             other => return Err(Refusal(404, format!("there is no {other}"), None)),
         }
         Ok(json!({"success": true}))
+    }
+
+    /// Adds to a model an adapter of [`Options::loras`], which requests then name as `model`.
+    fn load_adapter(&self, name: String, path: &Path, model: Option<String>) -> Result<(), Refusal> {
+        let Some(dir) = &self.options.loras else {
+            return Err(Refusal(403, "start the server with --lora-dir to load adapters".into(), None));
+        };
+        // A link out of it is out of it. Says the same of what is not there, for nobody to ask for files of others.
+        let inside = fs::canonicalize(dir).and_then(|dir| Ok((fs::canonicalize(dir.join(path))?, dir)));
+        let Some((path, _)) = inside.ok().filter(|(path, dir)| path.starts_with(dir)) else {
+            return bad(format!("there is no {path:?} in the directory of adapters"));
+        };
+        let face = {
+            let state = self.state();
+            match &model {
+                Some(model) => state.loaded.iter().find(|face| face.is(model)),
+                None if state.loaded.len() > 1 => return bad("model must say which of the loaded ones it is for"),
+                None => state.loaded.first(),
+            }
+            .map(Hold::new)
+        };
+        let Some(Hold(face, _)) = &face else {
+            return Err(Refusal(404, "its model is not loaded".into(), Some("model_not_found")));
+        };
+        // Here and not in the thread of the model, for the others to go on writing meanwhile.
+        let open = || forja::attempt(|| face.naming.open(&path)).and_then(|adapter| adapter);
+        let adapter = catch_unwind(AssertUnwindSafe(open));
+        let adapter = adapter.unwrap_or_else(|_| Err(forja::Error::Format("the adapter is not valid".into())));
+        let adapter = adapter.map_err(|e| Refusal(400, e.to_string(), None))?;
+        let known = |(known, wish): &(String, Wish)| *known == name || called(&wish.path, &name);
+        let taken = name.is_empty()
+            || self.loadable().unwrap_or_default().iter().any(known)
+            || self.state().loaded.iter().any(|f| f.is(&name) || f.adapter(&name).is_some());
+        if taken {
+            return bad(format!("the name {name:?} is of another model or adapter, or empty"));
+        }
+        let (answer, place) = channel();
+        let _ = face.orders.send(Order::Adapt(name, Box::new(adapter), answer));
+        match place.recv() {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(why)) => bad(why),
+            Err(_) => Err(Refusal(503, "the model was unloaded".into(), Some("model_not_loaded"))),
+        }
     }
 
     fn list(&self) -> Result<Json, Refusal> {

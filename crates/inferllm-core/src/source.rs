@@ -35,6 +35,33 @@ pub struct Lora {
     pub strength: f32,
 }
 
+/// How the files of a model call its weights: see [`Source::naming`]. None for GGUF.
+pub struct Naming(Option<Remap>);
+
+impl Naming {
+    /// Reads an adapter for [`Batch::load_adapter`](crate::batch::Batch::load_adapter), in the format of the model.
+    pub fn open(&self, path: &Path) -> Result<Adapter> {
+        let adapter = Adapter::open(path)?;
+        of_the_format(&adapter, self.0.is_some())?;
+        match &self.0 {
+            Some(remap) => adapter.rename(remap),
+            None => Ok(adapter),
+        }
+    }
+}
+
+/// An error if an adapter does not have the names of the files of the model.
+fn of_the_format(adapter: &Adapter, hugging_face: bool) -> Result<()> {
+    let gguf = |name: &String| name.starts_with("blk.") || [TABLE, HEAD].contains(&name.as_str());
+    match adapter.pairs.keys().chain(adapter.whole.keys()).any(|name| hugging_face == gguf(name)) {
+        true => Err(bad(
+            "a GGUF model needs an adapter in GGUF, and a directory of Hugging Face one of PEFT: \
+             convert_lora_to_gguf.py of llama.cpp converts them",
+        )),
+        false => Ok(()),
+    }
+}
+
 pub struct Source {
     /// By the names of GGUF, so `--quant output=q8_0` works with both formats.
     pub weights: Weights,
@@ -114,6 +141,11 @@ pub fn hugging_face_name(arch: &str, gguf: &str) -> Option<String> {
     }
     let (theirs, _) = arch.layer.iter().copied().flatten().find(|(_, ours)| *ours == module)?;
     Some(format!("{root}.layers.{layer}.{theirs}.{end}"))
+}
+
+/// Those of the queries.
+fn heads_of(metadata: &Metadata, arch: &Arch) -> usize {
+    metadata.get(&format!("{}.attention.head_count", arch.name)).and_then(Value::as_u64).unwrap_or(0) as usize
 }
 
 /// From the names of Hugging Face to those of GGUF, and what GGUF stores in another way. If `tied`,
@@ -299,14 +331,8 @@ impl Source {
                 bad(format!("{}: {why}", lora.path.display()))
             };
             let adapter = Adapter::open(&lora.path).map_err(of)?;
-            let hugging_face = weights.gguf().is_none();
+            of_the_format(&adapter, weights.gguf().is_none()).map_err(of)?;
             for name in adapter.pairs.keys().chain(adapter.whole.keys()) {
-                if hugging_face == (name.starts_with("blk.") || [TABLE, HEAD].contains(&name.as_str())) {
-                    return Err(of(bad(
-                        "a GGUF model needs an adapter in GGUF, and a directory of Hugging Face one of PEFT: \
-                         convert_lora_to_gguf.py of llama.cpp converts them",
-                    )));
-                }
                 table |= [TABLE, "embed_tokens.weight", "backbone.embeddings.weight"].iter().any(|t| name.ends_with(t));
                 head |= name == HEAD || name.ends_with("lm_head.weight");
             }
@@ -361,7 +387,7 @@ impl Source {
         let mut metadata = config::model_metadata(&config)?;
         let arch = metadata["general.architecture"].as_str().and_then(arch::named).expect("it was translated");
         let moe = metadata.contains_key(&format!("{}.expert_count", arch.name));
-        let heads = metadata.get(&format!("{}.attention.head_count", arch.name)).and_then(Value::as_u64).unwrap_or(0) as usize;
+        let heads = heads_of(&metadata, arch);
         // If an adapter changes one of the two, they are no longer the same.
         let tied = config["tie_word_embeddings"] == true && !table && !head && repeats_the_table(path, arch)?;
         let weights = weights.remap(names(tied, arch, moe, heads)?)?;
@@ -392,6 +418,19 @@ impl Source {
             lend: true,
             copies: false,
         })
+    }
+
+    /// What the model calls its weights in its files, to read adapters for it when it is already loaded.
+    pub fn naming(&self) -> Result<Naming> {
+        let remap = match &self.dir {
+            None => None,
+            Some(_) => {
+                let arch = self.metadata["general.architecture"].as_str().and_then(arch::named).expect("it was translated");
+                let moe = self.metadata.contains_key(&format!("{}.expert_count", arch.name));
+                Some(names(self.tied, arch, moe, heads_of(&self.metadata, arch))?)
+            }
+        };
+        Ok(Naming(remap))
     }
 
     pub fn tokenizer(&self) -> Result<Tokenizer> {

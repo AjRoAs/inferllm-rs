@@ -2,33 +2,37 @@
 //! next, each with a cache of its own.
 //!
 //! A step takes one token of every sequence that is writing and fills the rest of [`BATCH`] with
-//! the prompts that are waiting to be read, so a long prompt does not stop the others. Those that
+//! the prompts that are waiting to be read, or less of them if that would stop the others for long. Those that
 //! write have their caches in a [`KvPool`], where a step of all takes as many operations as a step
 //! of one. The caches stay after a text ends: a prompt that starts like something already read
 //! continues from there. What another text takes the place of can wait in the memory of the host: see
 //! [`Batch::park`]. And in files, for another day: see [`Batch::disk`].
 //!
-//! Texts with other strengths for the LoRA adapters of the model go through it in a pass of their own.
+//! Texts with other strengths for the LoRA adapters of the model go through it in the same pass, where each row has its
+//! own, or in one for each if the model has experts.
 
 mod disk;
 mod draft;
+mod pace;
 
 pub use disk::{directory, fingerprint};
-pub use draft::can_draft;
+pub use draft::{can_draft, goes_back};
 
 use crate::grammar::{Grammar, GrammarState};
 use crate::model::{BATCH, Next, Part, Piece};
 use crate::sample::compute_logprob;
 use crate::{Model, Sampler, Session, TokenLogprob, Tokenizer};
+use forja::io::Adapter;
 use forja::nn::KvPool;
 use forja::{DType, Device, Error, Result};
 use disk::Disk;
 use draft::{Drafter, Guess};
+use pace::Pace;
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Fewer common tokens than this are read again instead of copying a cache.
 const WORTH: usize = 16;
@@ -36,6 +40,8 @@ const WORTH: usize = 16;
 const FEW: usize = 16;
 /// Positions that a text gets in the pool from the start, if its limit is not lower.
 const RESERVED: usize = 512;
+/// Seconds that the texts that write can wait for a step that reads prompts too, or twice what theirs takes if it is more.
+const WAIT: f64 = 0.25;
 /// Tokens of prompts whose log-probabilities a step gives, at most: each one takes a row as long as the vocabulary.
 const SCORED: usize = 128;
 
@@ -95,7 +101,7 @@ pub struct Pass {
     pub busy: usize,
     /// Tokens of the longest of them.
     pub longest: usize,
-    /// Tokens that the draft model guessed, and how many were right.
+    /// Tokens that were guessed, and how many were right.
     pub drafted: usize,
     pub accepted: usize,
 }
@@ -169,6 +175,14 @@ struct Slot {
     used: u64,
 }
 
+/// How many tokens of prompts a step can have beside texts that write, for it to take `wait` seconds: `now`, and the last
+/// one took `time` with `read` of them.
+fn chunk(now: usize, read: usize, time: f64, wait: f64) -> usize {
+    let fits = (read as f64 * wait / time) as usize;
+    // Few tokens do not say how long many take.
+    (if time > wait { fits } else { now.max(fits) }).clamp(FEW, BATCH)
+}
+
 /// How many parts can wait for something new before them: each one costs a step and a copy of the cache.
 const GAPS: usize = 16;
 
@@ -232,6 +246,11 @@ impl Slot {
         self.job.as_ref().map_or(0, |j| j.tokens.len() - self.seen.len())
     }
 
+    /// Whether it goes on writing: only the token that it drew last is left.
+    fn writes(&self) -> bool {
+        self.left() == 1 && !self.seen.is_empty()
+    }
+
     /// Whether its cache can go back to `len` positions, of those it has.
     fn reaches(&self, len: usize) -> bool {
         match &self.cache {
@@ -283,6 +302,8 @@ pub struct Batch<'a> {
     allowed: usize,
     /// Rows of a step at most: fewer than [`BATCH`] after running out of memory.
     rows: usize,
+    /// Tokens of prompts in a step where other texts write, at most: see [`chunk`].
+    reading: usize,
     waiting: VecDeque<Job>,
     parked: Vec<Parked>,
     /// Bytes that `parked` may take.
@@ -290,6 +311,11 @@ pub struct Batch<'a> {
     disk: Option<Disk>,
     /// See [`Batch::draft`].
     drafter: Option<Drafter<'a>>,
+    /// The model with the adapters of [`Batch::load_adapter`], if there was any.
+    adapted: Option<Model>,
+    /// See [`Batch::repeat`]. 0 is not.
+    repeat: usize,
+    pace: Pace,
     cache: Option<DType>,
     context: usize,
     clock: u64,
@@ -317,12 +343,16 @@ impl<'a> Batch<'a> {
             slots: (0..slots).map(slot).collect(),
             empty,
             allowed: slots,
+            adapted: None,
             rows: BATCH,
+            reading: BATCH,
             waiting: VecDeque::new(),
             parked: Vec::new(),
             shelf: 0,
             disk: None,
             drafter: None,
+            repeat: 0,
+            pace: Pace::default(),
             cache,
             context: context.min(model.config.context),
             clock: 0,
@@ -345,8 +375,35 @@ impl<'a> Batch<'a> {
         let mut like = self.empty.clone();
         forja::attempt(|| forja::no_grad(|| self.model.forward(&[0; disk::PROBE], &mut like)))?;
         let host = Device::cpu();
-        self.disk = Some(Disk::open(dir, most, model, like.to_devices(|_| &host))?);
+        let mut disk = Disk::open(dir, most, model, like.to_devices(|_| &host))?;
+        disk.adapters = self.model.adapters().count();
+        self.disk = Some(disk);
         Ok(self)
+    }
+
+    /// The model with all the adapters that there are now.
+    fn whole(&self) -> &Model {
+        self.adapted.as_ref().unwrap_or(self.model)
+    }
+
+    /// Adds an adapter to the model, beside its weights, and returns its place in [`Request::strengths`]. It does nothing
+    /// for the texts that do not give it a strength. [`Naming::open`](crate::Naming::open) reads it.
+    ///
+    /// An error, with everything as before, if it does not fit the model or if it changes what
+    /// [`Model::with_strengths`] cannot.
+    pub fn load_adapter(&mut self, adapter: &Adapter) -> Result<usize> {
+        let model = forja::attempt(|| self.whole().with_adapter(adapter))??;
+        self.adapted = Some(model);
+        Ok(self.whole().adapters().count() - 1)
+    }
+
+    /// Frees an adapter of [`Batch::load_adapter`] when the texts that have it end. Nobody gets its place later.
+    pub fn unload_adapter(&mut self, place: usize) -> Result<()> {
+        if place < self.model.adapters().count() || !self.whole().adapters().nth(place).is_some_and(|a| a.1) {
+            return Err(Error::Format(format!("there is no adapter {place} loaded after the model")));
+        }
+        self.adapted = Some(self.whole().without_adapter(place)?);
+        Ok(())
     }
 
     /// Starts to write the next thing that has been read and is not in a file, if there is a directory for it. False if
@@ -382,9 +439,29 @@ impl<'a> Batch<'a> {
 
     /// Has `model`, a small one that [`can_draft`], guess up to `most` tokens of each text at every step, for the
     /// large one to read together. It stops before a token whose probability is under `least`.
+    ///
+    /// How many of them, or none, is what has given the most tokens per second so far.
     pub fn draft(mut self, model: &'a Model, most: usize, least: f32) -> Batch<'a> {
-        assert!(!self.linear() && model.session(None).can_rewind(), "a state that does not go back");
-        self.drafter = Some(Drafter::new(model, self.slots.len(), self.cache, most, least));
+        assert!(self.repeat == 0 && !self.linear() && model.session(None).can_rewind(), "a state that does not go back");
+        self.drafter = Some(Drafter::new(model, self.slots.len(), self.cache, least));
+        self.pace.most = most;
+        self
+    }
+
+    /// Guesses that after the last `n` tokens of a text comes what came after them the last time that they were in it, up
+    /// to `most` tokens: for texts that copy their prompt or themselves. In place of a small model, and as many as there.
+    ///
+    /// The model has to be one that [`goes_back`].
+    pub fn repeat(mut self, n: usize, most: usize) -> Batch<'a> {
+        assert!(n > 0 && self.drafter.is_none() && !self.linear(), "a state that does not go back, or two that guess");
+        (self.repeat, self.pace.most) = (n, most);
+        self
+    }
+
+    /// Guesses as many tokens as it can at every step, whether it is faster or not. For tests, which cannot depend on
+    /// the clock.
+    pub fn guess_always(mut self) -> Batch<'a> {
+        self.pace.always = true;
         self
     }
 
@@ -437,12 +514,16 @@ impl<'a> Batch<'a> {
             return Err(Error::Format(format!("the model has no token {id}")));
         }
         let loaded: Vec<f32> = self.model.adapters().map(|(strength, _)| strength).collect();
-        let strengths = r.strengths.unwrap_or_else(|| loaded.clone());
+        let mut strengths = r.strengths.unwrap_or_else(|| loaded.clone());
+        // Without those that came later and it does not use: they say nothing of what it reads.
+        while strengths.len() > loaded.len() && strengths.last() == Some(&0.0) {
+            strengths.pop();
+        }
         let jobs = self.waiting.iter().chain(self.slots.iter().filter_map(|s| s.job.as_ref()));
         let model = match { jobs }.find(|j| j.strengths == strengths) {
             Some(job) => job.model.clone(),
             None if strengths == loaded => None,
-            None => Some(Arc::new(self.model.with_strengths(&strengths)?)),
+            None => Some(Arc::new(self.whole().with_strengths(&self.padded(&strengths))?)),
         };
         let start = extra.start.filter(|&at| at >= WORTH);
         let mut marks: Vec<usize> = start.into_iter().chain(r.mark).collect();
@@ -467,6 +548,15 @@ impl<'a> Batch<'a> {
             model,
         });
         Ok(self.clock)
+    }
+
+    /// With a strength for every adapter that there is. Those that came with the model have to be there.
+    fn padded(&self, strengths: &[f32]) -> Vec<f32> {
+        let mut all = strengths.to_vec();
+        if all.len() >= self.model.adapters().count() {
+            all.resize(all.len().max(self.whole().adapters().count()), 0.0);
+        }
+        all
     }
 
     /// Stops a text. What was read stays in the cache.
@@ -770,21 +860,38 @@ impl<'a> Batch<'a> {
         let mut room = self.rows.max(self.slots.len());
         let mut scores = SCORED;
         let mut takes = vec![0; self.slots.len()];
-        let most = self.drafter.as_ref().filter(|d| !d.paused).map_or(0, |d| d.most);
+        // How many tokens each text that writes can have guessed. The one that comes after all of them is not a guess.
+        let guesser = self.drafter.as_ref().is_some_and(|d| !d.paused);
+        let mut again = vec![Vec::new(); self.slots.len()];
+        let mut rooms = Vec::new();
+        for (slot, again) in self.slots.iter().zip(&mut again).filter(|x| x.0.writes()) {
+            let Some(job) = &slot.job else { continue };
+            let room = (job.limit - job.tokens.len() - 1).min(self.pace.most);
+            if self.repeat > 0 {
+                *again = draft::repeated(&job.tokens, self.repeat, room);
+            }
+            rooms.push(if guesser { room } else { again.len() });
+        }
+        let most = self.pace.next(&rooms);
+        let follows = guesser && self.pace.follows();
         let mut guesses = Vec::new();
+        let mut reading = if rooms.is_empty() { room } else { self.reading };
         for i in order {
             let slot = &self.slots[i];
-            if let Some(job) = slot.job.as_ref().filter(|_| most > 0) {
-                // The one that comes after all of them is not a guess.
-                let most = most.min(job.limit - job.tokens.len() - 1).min(room.saturating_sub(1));
-                let writes = slot.left() == 1 && !slot.seen.is_empty();
-                if !writes || most > 0 {
-                    let most = if writes { most } else { 0 };
+            if let Some(job) = slot.job.as_ref().filter(|_| guesser) {
+                let writes = slot.writes();
+                let most = if writes { most.min(job.limit - job.tokens.len() - 1).min(room.saturating_sub(1)) } else { 0 };
+                if most > 0 || !writes && follows {
                     guesses.push((i, most));
                     room -= most;
                 }
             }
+            again[i].truncate(most.min(room.saturating_sub(1)));
+            room -= again[i].len();
             takes[i] = slot.left().min(room);
+            if !slot.writes() {
+                takes[i] = takes[i].min(reading);
+            }
             if let (Cache::Own(session), Some(job)) = (&slot.cache, &slot.job) {
                 let stop = session.stop(job.mark(slot.seen.len() + 1), job.tokens.len());
                 takes[i] = takes[i].min(job.later.front().map_or(stop, |part| stop.min(part.0)) - slot.seen.len());
@@ -792,6 +899,9 @@ impl<'a> Batch<'a> {
             if slot.job.as_ref().is_some_and(|j| j.scored < j.prompt_len) {
                 takes[i] = takes[i].min(scores);
                 scores -= takes[i];
+            }
+            if !slot.writes() {
+                reading -= takes[i];
             }
             room -= takes[i];
         }
@@ -803,12 +913,19 @@ impl<'a> Batch<'a> {
             pass.busy += 1;
             pass.longest = pass.longest.max(slot.seen.len() + take);
         }
+        let start = Instant::now();
         let done = forja::attempt(|| {
-            let guessed = self.guess(&guesses);
+            let mut guessed = self.guess(&guesses);
+            // For the small model one that it gave up is a wrong one too: it took its time.
+            let tried: Vec<usize> = (0..takes.len())
+                .map(|i| guessed[i].as_ref().and_then(|_| guesses.iter().find(|g| g.0 == i)).map_or(again[i].len(), |g| g.1))
+                .collect();
+            let guessed: Vec<Vec<u32>> = guessed.iter_mut().zip(again).map(|(g, again)| g.take().unwrap_or(again)).collect();
+            let start = Instant::now();
             let (ready, logits) = self.run(&takes, &guessed);
-            (guessed, ready, logits)
+            (guessed, tried, start.elapsed().as_secs_f64(), ready, logits)
         });
-        let (guessed, ready, logits) = match done {
+        let (guessed, tried, time, ready, logits) = match done {
             Ok(done) => done,
             Err(e) => {
                 self.recover(e, &takes, &mut events);
@@ -833,6 +950,13 @@ impl<'a> Batch<'a> {
             self.vocab = Some(vocab);
         }
 
+        // Prompts take their own time.
+        let alone = (takes.iter().sum::<usize>() == rooms.len()).then(|| (rooms.len() + guessed.iter().map(Vec::len).sum::<usize>(), time));
+        let total = start.elapsed().as_secs_f64();
+        if pass.read > 0 {
+            self.reading = chunk(self.reading, pass.read, total, WAIT.max(2.0 * self.pace.step(rooms.len())));
+        }
+        let mut right = vec![0; self.slots.len()];
         let (mut rows, slots) = (logits.chunks_exact(self.model.vocabulary()), self.slots.len());
         for (i, read, count) in ready {
             let slot = &mut self.slots[i];
@@ -891,20 +1015,23 @@ impl<'a> Batch<'a> {
                     break;
                 }
                 slot.seen.push(id);
-                pass.accepted += 1;
+                right[i] += 1;
             }
             if let (Cache::Pooled(id), 2..) = (&slot.cache, count) {
                 self.pool.truncate(*id, slot.seen.len());
             }
         }
+        pass.accepted = right.iter().sum();
+        let guesses: Vec<(usize, usize)> = tried.into_iter().zip(right).filter(|g| g.0 > 0).collect();
+        self.pace.learn(alone, self.drafter.as_mut().and_then(|d| d.each.take()), total, &guesses);
         self.last = pass;
         events
     }
 
     /// What the draft model says that comes next in each slot, up to as many tokens as `most` says of some of them.
-    fn guess(&mut self, most: &[(usize, usize)]) -> Vec<Vec<u32>> {
+    fn guess(&mut self, most: &[(usize, usize)]) -> Vec<Option<Vec<u32>>> {
         let Some(drafter) = self.drafter.as_mut().filter(|_| !most.is_empty()) else {
-            return vec![Vec::new(); self.slots.len()];
+            return vec![None; self.slots.len()];
         };
         let texts = most.iter().filter_map(|&(slot, most)| {
             let job = self.slots[slot].job.as_ref()?;
@@ -913,7 +1040,7 @@ impl<'a> Batch<'a> {
         drafter.guess(&texts.collect::<Vec<_>>(), self.tokenizer, self.model.vocabulary())
     }
 
-    /// Runs the next `takes[i]` tokens of each slot `i`, with a pass for each model there is, and what is `guessed` that
+    /// Runs the next `takes[i]` tokens of each slot `i`, with a pass for each model there is if they cannot share it, and what is `guessed` that
     /// comes after its last one. Returns the slots that have logits, with how many rows are of what they read and how many
     /// of what comes after it, and those of each of them one after another.
     fn run(&mut self, takes: &[usize], guessed: &[Vec<u32>]) -> (Vec<(usize, usize, usize)>, Vec<f32>) {
@@ -925,19 +1052,27 @@ impl<'a> Batch<'a> {
                 None => passes.push((job.model.clone(), vec![i])),
             }
         }
+        // Without the adapters that are not there any more, which the models of their texts still have.
+        let there = |(i, &strength): (usize, &f32)| strength == 0.0 || i < self.model.adapters().count() || self.whole().adapters().nth(i).is_some_and(|a| a.1);
+        let known = |(_, of): &(_, Vec<usize>)| self.slots[of[0]].strengths.iter().enumerate().all(there);
+        if passes.len() > 1 && self.whole().mixes() && passes.iter().all(known) {
+            return self.pass(None, takes, guessed);
+        }
         let (mut ready, mut logits) = (Vec::new(), Vec::new());
         for (model, of) in passes {
             let takes: Vec<usize> = (0..takes.len()).map(|i| if of.contains(&i) { takes[i] } else { 0 }).collect();
-            let (some, more) = self.pass(model.as_deref().unwrap_or(self.model), &takes, guessed);
+            let (some, more) = self.pass(Some(model.as_deref().unwrap_or(self.model)), &takes, guessed);
             ready.extend(some);
             logits.extend(more);
         }
         (ready, logits)
     }
 
-    /// [`Batch::run`] of the slots that go through the same model.
-    fn pass(&mut self, model: &Model, takes: &[usize], guessed: &[Vec<u32>]) -> (Vec<(usize, usize, usize)>, Vec<f32>) {
+    /// [`Batch::run`] of the slots that go through the same model, or `None` if each has its strengths.
+    fn pass(&mut self, model: Option<&Model>, takes: &[usize], guessed: &[Vec<u32>]) -> (Vec<(usize, usize, usize)>, Vec<f32>) {
         let (mut ids, mut tokens, mut ready) = (Vec::new(), Vec::new(), Vec::new());
+        // How many are of each slot in this step, and how many of them have logits, in the order that they go.
+        let mut rows = Vec::new();
         let linear = self.linear();
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if takes[i] == 0 || linear || slot.left() != 1 || slot.seen.is_empty() {
@@ -952,21 +1087,30 @@ impl<'a> Batch<'a> {
                 tokens.push(job.tokens[slot.seen.len()]);
                 tokens.extend_from_slice(&guessed[i]);
                 ids.resize(tokens.len(), *id);
+                rows.push((1 + guessed[i].len(), 1 + guessed[i].len(), i));
                 ready.push((i, 0, 1 + guessed[i].len()));
             }
         }
+        let all: Vec<_> = self.slots.iter().map(|s| self.padded(&s.strengths)).collect();
         let mut parts = Vec::new();
         for (i, slot) in self.slots.iter_mut().enumerate() {
             let last = usize::from(takes[i] == slot.left());
             if let (Cache::Own(session), Some(job), 1..) = (&mut slot.cache, &slot.job, takes[i]) {
                 let tokens = &job.tokens[slot.seen.len()..][..takes[i]];
                 let read = if job.scored < job.prompt_len { takes[i] - last } else { 0 };
+                rows.push((takes[i], read + last, i));
                 parts.push(Part { tokens, session, logits: read + last });
                 if read + last > 0 {
                     ready.push((i, read, last));
                 }
             }
         }
+        let mixed = model.is_none().then(|| {
+            let texts: Vec<_> = rows.iter().map(|&(rows, logits, slot)| (rows, logits, all[slot].clone())).collect();
+            let whole = self.adapted.as_ref().unwrap_or(self.model);
+            whole.with_strengths_of(&texts).expect("each of its texts has a model")
+        });
+        let model = model.or(mixed.as_ref()).expect("one of the two");
         let next = Next { pool: &mut self.pool, ids: &ids, tokens: &tokens };
         let logits = model.forward_batch((!ids.is_empty()).then_some(next), &mut parts);
         let logits = logits.map(|t| t.to_vec()).unwrap_or_default();
@@ -1125,6 +1269,24 @@ mod tests {
         // A step for each token would take longer than reading them.
         let changed: Vec<u32> = (0..2000).map(|t| if t % 40 == 0 { 5000 } else { t }).collect();
         assert_eq!(pieces(&Vec::from_iter(0..2000), &changed, 16).len(), GAPS);
+    }
+
+    /// Whatever a token takes, the steps get close to the time that there is, and no step alone changes much.
+    #[test]
+    fn prompts_beside_others_take_their_time() {
+        for (fixed, each) in [(0.0, 0.0001), (0.02, 0.001), (0.1, 0.002), (0.0, 0.01), (0.2, 0.02), (1.0, 0.1)] {
+            let time = |read: usize| fixed + each * read as f64;
+            let mut now = BATCH;
+            for step in 0..40 {
+                // Now and then a prompt ends before.
+                let read = if step % 7 == 6 { now.min(5) } else { now };
+                now = chunk(now, read, time(read), WAIT);
+                assert!((FEW..=BATCH).contains(&now));
+            }
+            let took = time(now);
+            assert!(now == FEW || took <= 1.3 * WAIT, "{fixed} {each}: {now} tokens in {took}");
+            assert!(now == BATCH || took >= 0.7 * WAIT, "{fixed} {each}: {now} tokens in {took}");
+        }
     }
 
     /// The memory ends while a part waits for what goes before it: then it is read.

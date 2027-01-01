@@ -72,7 +72,7 @@ impl Metrics {
         one("tokens_predicted_total", "counter", "Tokens generated", now.written as f64);
         one("tokens_predicted_seconds_total", "counter", "Time generating, added for each text", now.writing.as_secs_f64());
         one("n_decode_total", "counter", "Steps of the model", now.passes as f64);
-        one("spec_decode_num_draft_tokens_total", "counter", "Tokens guessed by the draft model", now.drafted as f64);
+        one("spec_decode_num_draft_tokens_total", "counter", "Tokens guessed", now.drafted as f64);
         one("spec_decode_num_accepted_tokens_total", "counter", "Those that were right", now.accepted as f64);
         one("n_tokens_max", "gauge", "Tokens of the longest text, with its prompt", now.longest as f64);
         let read = rate(now.read - before.read, now.reading - before.reading);

@@ -28,7 +28,7 @@ pub use chat::Chat;
 pub use grammar::Grammar;
 pub use model::{Config, Model, RopeScaling, Session};
 pub use sample::{Sampler, TokenLogprob};
-pub use source::{Lora, Source, gguf_names};
+pub use source::{Lora, Naming, Source, gguf_names};
 pub use stream::TextStream;
 pub use template::Template;
 pub use thinking::Thinking;

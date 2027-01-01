@@ -65,7 +65,7 @@ LLAMA_ARG_HF_REPO=Qwen/Qwen3-0.6B-GGUF:Q8_0 LLAMA_ARG_CTX_SIZE=8192 LLAMA_ARG_PO
 
 - **La línea de comandos va antes** que la variable. Con `-m` no cuentan `LLAMA_ARG_HF_REPO` ni `LLAMA_ARG_HF_FILE`, y al revés; lo mismo pasa entre `--draft` y `-hfd`. Una vacía no dice nada.
 - **Una que no se admite es un error,** como lo sería su opción. En `cli` y `completion` no cuentan las que solo usa el servidor.
-- **Con un valor:** `MODEL`, `HF_REPO`, `HF_FILE`, `DEVICE`, `N_GPU_LAYERS`, `N_CPU_MOE`, `THREADS`, `CTX_SIZE`, `N_PREDICT`, `N_PARALLEL`, `CACHE_TYPE_K`, `CACHE_TYPE_V`, `CACHE_RAM`, `TEMPERATURE`, `TOP_K`, `TOP_P`, `MIN_P`, `REPEAT_PENALTY`, `PRESENCE_PENALTY`, `FREQUENCY_PENALTY`, `CHAT_TEMPLATE`, `CHAT_TEMPLATE_FILE`, `CHAT_TEMPLATE_KWARGS`, `THINK_BUDGET`, `THINK_BUDGET_MESSAGE`, `HOST`, `PORT`, `ALIAS`, `API_KEY_FILE`, `MODELS_DIR`, `MODELS_MAX`, `SPEC_DRAFT_MODEL`, `SPEC_DRAFT_HF_REPO`, `SPEC_DRAFT_N_MAX` (`DRAFT_MAX`) y `SPEC_DRAFT_P_MIN`. En `cli` y `completion`, también `ROPE_SCALING_TYPE`, `ROPE_SCALE` y `YARN_ORIG_CTX`.
+- **Con un valor:** `MODEL`, `HF_REPO`, `HF_FILE`, `DEVICE`, `N_GPU_LAYERS`, `N_CPU_MOE`, `THREADS`, `CTX_SIZE`, `N_PREDICT`, `N_PARALLEL`, `CACHE_TYPE_K`, `CACHE_TYPE_V`, `CACHE_RAM`, `TEMPERATURE`, `TOP_K`, `TOP_P`, `MIN_P`, `REPEAT_PENALTY`, `PRESENCE_PENALTY`, `FREQUENCY_PENALTY`, `CHAT_TEMPLATE`, `CHAT_TEMPLATE_FILE`, `CHAT_TEMPLATE_KWARGS`, `THINK_BUDGET`, `THINK_BUDGET_MESSAGE`, `HOST`, `PORT`, `ALIAS`, `API_KEY_FILE`, `MODELS_DIR`, `MODELS_MAX`, `SPEC_DRAFT_MODEL`, `SPEC_DRAFT_HF_REPO`, `SPEC_DRAFT_N_MAX` (`DRAFT_MAX`), `SPEC_DRAFT_P_MIN` y `SPEC_TYPE`. En `cli` y `completion`, también `ROPE_SCALING_TYPE`, `ROPE_SCALE` y `YARN_ORIG_CTX`.
 - **Sí o no** (`1`, `true`, `on`, `enabled` o `0`, `false`, `off`, `disabled`): `OFFLINE`, `MODELS_AUTOLOAD` y `UI`. `LLAMA_ARG_NO_UI`, con cualquier valor, es un no.
 - **`MODELS_AUTOLOAD` sin poner es un no;** en llama.cpp es un sí.
 - **Se aceptan y no hacen nada:** `BATCH`, `UBATCH`, `CACHE_REUSE`, `NUMA`, `LOG_VERBOSITY`, `FLASH_ATTN`, `ENDPOINT_METRICS`, `MMAP`, `MLOCK` y `PERF`; y si piden lo que aquí es siempre así, `JINJA`, `CONT_BATCHING`, `CACHE_PROMPT`, `ENDPOINT_SLOTS` (sí) y `CONTEXT_SHIFT` (no).
@@ -132,9 +132,11 @@ inferllm-rs chat -hf Qwen/Qwen3-0.6B-GGUF:Q8_0
 | `--loops` | las que cargan un modelo para usarlo | Vueltas de las capas que se repiten (`dory2`), de 1 al máximo del modelo. Sin ella, las del archivo. En los demás modelos es un error |
 | `--cache` | `generate` `chat` `serve` `bench` `perplexity` | `f32`, `f16` o `q8_0` (también `-ctk` y `-ctv`, juntas) |
 | `--no-display-prompt`, `--ids` | `generate` | No repite el prompt; escribe los ids en la salida de errores |
-| `--draft` (`-md`, `--model-draft`), `--draft-tokens` (`--draft-max`, `--draft-n`) | `generate` `serve` | [Modelo pequeño que adelanta tokens](API.md#modelo-borrador), y cuántos (4). En `generate`, el texto acaba donde el contexto del modelo |
+| `--draft` (`-md`, `--model-draft`, `--spec-draft-model`), `--draft-tokens` (`--draft-max`, `--draft-n`, `--spec-draft-n-max`) | `generate` `serve` | [Modelo pequeño que adelanta tokens](API.md#modelo-borrador), y cuántos como mucho (4): en cada paso se eligen los que más rinden. En `generate`, el texto acaba donde el contexto del modelo |
 | `-hfd` (`-hfrd`, `--hf-repo-draft`, `--spec-draft-hf`) | `generate` `serve` | El modelo borrador por el nombre de su repositorio, [como `-hf`](#modelos-de-hugging-face-por-su-nombre). Con `--draft ARCHIVO`, ese archivo del repositorio. `-hft` y `--offline` valen para los dos modelos |
-| `--draft-p-min` | `generate` `serve` | El modelo pequeño deja de adelantar tokens ante uno con menos probabilidad que esta (0) |
+| `--spec-type` | `generate` `serve` | `ngram-simple` [adelanta lo que el propio texto ya dijo](API.md#adelantar-sin-otro-modelo), sin modelo borrador. También se admiten `none` y `draft-simple`, que es lo que hace `--draft`; los demás tipos de llama.cpp son un error |
+| `--spec-ngram-simple-size-n`, `--spec-ngram-simple-size-m` | `generate` `serve` | Con `ngram-simple`, cuántos tokens seguidos tienen que repetirse (12) y cuántos adelantar como mucho (48) |
+| `--draft-p-min` (`--spec-draft-p-min`) | `generate` `serve` | El modelo pequeño deja de adelantar tokens ante uno con menos probabilidad que esta (0) |
 | `--rope-scaling`, `--rope-scale`, `--rope-orig-ctx` (`--yarn-orig-ctx`) | `generate` `chat` `margin` `logprobs` | `none`, `linear`, `yarn` o `ntk`, el factor y el contexto original |
 
 ### Muestreo (`generate`, `chat`, `serve`)
@@ -201,6 +203,7 @@ Para los archivos que no traen la suya, o la traen mal. Son las 54 de llama.cpp 
 | `--cache-disk-max` | 10240 | MiB que pueden ocupar sus archivos, los de todos los modelos; -1 no pone límite |
 | `--api-key`, `--api-key-file` | | Una sola clave. Mejor en `INFERLLM_API_KEY` o `LLAMA_API_KEY`: la línea de comandos la ven otros usuarios de la máquina |
 | `--alias` (`-a`) | nombre del archivo | Nombre del modelo en las respuestas |
+| `--lora-dir` | | Carpeta con los adaptadores LoRA que se pueden [cargar en marcha](API.md#cargarlos-en-marcha). Sin ella, no se puede |
 | `--models-dir` | | Carpeta con los modelos que se pueden cargar, descargar y borrar desde la página o la [API](API.md#modelos). Con ella `-m` no hace falta: arranca sin modelo |
 | `--models-max` | 1 | Modelos en la memoria [a la vez](API.md#varios-a-la-vez). Para cargar otro sale el que lleva más tiempo sin usarse |
 | `--models-autoload` | | Cada petición [carga el modelo que nombra](API.md#cargar-el-que-nombra-la-petición), de `--models-dir` |

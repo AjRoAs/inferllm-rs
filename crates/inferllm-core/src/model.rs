@@ -17,7 +17,7 @@ use crate::dory::{LoopShape, Looped};
 use crate::mamba::{MambaLayer, MambaShape, MambaState};
 use crate::source::{Metadata, ROPE_FACTORS, WORK};
 use forja::io::gguf::{Gguf, Value};
-use forja::io::{LowRank, Pager, Residents, Uses, Weight, Weights};
+use forja::io::{Adapter, LowRank, Pager, Residents, Uses, Weight, Weights};
 use forja::nn::{AttentionOptions, KvCache, KvPool, PoolStep, Projected, Rope, Yarn, layer_norm_scaled, route};
 use forja::{DType, Device, Error, Result, Tensor};
 use std::cell::RefCell;
@@ -1166,6 +1166,7 @@ pub(crate) struct Attached {
     /// The matrices that it changes, by their names in GGUF, and its own scale for each.
     pub scales: BTreeMap<String, f32>,
     /// Whether another strength is possible: all that it changes is still beside the matrices.
+    /// Not after [`Model::without_adapter`], which leaves it at 0.
     pub free: bool,
 }
 
@@ -1979,27 +1980,117 @@ impl Model {
             return Err(Error::Format(format!("the model needs {} strengths of adapters", self.adapters.len())));
         }
         if let Some(i) = (0..strengths.len()).find(|&i| !self.adapters[i].free && strengths[i] != self.adapters[i].strength) {
-            return Err(Error::Format(format!("the strength of adapter {i} cannot change: it is a part of the weights")));
+            return Err(Error::Format(format!("the strength of adapter {i} cannot change: it is a part of the weights, or unloaded")));
         }
+        self.changed(Vec::new(), |l, _| {
+            self.beside(l, |i, pair| match strengths[i] {
+                0.0 => Ok(None),
+                strength => Ok(Some(pair.times(strength))),
+            })
+        })
+    }
+
+    /// The same for texts that go together: which rows are of each one in a step, which of them have logits, and its
+    /// strengths, in order. Each row gets what [`Model::with_strengths`] of its text gives.
+    ///
+    /// Only if [`Model::mixes`], and for strengths that it takes.
+    pub(crate) fn with_strengths_of(&self, texts: &[(usize, usize, Vec<f32>)]) -> Result<Model> {
+        let cpu = Device::cpu();
+        // For each adapter, those of all the rows and those of the ones with logits. A number if they are the same.
+        let rows = |i: usize, late: bool| -> std::result::Result<Tensor, f32> {
+            let first = texts[0].2[i];
+            if texts.iter().all(|t| t.2[i] == first) {
+                return Err(first);
+            }
+            let each = texts.iter().flat_map(|t| std::iter::repeat_n(t.2[i], if late { t.1 } else { t.0 }));
+            let each: Vec<f32> = each.collect();
+            let len = each.len();
+            Ok(Tensor::from_vec(each, &[len], &cpu))
+        };
+        let all: Vec<_> = (0..self.adapters.len()).map(|i| [rows(i, false), rows(i, true)]).collect();
+        self.changed(Vec::new(), |l, late| {
+            self.beside(l, |i, pair| match &all[i][usize::from(late)] {
+                Err(0.0) => Ok(None),
+                Err(strength) => Ok(Some(pair.times(*strength))),
+                Ok(rows) => pair.by_rows(rows).map(Some),
+            })
+        })
+    }
+
+    /// Whether every product takes the rows of a step in their order: not those of experts, nor linear attention or Mamba,
+    /// nor those that [`Model::lend`] shares between two devices.
+    pub(crate) fn mixes(&self) -> bool {
+        self.looped.is_none() && self.lender.is_none() && self.layers.iter().all(|l| matches!((&l.mixer, &l.feed), (Mixer::Attention(_), Feed::Dense { .. })))
+    }
+
+    /// The same model with one more adapter, the last one, at strength 0: see [`Model::with_strengths`]. Its names are
+    /// those of GGUF.
+    pub(crate) fn with_adapter(&self, adapter: &Adapter) -> Result<Model> {
+        let bad = Error::Format;
+        if let Some(name) = adapter.whole.keys().next() {
+            return Err(bad(format!("the adapter replaces {name}, which is only possible when the model is loaded")));
+        }
+        if adapter.pairs.contains_key(TABLE) {
+            return Err(bad("an adapter of the table of embeddings is only possible when the model is loaded".into()));
+        }
+        let mut missing: HashSet<&String> = adapter.pairs.keys().collect();
+        let scales = adapter.pairs.iter().map(|(name, pair)| (name.clone(), pair.scale())).collect();
+        let adapters = [&self.adapters[..], &[Attached { strength: 0.0, scales, free: true }]].concat();
+        let model = self.changed(adapters, |l, _| {
+            let Some(pair) = adapter.pairs.get(&l.name) else { return Ok(()) };
+            let parts = if let Weight::Lora(w) = &l.weight { w.parts().len() } else { 0 };
+            if parts != self.touching(&l.name).len() {
+                return Err(bad(format!("{} has another adapter inside", l.name)));
+            }
+            missing.remove(&l.name);
+            l.weight = l.weight.with_lora(&pair.times(0.0)).map_err(|e| bad(format!("{}: {e}", l.name)))?;
+            Ok(())
+        })?;
+        match missing.iter().min() {
+            Some(name) => Err(bad(format!("the model has no matrix {name}, which the adapter changes"))),
+            None => Ok(model),
+        }
+    }
+
+    /// The same model without what `adapter` has beside the weights. Its place stays, for the others to keep theirs.
+    pub(crate) fn without_adapter(&self, adapter: usize) -> Result<Model> {
+        let mut adapters = self.adapters.clone();
+        adapters[adapter] = Attached::default();
+        self.changed(adapters, |l, _| {
+            self.beside(l, |i, pair| Ok((i != adapter).then(|| pair.times(self.adapters[i].strength))))
+        })
+    }
+
+    /// Changes the adapters that are beside a matrix by what `part` gives for each, from its own scale. If some were added
+    /// to it, it stays as it is.
+    fn beside(&self, l: &mut Linear, part: impl Fn(usize, LowRank) -> Result<Option<LowRank>>) -> Result<()> {
+        let touching = self.touching(&l.name);
+        let Weight::Lora(w) = &l.weight else { return Ok(()) };
+        if w.parts().len() != touching.len() {
+            return Ok(());
+        }
+        let mut weight = w.base().clone();
+        for (i, old) in touching.into_iter().zip(w.parts()) {
+            if let Some(new) = part(i, LowRank::new(old.a(), old.b(), self.adapters[i].scales[&l.name])?)? {
+                weight = weight.with_lora(&new)?;
+            }
+        }
+        l.weight = weight;
+        Ok(())
+    }
+
+    /// The same model with other matrices. `change` also gets whether only the rows with logits get to one.
+    fn changed(&self, adapters: Vec<Attached>, mut change: impl FnMut(&mut Linear, bool) -> Result<()>) -> Result<Model> {
         if self.looped.is_some() {
             return Err(Error::Format("a model whose layers repeat does not change its adapters".into()));
         }
-        let change = |l: &mut Linear| -> Result<()> {
-            let touching = self.touching(&l.name);
-            let Weight::Lora(w) = &l.weight else { return Ok(()) };
-            if w.parts().len() != touching.len() {
-                return Ok(());
-            }
-            let mut weight = w.base().clone();
-            for (i, part) in touching.into_iter().zip(w.parts()).filter(|(i, _)| strengths[*i] != 0.0) {
-                let scale = self.adapters[i].scales[&l.name] * strengths[i];
-                weight = weight.with_lora(&LowRank::new(part.a(), part.b(), scale)?)?;
-            }
-            l.weight = weight;
-            Ok(())
-        };
         let (mut layers, mut output) = (self.layers.clone(), self.output.clone());
-        layers.iter_mut().flat_map(Layer::linears_mut).chain([&mut output]).try_for_each(change)?;
+        let end = layers.len();
+        for (i, layer) in layers.iter_mut().enumerate() {
+            // As in `Config::step_for`: after the queries, the keys and the values.
+            layer.linears_mut().into_iter().enumerate().try_for_each(|(j, l)| change(l, i + 1 == end && j > 2))?;
+        }
+        change(&mut output, true)?;
         Ok(Model {
             config: self.config.clone(),
             embd: self.embd.clone(),
@@ -2007,7 +2098,7 @@ impl Model {
             output,
             layers,
             looped: None,
-            adapters: Vec::new(),
+            adapters,
             pager: self.pager.clone(),
             lender: self.lender.clone(),
             copies: self.copies.clone(),
@@ -2584,6 +2675,68 @@ mod tests {
             }
             assert!(split(each - 1, each).copies.is_empty(), "no room for one");
         }
+    }
+
+    /// Texts with other strengths of two adapters, that change every matrix, have in one pass the logits of their own.
+    #[test]
+    fn one_pass_for_several_strengths() {
+        use super::{Device, Layer, Part, TABLE};
+        use forja::{Rng, Tensor, io::{Adapter, LowRank}};
+        let device = forja::Setup::from_args(&mut vec![format!("--device={}", std::env::var("FORJA_TEST_DEVICE").unwrap_or("cpu".into()))]).unwrap();
+        type Rows = [(usize, usize, Vec<f32>)];
+        let (mut rng, mut worst) = (Rng::new(5), 0.0f32);
+        for name in ["llama", "qwen2", "qwen3", "gemma2", "gemma3", "mistral3", "olmo2", "command-r", "gptneox", "cohere2"] {
+            let dir = format!("{}/../../tests/data/small-{name}", env!("CARGO_MANIFEST_DIR"));
+            let file = std::path::Path::new(&dir).join("model.gguf");
+            let model = Source::open(if file.is_file() { file } else { dir.into() }, &device).unwrap().load().unwrap();
+            let mut adapter = || {
+                let linears = model.layers.iter().flat_map(Layer::linears).chain([&model.output]).filter(|l| l.name != TABLE);
+                let pairs = linears.map(|l| {
+                    let [outputs, inputs] = l.weight.shape()[..] else { panic!("a matrix") };
+                    let mut half = |shape: &[usize]| &Tensor::randn(shape, &mut rng, &Device::cpu()) * 0.1;
+                    (l.name.clone(), LowRank::new(&half(&[3, inputs]), &half(&[outputs, 3]), 0.5).unwrap())
+                });
+                Adapter { pairs: pairs.collect(), ..Adapter::default() }
+            };
+            let whole = model.with_adapter(&adapter()).unwrap().with_adapter(&adapter()).unwrap();
+            assert!(whole.mixes());
+            let strengths = [vec![1.0, 0.0], vec![0.0, 0.0], vec![-0.5, 2.0]];
+            let text: Vec<u32> = (0..60).map(|t| ((t * t * 7 + t) % model.vocabulary()) as u32).collect();
+            // The tokens of each text and its logits, one step after another.
+            let steps = [[(7, 1), (20, 3), (1, 1)], [(1, 1), (1, 1), (1, 1)], [(3, 0), (1, 1), (9, 9)], [(2, 0), (2, 0), (4, 2)]];
+            let run = |model: &dyn Fn(&Rows) -> super::Model, of: &[usize]| {
+                let mut sessions: Vec<_> = of.iter().map(|_| whole.session(None)).collect();
+                let each = steps.iter().map(|step| {
+                    let rows: Vec<_> = of.iter().map(|&i| (step[i].0, step[i].1, strengths[i].clone())).collect();
+                    let parts = sessions.iter_mut().zip(&rows).map(|(session, r)| {
+                        let at = session.len();
+                        Part { tokens: &text[at..at + r.0], session, logits: r.1 }
+                    });
+                    let logits = forja::no_grad(|| model(&rows).forward_batch(None, &mut parts.collect::<Vec<_>>()));
+                    logits.map_or(Vec::new(), |t| t.to_vec())
+                });
+                each.collect::<Vec<_>>()
+            };
+            let together = run(&|rows| whole.with_strengths_of(rows).unwrap(), &[0, 1, 2]);
+            let alone = [0, 1, 2].map(|i| run(&|_| whole.with_strengths(&strengths[i]).unwrap(), &[i]));
+            for (i, got) in together.iter().enumerate() {
+                let want = [&alone[0][i][..], &alone[1][i], &alone[2][i]].concat();
+                assert_eq!(got.len(), want.len());
+                let top = want.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                let e = want.iter().zip(got).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                worst = worst.max(e / top);
+                // As in `lent_layers_compute_the_same`: the kernels add in another order with other rows.
+                assert!(e <= 2e-5 * top, "{name}, step {i}: {e} of {top}");
+            }
+            assert!(alone[0][0] != alone[1][0]);
+            let less = whole.without_adapter(1).unwrap();
+            assert!(less.with_strengths(&strengths[2]).is_err());
+            assert_eq!(run(&|_| less.with_strengths(&strengths[0]).unwrap(), &[0]), alone[0], "{name}");
+            let mut replaces = Adapter::default();
+            replaces.whole.insert("output_norm.weight".into(), Tensor::zeros(&[1], &Device::cpu()));
+            assert!(model.with_adapter(&replaces).is_err());
+        }
+        println!("off by {worst:e} of the largest");
     }
 
     /// The keys and values of the first layer depend only on each token and its position: those that move are the ones

@@ -124,7 +124,7 @@ En lo leído, ninguno da cifras que demuestren ventaja con un modelo denso que c
 
    - Es una prueba con un kernel mínimo: 14 µs por lanzamiento en Windows. En Dory son como mucho unos 13 de sus 33 ms por token. Se gana solo lo que la GPU espera a la CPU, así que **lo primero es medir ese hueco** con el modelo real.
    - Un grafo fija punteros y tamaños: la caché no puede moverse, y la posición tiene que leerse de la memoria de la GPU. Al crecer la caché se graba otra vez; paddock apunta unos 6 ms por grabación.
-2. **El trozo de prompt de cada paso.** Hoy son 512 tokens siempre: unos 340 ms con Dory, y los demás textos esperan. Con un solo texto, trozos mayores (bloomery mide 1,35 veces con 4096 frente a 512); con otros escribiendo, un tope de tiempo. vLLM también quita su tope si solo hay una petición.
+2. **El trozo de prompt de cada paso.** Hecho: con otros textos escribiendo, lo que quepa en 250 ms (o en dos pasos de los que solo escriben, si es más), según lo que tardó el último trozo. Con un solo texto siguen siendo 512. En la CPU, con dos modelos pequeños y la máquina compartida, los mayores apenas ganan; falta medirlo en una GPU (bloomery mide 1,35 veces con 4096 frente a 512). vLLM también quita su tope si solo hay una petición.
 3. **Preparar el paso siguiente mientras corre el actual** (`async_scheduling` de vLLM). Solo si, tras el punto 1, la GPU sigue esperando entre pasos.
 
 Leer prompts en CUDA sigue limitado por los bytes por activación, no por esto: `--dtype tf32` ya está, falta medirlo en los demás modelos.
@@ -135,17 +135,19 @@ Leer prompts en CUDA sigue limitado por los bytes por activación, no por esto: 
 
 1. Hecho en forja: leer adaptadores en GGUF y de PEFT, fundirlos o dejarlos aparte del peso.
 2. Hecho aquí: `--lora`, `--lora-scaled` y `/lora-adapters`, con los nombres de llama.cpp.
-3. Hecho: una fuerza distinta para cada adaptador en cada petición. Falta hacerlo en una sola pasada, cargar adaptadores en marcha y elegirlos con `model`, como vLLM.
-4. aLoRA, y los adaptadores internos de `graniteswitch`.
+3. Hecho: una fuerza distinta para cada adaptador en cada petición. Van en una sola pasada, salvo con expertos: cada uno recibe filas salteadas, y hay que llevarle la fuerza de cada una.
+4. Hecho: cargar y quitar adaptadores en marcha y elegirlos con `model`, como vLLM (`--lora-dir`).
+5. aLoRA, y los adaptadores internos de `graniteswitch`.
 
 Sobre GPTQ y AWQ, fundir es un error; sin fundir, sí se puede.
 
 ## Fase 8: decodificación especulativa
 
-Por orden: MTP (pesos que el modelo ya trae y hoy se descartan), n-gramas (sin otro modelo), EAGLE-3, DFlash, DSpark y LiLiCorr. Los tres últimos necesitan su propia arquitectura de draft. Con estados recurrentes hace falta poder volver atrás: guardar una copia del estado antes de cada propuesta, con los mismos [puntos de control](API.md#caché-de-los-modelos-recurrentes) del servidor.
+Por orden: MTP (pesos que el modelo ya trae y hoy se descartan), EAGLE-3, DFlash, DSpark y LiLiCorr. Los tres últimos necesitan su propia arquitectura de draft. Con estados recurrentes hace falta poder volver atrás: guardar una copia del estado antes de cada propuesta, con los mismos [puntos de control](API.md#caché-de-los-modelos-recurrentes) del servidor.
 
 - **Hecho en `serve` y `generate`:** modelo borrador dentro del lote continuo, con cualquier muestreo y gramática. Probado con prompts de hasta 1290 tokens. Falta medirlo con modelos reales. En inferrax, un usuario midió 2 aciertos de 32 con draft y 19 de 24 sin él, con unos 22.700 tokens ([issue 44](https://github.com/erfanzar/inferrax/issues/44)).
-- **Cuántos tokens proponer:** los que den más tokens esperados por milisegundo, con el tiempo medido de cada tamaño de paso y la aceptación de cada posición. Cero es una respuesta válida. Hoy el número es fijo. vLLM reparte ese presupuesto entre todas las peticiones, y ExLlamaV3 corrige la confianza del draft con la aceptación observada.
+- **Hecho: n-gramas** (`--spec-type ngram-simple`), con la misma decisión de cuántos proponer. Los modelos recurrentes lo rechazan: volver atrás pide releer los aciertos en cada fallo. Falta medirlo con textos reales.
+- **Cuántos tokens proponer:** los que den más tokens esperados por milisegundo, con el tiempo medido de cada tamaño de paso y la aceptación de cada posición. Cero es una respuesta válida. Hecho, con una misma cantidad para todos los textos de un paso; falta medirlo con modelos reales en una GPU. vLLM reparte ese presupuesto entre todas las peticiones, y ExLlamaV3 corrige la confianza del draft con la aceptación observada.
 - **El mismo texto hay que comprobarlo por backend y por número de filas.** Verificar varias filas a la vez puede usar otro kernel y redondear distinto: Strata lo ha visto cambiar según la tarjeta.
 - **Lo que ya falló a otros:** n-gramas en CPU, 1,19 aceptados por paso cuando hacían falta 1,39 (bloomery); dos propuestas fijas, más lentas que ninguna en RustingStrata y que parar por probabilidad en bloomery; un draft que quita sitio a los expertos.
 

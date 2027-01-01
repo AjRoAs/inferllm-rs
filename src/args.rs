@@ -125,6 +125,7 @@ const OPTIONS: &[Opt] = &[
     with(&["--api-key-file"], &["serve"]),
     with(&["--alias", "-a"], &["serve"]),
     with(&["--models-dir"], &["serve"]),
+    with(&["--lora-dir"], &["serve"]),
     with(&["--models-max"], &["serve"]),
     flag(&["--models-autoload"], &["serve"]),
     flag(&["--no-webui"], &["serve"]),
@@ -137,10 +138,13 @@ const OPTIONS: &[Opt] = &[
     // One text.
     flag(&["--no-display-prompt"], &["generate"]),
     flag(&["--ids"], &["generate"]),
-    with(&["--draft", "-md", "--model-draft"], &["generate", "serve"]),
+    with(&["--draft", "-md", "--model-draft", "--spec-draft-model"], &["generate", "serve"]),
     with(&["-hfd", "-hfrd", "--hf-repo-draft", "--spec-draft-hf"], &["generate", "serve"]),
-    with(&["--draft-tokens", "--draft-max", "--draft-n"], &["generate", "serve"]),
-    with(&["--draft-p-min"], &["generate", "serve"]),
+    with(&["--draft-tokens", "--draft-max", "--draft-n", "--spec-draft-n-max"], &["generate", "serve"]),
+    with(&["--draft-p-min", "--spec-draft-p-min"], &["generate", "serve"]),
+    with(&["--spec-type"], &["generate", "serve"]),
+    with(&["--spec-ngram-simple-size-n"], &["generate", "serve"]),
+    with(&["--spec-ngram-simple-size-m"], &["generate", "serve"]),
     with(&["--rope-scaling"], TEXT),
     with(&["--rope-scale"], TEXT),
     with(&["--rope-orig-ctx", "--yarn-orig-ctx"], TEXT),
@@ -242,6 +246,7 @@ const VARIABLES: &[(&str, &str)] = &[
     ("SPEC_DRAFT_N_MAX", "--draft-max"),
     ("DRAFT_MAX", "--draft-max"),
     ("SPEC_DRAFT_P_MIN", "--draft-p-min"),
+    ("SPEC_TYPE", "--spec-type"),
     ("BATCH", "-b"),
     ("UBATCH", "-ub"),
     ("CACHE_REUSE", "--cache-reuse"),
@@ -463,6 +468,30 @@ impl Args {
         Ok(out)
     }
 
+    /// The sizes of `--spec-type ngram-simple`, if it is that one: how many tokens to look for, and how many of those that
+    /// come after to guess at most.
+    pub fn ngram(&self) -> Result<Option<(usize, usize)>, Error> {
+        let names = ["--spec-ngram-simple-size-n", "--spec-ngram-simple-size-m"];
+        let draft = self.has("--draft");
+        match self.get("--spec-type") {
+            Some("ngram-simple") if draft => return Err("--spec-type ngram-simple and --draft cannot go together".into()),
+            Some("ngram-simple") => {}
+            // What there is with a draft model, and without one.
+            Some("draft-simple") if !draft => return Err("--spec-type draft-simple needs --draft MODEL".into()),
+            Some("none") if draft => return Err("--spec-type none and --draft cannot go together".into()),
+            None | Some("none" | "draft-simple") => match names.iter().find(|name| self.has(name)) {
+                Some(name) => return Err(format!("{name} needs --spec-type ngram-simple").into()),
+                None => return Ok(None),
+            },
+            Some(other) => return Err(format!("--spec-type {other}: there are none, draft-simple and ngram-simple").into()),
+        }
+        let size = |name: &str, default: usize| match self.number(name)?.unwrap_or(default) {
+            n @ 1..=1024 => Ok(n),
+            n => Err(Error::from(format!("{name} {n}: from 1 to 1024"))),
+        };
+        Ok(Some((size(names[0], 12)?, size(names[1], 48)?)))
+    }
+
     /// In how many layers, the first ones, the experts stay on the CPU.
     pub fn experts(&self) -> Result<Option<usize>, Error> {
         match self.has("--cpu-moe") {
@@ -605,6 +634,19 @@ mod tests {
             assert_eq!(of(&format!("generate {wrong}")), None, "{wrong}");
         }
         assert!(args("gptq --lora a").is_err());
+    }
+
+    #[test]
+    fn guesses_without_a_model() {
+        let of = |line: &str| args(line).unwrap().ngram().map_err(|e| e.to_string());
+        assert_eq!(of("serve"), Ok(None));
+        assert_eq!(of("serve --spec-type draft-simple -md a"), Ok(None));
+        assert_eq!(of("serve --spec-type ngram-simple"), Ok(Some((12, 48))));
+        assert_eq!(of("generate --spec-type ngram-simple --spec-ngram-simple-size-n 3 --spec-ngram-simple-size-m 9"), Ok(Some((3, 9))));
+        for wrong in ["ngram-simple -md a", "none -md a", "draft-simple", "ngram-mod", "ngram-simple,ngram-mod", "none --spec-ngram-simple-size-n 3",
+            "ngram-simple --spec-ngram-simple-size-m 0", "ngram-simple --spec-ngram-simple-size-n 2000"] {
+            assert!(of(&format!("serve --spec-type {wrong}")).is_err(), "{wrong}");
+        }
     }
 
     /// A name for two options would hide the second.
