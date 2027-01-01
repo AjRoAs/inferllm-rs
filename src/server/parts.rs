@@ -1,5 +1,6 @@
 //! What a text has inside: thinking, answer and calls to tools, for the APIs that give them apart.
 
+use super::formats::{self, MARKS, Stop, THINKING};
 use super::*;
 
 /// Those that the model can call, and whether it can call only one.
@@ -24,8 +25,8 @@ enum Stage {
     Answer,
 }
 
-const TOOL_CALL: &str = "<tool_call>";
-const TOOL_CALLS: &str = "[TOOL_CALLS]";
+pub(super) const TOOL_CALL: &str = "<tool_call>";
+pub(super) const TOOL_CALLS: &str = "[TOOL_CALLS]";
 const CLOSE: &str = "</tool_call>";
 
 /// A JSON object, or a list of them, that may be calls.
@@ -55,7 +56,15 @@ struct Block {
     whole: bool,
 }
 
-/// Separates what a model thinks, between `<think>` and `</think>`, its answer and the calls to tools, while they come.
+/// What starts as calls in the way of some family, which come out when they are whole.
+struct Foreign {
+    mark: &'static str,
+    start: usize,
+    /// How much of the text there was the last time that it was read: again and again would be slow.
+    tried: usize,
+}
+
+/// Separates what a model thinks, as between `<think>` and `</think>`, its answer and the calls to tools, while they come.
 pub(super) struct Parts<'a> {
     tools: Option<Tools<'a>>,
     /// A grammar makes the answer a call.
@@ -74,6 +83,9 @@ pub(super) struct Parts<'a> {
     /// Whether the answer may be a call without a mark.
     bare: bool,
     block: Option<Block>,
+    foreign: Option<Foreign>,
+    /// What ends the thinking.
+    close: &'static str,
     /// Blanks beside a call, which count only if text follows.
     held: String,
     /// Whether the last thing that came out is text, and whether any did.
@@ -86,19 +98,21 @@ pub(super) struct Parts<'a> {
 }
 
 impl<'a> Parts<'a> {
-    /// `open`: the prompt ends in `<think>`.
-    fn new(open: bool, tools: Option<Tools<'a>>, forced: bool, live: bool) -> Parts<'a> {
+    /// `open`: the prompt ends where the thinking starts, which ends with this.
+    fn new(open: Option<&'static str>, tools: Option<Tools<'a>>, forced: bool, live: bool) -> Parts<'a> {
         Parts {
             tools,
             forced,
             live,
-            stage: if open { Stage::Thinking } else { Stage::Start },
-            gate: TextStream::new(vec!["</think>".into()]),
+            stage: if open.is_some() { Stage::Thinking } else { Stage::Start },
+            gate: TextStream::new(vec![open.unwrap_or_default().into()]),
             read: 0,
             answer: 0,
             blank: true,
             bare: tools.is_some(),
             block: None,
+            foreign: None,
+            close: open.unwrap_or_default(),
             held: String::new(),
             text: false,
             said: false,
@@ -110,7 +124,7 @@ impl<'a> Parts<'a> {
 
     /// Goes on with the answer at `at`, as text until a mark.
     fn go_on(&mut self, at: usize) {
-        let marks = if self.tools.is_some() { vec![TOOL_CALL.into(), TOOL_CALLS.into()] } else { Vec::new() };
+        let marks = if self.tools.is_some() { MARKS.map(String::from).to_vec() } else { Vec::new() };
         (self.gate, self.read) = (TextStream::new(marks), at);
     }
 
@@ -123,9 +137,10 @@ impl<'a> Parts<'a> {
     pub fn take(&mut self, text: &str, end: bool) -> Vec<Piece> {
         if self.stage == Stage::Start {
             let start = text.trim_start();
-            if let Some(rest) = start.strip_prefix("<think>") {
-                (self.stage, self.read) = (Stage::Thinking, text.len() - rest.len());
-            } else if !end && "<think>".starts_with(start) {
+            if let Some((rest, close)) = THINKING.iter().find_map(|(open, close)| Some((start.strip_prefix(open)?, close))) {
+                (self.stage, self.read, self.close) = (Stage::Thinking, text.len() - rest.len(), close);
+                self.gate = TextStream::new(vec![close.to_string()]);
+            } else if !end && THINKING.iter().any(|(open, _)| open.starts_with(start)) {
                 return Vec::new();
             } else {
                 self.start_answer(0, false);
@@ -146,8 +161,7 @@ impl<'a> Parts<'a> {
                 self.out.push(Piece::Thinking(thinking));
             }
             if self.gate.stopped() {
-                let mark = "</think>";
-                self.start_answer(text.find(mark).expect("it has come") + mark.len(), true);
+                self.start_answer(text.find(self.close).expect("it has come") + self.close.len(), true);
             }
         }
         if self.stage == Stage::Answer {
@@ -213,6 +227,9 @@ impl<'a> Parts<'a> {
         if let Some(block) = self.block.take() {
             return self.calls_in(block, text, end);
         }
+        if let Some(foreign) = self.foreign.take() {
+            return self.foreign_calls(foreign, text, end);
+        }
         if self.bare {
             let rest = text[self.answer..].trim_start();
             let at = text.len() - rest.len();
@@ -235,19 +252,59 @@ impl<'a> Parts<'a> {
             self.read = text.len();
             return false;
         };
-        let mark = if word == TOOL_CALL { TOOL_CALL } else { TOOL_CALLS };
+        let mark = MARKS.into_iter().find(|mark| *mark == word).expect("one of them");
         // Nothing of the text before `read` had the whole mark: the first one that ends after it is this.
         let from = (self.read + 1).saturating_sub(mark.len()).max(self.answer);
         let from = (0..=from).rfind(|&i| text.is_char_boundary(i)).unwrap_or(0);
         let start = from + text[from..].find(mark).expect("it has come");
-        self.block = Some(Block::new(Some(mark), start, start + mark.len()));
+        self.foreign = Some(Foreign { mark, start, tried: start });
         true
+    }
+
+    /// Goes on with what follows a mark, as [`Parts::advance`].
+    fn foreign_calls(&mut self, mut foreign: Foreign, text: &str, end: bool) -> bool {
+        let Foreign { mark, start, tried } = foreign;
+        let Some((defs, _)) = self.tools else { return self.as_text(mark, start) };
+        let from = start + mark.len();
+        let rest = &text[from..];
+        if matches!(mark, TOOL_CALL | TOOL_CALLS) {
+            let json = rest.trim_start();
+            if json.is_empty() && !end {
+                self.foreign = Some(foreign);
+                return false;
+            }
+            if json.is_empty() || json.starts_with(['{', '[']) {
+                self.block = Some(Block::new(Some(mark), start, from));
+                return true;
+            }
+        }
+        // All the ways to end a call have one of these.
+        let ended = text.as_bytes()[tried.min(text.len())..].iter().any(|b| matches!(b, b'>' | b'}'));
+        let read = match end || ended || text.len() - start >= 2 * (tried - start) {
+            true => formats::read(mark, rest, defs, end),
+            false => Err(Stop::More),
+        };
+        match read {
+            Ok((calls, used)) => {
+                calls.into_iter().for_each(|call| self.call(call));
+                self.go_on(from + used);
+                true
+            }
+            Err(Stop::More) if !end => {
+                if ended || text.len() - start >= 2 * (tried - start) {
+                    foreign.tried = text.len();
+                }
+                self.foreign = Some(foreign);
+                false
+            }
+            Err(_) => self.as_text(mark, start),
+        }
     }
 
     /// Goes on with what may be calls, as [`Parts::advance`].
     fn calls_in(&mut self, mut block: Block, text: &str, end: bool) -> bool {
         if !block.whole && !self.walk(&mut block, text, end) {
-            return self.as_text(block);
+            return self.as_text(block.mark.unwrap_or_default(), block.start);
         }
         if !block.whole {
             if !end {
@@ -256,10 +313,10 @@ impl<'a> Parts<'a> {
             }
             // A list cut after some call, or a call cut after its arguments.
             self.broken |= block.any;
-            return !block.any && self.as_text(block);
+            return !block.any && self.as_text(block.mark.unwrap_or_default(), block.start);
         }
         if !block.any && block.found.is_empty() {
-            return self.as_text(block);
+            return self.as_text(block.mark.unwrap_or_default(), block.start);
         }
         let rest = text[block.at..].trim_start();
         let close = if block.mark == Some(TOOL_CALL) { CLOSE } else { "" };
@@ -273,17 +330,16 @@ impl<'a> Parts<'a> {
         }
         if !block.found.is_empty() {
             // An answer in JSON, with more behind.
-            return self.as_text(block);
+            return self.as_text(block.mark.unwrap_or_default(), block.start);
         }
         self.go_on(if rest.starts_with(close) && !close.is_empty() { text.len() - rest.len() + close.len() } else { block.at });
         true
     }
 
     /// What looked like a call is not: its mark is text, and what follows may have others.
-    fn as_text(&mut self, block: Block) -> bool {
-        let mark = block.mark.unwrap_or_default();
+    fn as_text(&mut self, mark: &str, start: usize) -> bool {
         self.say(mark);
-        self.go_on(block.start + mark.len());
+        self.go_on(start + mark.len());
         true
     }
 
@@ -405,21 +461,39 @@ impl Block {
 
 /// The name of the tool, if `head` is all that a call has before the value of its arguments.
 fn before_arguments(head: &str, defs: &[ToolDef]) -> Option<String> {
-    head.trim_end().strip_suffix(':')?.trim_end().strip_suffix("\"arguments\"")?;
+    let key = head.trim_end().strip_suffix(':')?.trim_end();
     let call = serde_json::from_str::<Json>(&format!("{head}null}}")).ok()?;
+    if !key.ends_with("\"arguments\"") && !(key.ends_with("\"parameters\"") && is_of_llama(&call)) {
+        return None;
+    }
     let name = call["name"].as_str().filter(|name| defs.iter().any(|t| t.name == *name))?;
     Some(name.to_string())
+}
+
+/// LLaMA 3 writes `parameters`, as the definitions of tools do: with something else it may be one of those.
+fn is_of_llama(call: &Json) -> bool {
+    call.get("parameters").is_some()
+        && call.as_object().is_some_and(|all| all.iter().all(|(k, v)| matches!(&k[..], "name" | "parameters") || k == "type" && v == "function"))
 }
 
 /// The tool that a whole object calls, with its arguments.
 fn extract_call(v: &Json, defs: &[ToolDef]) -> Option<(String, Json)> {
     let name = v.get("name")?.as_str().filter(|name| defs.iter().any(|t| t.name == *name))?;
-    let input = match v.get("arguments") {
-        None | Some(Json::Null) => json!({}),
-        Some(Json::String(s)) => serde_json::from_str(s).ok()?,
-        Some(other) => other.clone(),
+    let input = v.get("arguments").or(v.get("parameters"));
+    if v.get("arguments").is_none() && input.is_some() && !is_of_llama(v) {
+        return None;
+    }
+    Some((name.to_string(), object(input.cloned().unwrap_or_default())?))
+}
+
+/// Arguments as an object: some write it as a text, and none at all if there are none.
+pub(super) fn object(input: Json) -> Option<Json> {
+    let input = match input {
+        Json::Null => json!({}),
+        Json::String(s) => serde_json::from_str(&s).ok()?,
+        other => other,
     };
-    input.is_object().then(|| (name.to_string(), input))
+    input.is_object().then_some(input)
 }
 
 /// The same for OpenAI's conversations, whose answers have the thinking inside as the model wrote it.
@@ -466,7 +540,8 @@ impl Server<'_> {
         let prompt = &ask.prompts[0];
         let tail = self.tokenizer.decode(&prompt[prompt.len().saturating_sub(8)..], true);
         // A grammar does not let the model go on thinking, unless it waits.
-        let open = ask.grammar.as_ref().is_none_or(Grammar::is_lazy) && tail.trim_end().ends_with("<think>");
+        let free = ask.grammar.as_ref().is_none_or(Grammar::is_lazy);
+        let open = THINKING.iter().find(|(open, _)| free && tail.trim_end().ends_with(open.trim_end())).map(|(_, close)| *close);
         let tools = (ask.tool_choice != ToolChoice::None).then_some((&ask.tools[..], one));
         Parts::new(open, tools, matches!(ask.tool_choice, ToolChoice::Required | ToolChoice::Named(_)), ask.stream)
     }
@@ -555,7 +630,7 @@ mod tests {
                 for live in [false, true] {
                     // In two pieces, and character by character from the cut.
                     for steps in [&[cut][..], &ends[n..]] {
-                        let of = || Parts::new(open, tools, forced, live);
+                        let of = || Parts::new(open.then_some("</think>"), tools, forced, live);
                         let mut parts = of();
                         let mut all: Vec<_> = steps.iter().flat_map(|&to| parts.take(&text[..to], false)).collect();
                         all.extend(parts.take(&text, true));
@@ -582,7 +657,7 @@ mod tests {
     fn arguments_come_as_they_are_written() {
         let defs = [ToolDef { name: "f".into(), parameters: json!({"type": "object"}) }];
         let run = |text: &str, one: bool, live: bool| {
-            let mut parts = Parts::new(false, Some((&defs[..], one)), false, live);
+            let mut parts = Parts::new(None, Some((&defs[..], one)), false, live);
             let mut all: Vec<_> = (0..text.len()).flat_map(|to| parts.take(&text[..to], false)).collect();
             let before = all.len();
             all.extend(parts.take(text, true));
@@ -604,6 +679,91 @@ mod tests {
         for live in [false, true] {
             let (all, _, called) = run(&[&long[..], &long].concat(), true, live);
             assert_eq!((all.len(), called), (1, true));
+        }
+    }
+
+    /// What the official templates write, from scripts/gen_tool_calls.py: whole, in pieces, cut and with other tools.
+    #[test]
+    fn calls_of_each_family() {
+        let all: Vec<Json> = serde_json::from_str(include_str!("../../tests/data/tool_calls.json")).unwrap();
+        let tool = |t: &Json| ToolDef { name: t["name"].as_str().unwrap().into(), parameters: t["parameters"].clone() };
+        let defs: Vec<ToolDef> = all[0]["tools"].as_array().unwrap().iter().map(tool).collect();
+        let other = [ToolDef { name: "weathe".into(), parameters: json!({"type": "object"}) }];
+        for case in &all[1..] {
+            let (name, text) = (&case["name"], case["text"].as_str().unwrap());
+            let tail = case["tail"].as_str().unwrap().trim_end();
+            let open = THINKING.iter().find(|(open, _)| tail.ends_with(open.trim_end())).map(|(_, close)| *close);
+            let run = |to: &[usize], text: &str, live: bool| {
+                let mut parts = Parts::new(open, Some((&defs[..], false)), false, live);
+                let mut all: Vec<_> = to.iter().flat_map(|&to| parts.take(&text[..to], false)).collect();
+                all.extend(parts.take(text, true));
+                (joined(all), parts.called())
+            };
+            let of = |all: &[String], kind: char| -> Vec<String> {
+                all.iter().filter_map(|p| p.strip_prefix(kind)).map(str::to_string).collect()
+            };
+            let calls = |all: &[String]| -> Vec<Json> {
+                let one = |call: String| {
+                    let (name, input) = call.split_at(call.find('{').unwrap());
+                    json!([name, serde_json::from_str::<Json>(input).unwrap()])
+                };
+                of(all, ':').into_iter().map(one).collect()
+            };
+            let (whole, called) = run(&[], text, false);
+            assert!(called, "{name}: {whole:?}");
+            assert_eq!(json!(calls(&whole)), case["calls"], "{name}");
+            assert_eq!(of(&whole, '=').concat().trim(), case["says"], "{name}");
+            let thinking = if case["thinks"] == true { "Pienso." } else { "" };
+            assert_eq!(of(&whole, '?').concat().trim(), thinking, "{name}");
+            let ends: Vec<usize> = (0..=text.len()).filter(|&i| text.is_char_boundary(i)).collect();
+            for live in [false, true] {
+                let said = run(&ends, text, live);
+                assert_eq!((calls(&said.0), of(&said.0, '='), of(&said.0, '?'), said.1), (calls(&whole), of(&whole, '='), of(&whole, '?'), true), "{name}");
+            }
+            for &cut in &ends {
+                assert_eq!(run(&[cut], text, false).0, whole, "{name} at {cut}");
+                // One that ends before its time has the calls that are whole, and is text if there is none.
+                let short = &text[..cut];
+                let some = calls(&run(&[], short, false).0);
+                assert_eq!(some[..], case["calls"].as_array().unwrap()[..some.len()], "{name} at {cut}");
+                let mut mixed = Mixed { parts: Parts::new(open, Some((&defs[..], false)), false, false), told: 0 };
+                if some.is_empty() && cut > 0 {
+                    assert_eq!(joined(mixed.take(short, true)), [format!("={short}")], "{name}");
+                }
+            }
+            let mut mixed = Mixed { parts: Parts::new(open, Some((&other[..], false)), false, false), told: 0 };
+            assert_eq!(joined(mixed.take(text, true)), [format!("={text}")], "{name}");
+        }
+    }
+
+    /// What is written without quotes takes the type of its schema, and what follows no format is text.
+    #[test]
+    fn arguments_without_quotes() {
+        let defs = [ToolDef { name: "f".into(), parameters: json!({"type": "object", "properties": {
+            "text": {"type": "string"}, "maybe": {"type": ["string", "null"]}, "any": {}, "n": {"type": "number"},
+            "one": {"enum": ["1", "2"]}, "either": {"anyOf": [{"type": "integer"}, {"type": "string"}]}}}) }];
+        let run = |text: &str| {
+            let mut parts = Parts::new(None, Some((&defs[..], false)), false, false);
+            joined(parts.take(text, true))
+        };
+        let call = |key: &str, value: &str| {
+            format!("<tool_call>\n<function=f>\n<parameter={key}>\n{value}\n</parameter>\n</function>\n</tool_call>")
+        };
+        for (key, value, want) in [
+            ("text", "12", r#""12""#), ("text", "{\"a\": 1}", r#""{\"a\": 1}""#), ("text", "\n a \n", r#""\n a \n""#), ("maybe", "null", "null"),
+            ("maybe", "true", r#""true""#), ("any", "[1]", "[1]"), ("any", "hola", r#""hola""#), ("n", "3", "3"), ("n", "True", r#""True""#),
+            ("one", "1", r#""1""#), ("either", "1", "1"), ("either", "1.5", r#""1.5""#), ("other", "1", "1"),
+        ] {
+            assert_eq!(run(&call(key, value)), [format!(":f{{\"{key}\":{want}}}")], "{key} {value}");
+        }
+        let deep = format!("<|tool_call>call:f{{a:{}1{}}}<tool_call|>", "[".repeat(100), "]".repeat(100));
+        for text in [
+            "<tool_call>f x</tool_call>", "<tool_call>\n<function=g>\n</function>\n</tool_call>", "[TOOL_CALLS]f[ARGS][1]", "[TOOL_CALLS]f{}",
+            "<|tool_call>call:f{a:x}<tool_call|>", "<|tool_call>call:f{a:1", "<|tool_call>call:f{a:1,}<tool_call|> b:1}", "<minimax:tool_call></minimax:tool_call>", "<minimax:tool_call>f",
+            "<|tool_calls_section_begin|><|tool_call_begin|>functions.f:0<|tool_call_argument_begin|>{\"a\": }<|tool_call_end|>", &deep,
+            r#"{"name": "f", "description": "d", "parameters": {"type": "object"}}"#,
+        ] {
+            assert_eq!(run(text), [format!("={text}")]);
         }
     }
 }

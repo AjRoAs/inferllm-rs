@@ -282,7 +282,7 @@ El servidor no guarda nada: cada petición lleva la conversación entera, y los 
 | `text.format` | `text`, `json_object` o `json_schema` |
 | `reasoning.effort` | Da `enable_thinking` a la plantilla: `false` con `none` y `true` con los demás |
 
-La respuesta es la de OpenAI. Lo que el modelo escribe entre `<think>` y `</think>` sale en un elemento `reasoning`. `status` es `incomplete` si se acaban los tokens o el contexto. En streaming, el texto y los [argumentos de las llamadas](#llamadas-en-streaming) salen según se escriben.
+La respuesta es la de OpenAI. Lo que el modelo escribe entre `<think>` y `</think>`, o entre las marcas de Ministral 3 y Gemma 4, sale en un elemento `reasoning`. `status` es `incomplete` si se acaban los tokens o el contexto. En streaming, el texto y los [argumentos de las llamadas](#llamadas-en-streaming) salen según se escriben.
 
 Se ignoran `model` (salvo con [varios](#varios-a-la-vez)), `store`, `truncation` (lo que no cabe es un error), `strict`, `text.verbosity`, `context_management` y el razonamiento cifrado. Son un error `previous_response_id`, `conversation`, `prompt`, `background`, `moderation`, los logprobs y las herramientas que no son funciones, como `web_search`.
 
@@ -305,7 +305,7 @@ El cliente oficial funciona con `base_url="http://127.0.0.1:8080"` y la clave de
 | `output_config.format` | `{"type": "json_schema", "schema": ...}` |
 | `thinking` | Da `enable_thinking` a la plantilla: `false` con `disabled` y `true` con los demás. `budget_tokens` es el [límite para pensar](#límite-para-pensar) |
 
-La respuesta es la de Anthropic, con `stop_reason` `end_turn`, `max_tokens`, `stop_sequence`, `tool_use` o `model_context_window_exceeded`. Lo que el modelo escribe entre `<think>` y `</think>` sale en un bloque `thinking`, con la firma vacía. En streaming, el texto y los [argumentos de las llamadas](#llamadas-en-streaming) salen según se escriben.
+La respuesta es la de Anthropic, con `stop_reason` `end_turn`, `max_tokens`, `stop_sequence`, `tool_use` o `model_context_window_exceeded`. Lo que el modelo escribe entre `<think>` y `</think>`, o entre las marcas de Ministral 3 y Gemma 4, sale en un bloque `thinking`, con la firma vacía. En streaming, el texto y los [argumentos de las llamadas](#llamadas-en-streaming) salen según se escriben.
 
 Se ignoran `model` (salvo con [varios](#varios-a-la-vez)), `metadata`, `cache_control` (la caché es automática), `output_config.effort`, `strict` y `defer_loading` de las herramientas, `is_error` de los resultados y los bloques `redacted_thinking`. Son un error `mcp_servers`, `container` y las herramientas que ejecuta Anthropic.
 
@@ -442,6 +442,8 @@ Con herramientas, el nombre de la función sale en cuanto empiezan sus argumento
 
 - **Una llamada puede quedar a medias:** si se acaban los tokens o el modelo escribe un JSON roto, el cliente ya ha recibido el principio. El final no es entonces `tool_calls` ni `tool_use`, sino `length`, `stop` o el que toque, y en `/v1/responses` el elemento queda `incomplete`. No la ejecutes. Sin streaming, eso sale como texto.
 - **Salen enteras de una vez** las llamadas que ponen los argumentos antes del nombre o como un texto, y las que no llevan `<tool_call>` ni `[TOOL_CALLS]` cuando `tool_choice` es `auto`: hasta el final no se sabe si son una llamada.
+- **También salen enteras** las que no van en JSON con su nombre, sino como las escribe cada familia: Qwen3-Coder y Qwen3.5, GLM, DeepSeek, Kimi K2, MiniMax M2, Mistral, Ministral 3 y Gemma 4. Si no se pueden leer, son texto.
+- **Los argumentos sin comillas** de Qwen, GLM y MiniMax toman el tipo que dice el esquema de la herramienta: `0042` es un texto si pide `string`.
 - **Una marca citada como texto** (`usa <tool_call> para...`) no detiene lo que sigue.
 
 ## Conversaciones en disco

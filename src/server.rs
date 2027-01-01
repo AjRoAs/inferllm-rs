@@ -18,6 +18,7 @@ mod manage;
 mod metrics;
 mod parts;
 mod responses;
+mod formats;
 
 pub use manage::{Loaded, Wish, from_hub};
 
@@ -1033,6 +1034,7 @@ impl Server<'_> {
         if flag(given("post_sampling_probs"), "post_sampling_probs")? && logprobs.is_some() {
             return bad("post_sampling_probs is only supported on /completion");
         }
+        let called = tool_choice != ToolChoice::None;
         Ok(Ask {
             chat,
             prompts,
@@ -1053,8 +1055,15 @@ impl Server<'_> {
             limits: tuned.limits,
             extra: Extra { reuse: tuned.reuse, start },
             echoes,
-            shown: preserved(body, self.tokenizer)?,
+            shown: [preserved(body, self.tokenizer)?, if chat { self.signs(called) } else { Vec::new() }].concat(),
         })
+    }
+
+    /// The tokens of control that say where the thinking is and, if it can, what the model `calls`.
+    fn signs(&self, calls: bool) -> Vec<u32> {
+        let thinking = formats::THINKING.iter().flat_map(|(open, close)| [open.trim_end(), close]).chain(["<|channel>"]);
+        let tools = formats::MARKS.into_iter().chain(formats::SIGNS).filter(|_| calls);
+        one_token(thinking.chain(tools), self.tokenizer)
     }
 
     /// Where each token of `prompt` starts in `echo`. What the text does not have, a token or a space, is at the start.
@@ -1637,11 +1646,16 @@ fn preserved(body: &Map<String, Json>, tokenizer: &Tokenizer) -> Result<Vec<u32>
         Some(v) => v.as_array().and_then(|all| all.iter().map(Json::as_str).collect::<Option<Vec<_>>>()),
     };
     let Some(texts) = texts else { return bad("preserved_tokens must be a list of texts") };
+    Ok(one_token(texts.into_iter(), tokenizer))
+}
+
+/// The tokens of those texts that are one.
+fn one_token<'a>(texts: impl Iterator<Item = &'a str>, tokenizer: &Tokenizer) -> Vec<u32> {
     let one = |text: &str| match tokenizer.encode_raw(text, true)[..] {
         [id] => Some(id),
         _ => None,
     };
-    Ok(texts.into_iter().filter_map(one).collect())
+    texts.filter_map(one).collect()
 }
 
 /// The grammar as it waits with `grammar_lazy` for one of `grammar_triggers`, llama.cpp's options.
