@@ -1609,6 +1609,7 @@ impl Model {
     /// there was nothing to do.
     ///
     /// Experts on the CPU go one by one, and only those that get so many tokens: the CPU computes the others meanwhile.
+    /// So it does with the next tokens of the texts of a pool, if there are any in the same step.
     pub(crate) fn lend(&mut self, room: impl Fn(&Device, usize) -> Option<usize>) -> Option<bool> {
         let largest = self.layers.iter().map(Layer::lent_bytes).max().filter(|&most| most > 0)?;
         let on = |gpu: &Device| self.layers.iter().filter(|l| l.device() == gpu).count();
@@ -1953,8 +1954,13 @@ impl Model {
         let text = positions.iter().zip(first..).all(|(p, i)| *p == [i; 3]);
         let stretched = self.config.dynamic.is_some() && lengths.iter().any(|l| l.1 > self.config.context);
         let mut places = None;
-        // shortcut: not with a pool, whose texts write a token each. A prompt read in the same step stays on the CPU too.
-        let lender = self.lender.as_ref().filter(|_| pool.is_none() && x.shape()[0] >= LENT);
+        // The rows of a pool, whose texts write a token each, which is not worth a copy of the weights.
+        let writing = pool.as_ref().map_or(0, |(_, step)| step.positions().count());
+        let lender = self.lender.as_ref().filter(|_| x.shape()[0] - writing >= LENT);
+        // Those rows, while the CPU computes them and the GPU those of `own`, and their places.
+        let mut aside: Option<(Tensor, Places)> = None;
+        let (theirs, ours): (Vec<u32>, Vec<u32>) = wanted.iter().partition(|&&row| row < writing as u32);
+        let ours: Vec<u32> = ours.into_iter().map(|row| row - writing as u32).collect();
         // The new keys and values of the last layer that was lent, and its states. They come back once the next one is at
         // work, so that the GPU does not wait.
         let mut owed: Option<(usize, Vec<Guest>)> = None;
@@ -1972,14 +1978,25 @@ impl Model {
         for (i, layer) in self.layers.iter().enumerate() {
             let lender = lender.filter(|_| *layer.device() == Device::cpu());
             let lent = lender.map(|gpu| layer.lent(gpu));
-            let layer = lent.as_ref().unwrap_or(layer);
+            let (host, layer) = (layer, lent.as_ref().unwrap_or(layer));
             let device = layer.device();
+            if let (Some(_), None, 1..) = (lender, &aside, writing) {
+                let cpu = host.device();
+                let at = self.config.places_in(&positions[..writing], &lengths[..writing], cpu);
+                aside = Some((x.narrow(0, 0, writing).to_device(cpu), at));
+                x = x.narrow(0, writing, x.shape()[0] - writing);
+                places = None;
+            } else if let (None, Some((some, _))) = (lender, aside.take_if(|_| lender.is_none())) {
+                x = Tensor::cat(&[&some.to_device(device), &x.to_device(device)], 0);
+                places = None;
+            }
             if let Some(pager) = &self.pager {
                 pager.enter(i);
             }
             if places.is_none() || x.device() != device {
                 x = x.to_device(device);
-                let make = || Arc::new(self.config.places_in(&positions, &lengths, device));
+                let from = if aside.is_some() { writing } else { 0 };
+                let make = || Arc::new(self.config.places_in(&positions[from..], &lengths[from..], device));
                 places = Some(match (&pool, &mut *own) {
                     // Those of a text that is stretched are of no use to others.
                     (None, [(t, s)]) if text && first + *t <= KEPT && !stretched => {
@@ -1988,7 +2005,7 @@ impl Model {
                     _ => make(),
                 });
             }
-            let pool = pool.as_mut().map(|(pool, step)| (&mut **pool, step, i));
+            let mut pool = pool.as_mut().map(|(pool, step)| (&mut **pool, step, i));
             let mut guests: Vec<Guest> = match lender {
                 Some(gpu) => own.iter().map(|(_, s)| s.guest(i, gpu)).collect(),
                 None => Vec::new(),
@@ -2003,14 +2020,25 @@ impl Model {
                     mamba: s.mambas.get_mut(i),
                 },
             });
-            let mut shares = Shares { pool, own: own_shares.collect() };
+            let mut shares = Shares { pool: pool.take_if(|_| aside.is_none()), own: own_shares.collect() };
             let places = places.as_ref().expect("just made");
             let last = i + 1 == self.layers.len();
             let y = match last {
-                true => self.config.step_for(layer, &x, places, &mut shares, wanted),
+                true => self.config.step_for(layer, &x, places, &mut shares, if aside.is_some() { &ours } else { wanted }),
                 false => Some(self.config.step(layer, &x, places, &mut shares)),
             };
             drop(shares);
+            if let Some((rows, at)) = &mut aside {
+                // At the same time: what the GPU has to do must be on its way.
+                device.flush().unwrap_or_else(|e| panic!("{e}"));
+                let mut shares = Shares { pool, own: Vec::new() };
+                let all = Vec::from_iter(0..writing as u32);
+                let after = self.config.step_for(host, rows, at, &mut shares, if last { &theirs } else { &all });
+                match after {
+                    Some(after) => *rows = after,
+                    None => aside = None,
+                }
+            }
             let new = own.iter().zip(guests).map(|((rows, _), (c, delta, mamba))| match c.is_empty() {
                 true => (c, delta, mamba),
                 false => (c.narrow(c.len() - rows, *rows), delta, mamba),
@@ -2022,7 +2050,10 @@ impl Model {
                 for (rows, s) in own.iter_mut() {
                     s.pos += *rows;
                 }
-                return y;
+                return match (aside, y) {
+                    (Some((some, _)), Some(y)) => Some(Tensor::cat(&[&some.to_device(y.device()), &y], 0)),
+                    (some, y) => some.map(|(some, _)| some).or(y),
+                };
             }
             x = y.expect("all the rows");
         }
@@ -2077,18 +2108,26 @@ mod tests {
     /// keys, values and states there, whatever comes before and after and with several texts at once.
     #[test]
     fn lent_layers_compute_the_same() {
-        use super::{Device, LENT, Part, Session};
+        use super::{Device, KvPool, LENT, Next, Part, Session};
         let id = std::env::var("FORJA_TEST_DEVICE").unwrap_or_else(|_| "cpu".into());
         let device = Device::open(&id).unwrap();
         // Of sums of up to 256 products in F32, a few of them one after another.
-        let sums = if device == Device::cpu() { 0.0 } else { 2e-5 };
-        for name in ["llama", "qwen2", "qwen3", "gemma2", "gemma3", "mistral3", "qwen2moe", "qwen3moe", "mixtral", "qwen35", "mamba"] {
+        let sums = if device == Device::cpu() { 0.0f32 } else { 2e-5 };
+        let names = ["llama", "qwen2", "qwen3", "gemma2", "gemma3", "mistral3", "qwen2moe", "qwen3moe", "mixtral", "qwen35", "mamba"];
+        // All the layers on the CPU, and the first or the last one on the device.
+        for (name, there) in names.iter().flat_map(|name| [None, Some(0), Some(usize::MAX)].map(|there| (name, there))) {
+            if there.is_some() && device == Device::cpu() {
+                continue;
+            }
             let dir = format!("{}/../../tests/data/small-{name}", env!("CARGO_MANIFEST_DIR"));
             let file = std::path::Path::new(&dir).join("model.gguf");
             let setup = forja::Setup::from_args(&mut vec!["--device=cpu".to_string()]).unwrap();
             let source = Source::open(if file.is_file() { file } else { dir.into() }, &setup).unwrap();
-            let (model, mut lending) = (source.load().unwrap(), source.load().unwrap());
+            let (mut model, mut lending) = (source.load().unwrap(), source.load().unwrap());
             assert!(model.lender.is_none());
+            if let Some(i) = there.map(|i| i.min(model.layers.len() - 1)) {
+                [&mut model, &mut lending].into_iter().for_each(|m| m.layers[i] = m.layers[i].lent(&device));
+            }
             lending.lend_to(device.clone());
             // With almost no room for its experts, which are read from the file again and again.
             let few = lending.layers.iter().flat_map(|l| l.apart()).map(|e| e[0].weight.bytes()).max();
@@ -2110,24 +2149,40 @@ mod tests {
                         }
                         out.push(forja::no_grad(|| model.forward_batch(None, &mut parts)).unwrap().to_vec());
                     }
-                    for c in sessions.iter().flat_map(|s| &s.caches) {
+                    let (mut written, alone) = (Vec::new(), out.len());
+                    if sessions[0].can_rewind() {
+                        // Two texts that write in a pool, next to one that reads.
+                        let mut pool = KvPool::new();
+                        let ids = sessions.each_ref().map(|s| pool.insert(s.caches()));
+                        for (rows, logits) in [(LENT + 8, 1), (LENT, 0), (5, 2), (LENT, 2)] {
+                            let at = sessions[1].len();
+                            let next = Next { pool: &mut pool, ids: &ids, tokens: &text[rows..rows + 2] };
+                            let mut part = [Part { tokens: &text[at..at + rows], session: &mut sessions[1], logits }];
+                            out.push(forja::no_grad(|| model.forward_batch(Some(next), &mut part)).unwrap().to_vec());
+                            assert_eq!(out[out.len() - 1].len(), (2 + logits) * model.vocabulary());
+                        }
+                        written = ids.map(|id| pool.get(id, pool.len(id))).to_vec();
+                    }
+                    for (c, layer) in sessions.iter().map(|s| &s.caches).chain(&written).flat_map(|s| s.iter().zip(&model.layers)) {
                         let Some((k, v)) = c.get() else { continue };
-                        assert!(*k.device() == Device::cpu() && *v.device() == Device::cpu());
+                        assert!(k.device() == layer.device() && v.device() == layer.device());
                         out.extend([k.to_vec(), v.to_vec()]);
                     }
-                    for (_, t) in sessions.iter_mut().flat_map(Session::states) {
-                        assert!(*t.device() == Device::cpu());
+                    for (i, t) in sessions.iter_mut().flat_map(Session::states) {
+                        assert!(t.device() == model.layers[i].device());
                         out.push(t.to_vec());
                     }
-                    out
+                    (out, if written.is_empty() { usize::MAX } else { alone })
                 };
-                let (want, got) = (run(&model), run(&lending));
+                let ((want, alone), (got, _)) = (run(&model), run(&lending));
                 // Next to a half, the smallest difference rounds to the next F16.
-                let most = if cache.is_some() && sums > 0.0 { sums + 2f32.powi(-10) } else { sums };
+                let most = |sums: f32| if cache.is_some() && sums > 0.0 { sums + 2f32.powi(-10) } else { sums };
                 assert_eq!(want.len(), got.len());
                 for (i, (want, got)) in want.iter().zip(&got).enumerate() {
                     let top = want.iter().fold(0.0f32, |m, x| m.max(x.abs()));
                     let e = want.iter().zip(got).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                    // The rows of a pool are computed apart from the others, and products of fewer rows add in another order.
+                    let most = most(if i >= alone { sums.max(2e-5) } else { sums });
                     assert!(e <= most * top, "{name} in {cache:?}, {i}: {e} of {top}");
                 }
             }
