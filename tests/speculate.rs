@@ -98,10 +98,13 @@ fn a_batch_with_a_draft_writes_the_same() {
         }
         s
     };
-    let run = |small: Option<(&inferllm_rs::Model, usize, f32)>, plain: bool| {
+    let run = |small: Option<(&inferllm_rs::Model, usize, f32, bool)>, plain: bool| {
         let mut batch = Batch::new(&target, &tokenizer, 3, 1300, None);
-        if let Some((small, most, least)) = small {
+        if let Some((small, most, least, always)) = small {
             batch = batch.draft(small, most, least);
+            if always {
+                batch = batch.guess_always();
+            }
         }
         let (mut texts, mut steps, mut drafted, mut accepted) = (BTreeMap::new(), 0, 0, 0);
         for (i, len) in [1, 600, 17, 2, 1100, 40, 512, 513, 9, 1290].into_iter().enumerate() {
@@ -135,9 +138,10 @@ fn a_batch_with_a_draft_writes_the_same() {
         (texts, steps, drafted, accepted)
     };
     let (want, alone, ..) = run(None, false);
+    let first = want.clone();
     assert!(want.values().map(|t| t.0.len()).sum::<usize>() > 250, "short texts");
     for (small, most, least) in [(&target, 4, 0.0), (&target, 1, 0.0), (&target, 9, 0.3), (&draft, 3, 0.0), (&draft, 6, 0.02)] {
-        let (got, steps, drafted, accepted) = run(Some((small, most, least)), false);
+        let (got, steps, drafted, accepted) = run(Some((small, most, least, true)), false);
         println!("{most} {least}: {steps} steps for {alone}, {accepted} of {drafted}");
         assert!(got == want, "{most} {least}");
         assert!(drafted > 0 && accepted <= drafted);
@@ -145,9 +149,15 @@ fn a_batch_with_a_draft_writes_the_same() {
     }
     // The model itself always guesses its most likely token, in as few steps as that takes.
     let (want, alone, ..) = run(None, true);
-    let (got, steps, drafted, accepted) = run(Some((&target, 4, 0.0)), true);
+    let (got, steps, drafted, accepted) = run(Some((&target, 4, 0.0, true)), true);
     println!("{steps} steps for {alone}, {accepted} of {drafted}");
     assert!(got == want && accepted == drafted && 3 * steps < 2 * alone, "{steps} steps for {alone}, {accepted} of {drafted}");
+    // With as many guesses as the clock says, which are others each time.
+    for (small, plain, want) in [(&target, true, &want), (&target, false, &first), (&draft, false, &first)] {
+        let (got, steps, drafted, accepted) = run(Some((small, 9, 0.0, false)), plain);
+        println!("{steps} steps for {alone}, {accepted} of {drafted}");
+        assert!(&got == want && drafted > 0);
+    }
     // Other tokens, or a state that does not go back.
     let source = Source::open(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/small-mamba"), &setup()).unwrap();
     let (mamba, other) = (source.load().unwrap(), source.tokenizer().unwrap());

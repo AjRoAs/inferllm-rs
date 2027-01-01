@@ -12,6 +12,7 @@
 
 mod disk;
 mod draft;
+mod pace;
 
 pub use disk::{directory, fingerprint};
 pub use draft::can_draft;
@@ -24,11 +25,12 @@ use forja::nn::KvPool;
 use forja::{DType, Device, Error, Result};
 use disk::Disk;
 use draft::{Drafter, Guess};
+use pace::Pace;
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Fewer common tokens than this are read again instead of copying a cache.
 const WORTH: usize = 16;
@@ -232,6 +234,11 @@ impl Slot {
         self.job.as_ref().map_or(0, |j| j.tokens.len() - self.seen.len())
     }
 
+    /// Whether it goes on writing: only the token that it drew last is left.
+    fn writes(&self) -> bool {
+        self.left() == 1 && !self.seen.is_empty()
+    }
+
     /// Whether its cache can go back to `len` positions, of those it has.
     fn reaches(&self, len: usize) -> bool {
         match &self.cache {
@@ -290,6 +297,7 @@ pub struct Batch<'a> {
     disk: Option<Disk>,
     /// See [`Batch::draft`].
     drafter: Option<Drafter<'a>>,
+    pace: Pace,
     cache: Option<DType>,
     context: usize,
     clock: u64,
@@ -323,6 +331,7 @@ impl<'a> Batch<'a> {
             shelf: 0,
             disk: None,
             drafter: None,
+            pace: Pace::default(),
             cache,
             context: context.min(model.config.context),
             clock: 0,
@@ -382,9 +391,19 @@ impl<'a> Batch<'a> {
 
     /// Has `model`, a small one that [`can_draft`], guess up to `most` tokens of each text at every step, for the
     /// large one to read together. It stops before a token whose probability is under `least`.
+    ///
+    /// How many of them, or none, is what has given the most tokens per second so far.
     pub fn draft(mut self, model: &'a Model, most: usize, least: f32) -> Batch<'a> {
         assert!(!self.linear() && model.session(None).can_rewind(), "a state that does not go back");
-        self.drafter = Some(Drafter::new(model, self.slots.len(), self.cache, most, least));
+        self.drafter = Some(Drafter::new(model, self.slots.len(), self.cache, least));
+        self.pace.most = most;
+        self
+    }
+
+    /// Guesses as many tokens as it can at every step, whether it is faster or not. For tests, which cannot depend on
+    /// the clock.
+    pub fn guess_always(mut self) -> Batch<'a> {
+        self.pace.always = true;
         self
     }
 
@@ -770,16 +789,20 @@ impl<'a> Batch<'a> {
         let mut room = self.rows.max(self.slots.len());
         let mut scores = SCORED;
         let mut takes = vec![0; self.slots.len()];
-        let most = self.drafter.as_ref().filter(|d| !d.paused).map_or(0, |d| d.most);
+        // How many tokens each text that writes can have guessed. The one that comes after all of them is not a guess.
+        let guesser = self.drafter.as_ref().is_some_and(|d| !d.paused);
+        let rooms: Vec<usize> = self.slots.iter().filter(|s| s.writes()).filter_map(|s| s.job.as_ref())
+            .map(|job| if guesser { job.limit - job.tokens.len() - 1 } else { 0 })
+            .collect();
+        let most = self.pace.next(&rooms);
+        let follows = guesser && self.pace.follows();
         let mut guesses = Vec::new();
         for i in order {
             let slot = &self.slots[i];
-            if let Some(job) = slot.job.as_ref().filter(|_| most > 0) {
-                // The one that comes after all of them is not a guess.
-                let most = most.min(job.limit - job.tokens.len() - 1).min(room.saturating_sub(1));
-                let writes = slot.left() == 1 && !slot.seen.is_empty();
-                if !writes || most > 0 {
-                    let most = if writes { most } else { 0 };
+            if let Some(job) = slot.job.as_ref().filter(|_| guesser) {
+                let writes = slot.writes();
+                let most = if writes { most.min(job.limit - job.tokens.len() - 1).min(room.saturating_sub(1)) } else { 0 };
+                if most > 0 || !writes && follows {
                     guesses.push((i, most));
                     room -= most;
                 }
@@ -803,12 +826,19 @@ impl<'a> Batch<'a> {
             pass.busy += 1;
             pass.longest = pass.longest.max(slot.seen.len() + take);
         }
+        let start = Instant::now();
         let done = forja::attempt(|| {
-            let guessed = self.guess(&guesses);
+            let mut guessed = self.guess(&guesses);
+            // For the small model one that it gave up is a wrong one too: it took its time.
+            let tried: Vec<usize> = (0..takes.len())
+                .map(|i| guessed[i].as_ref().and_then(|_| guesses.iter().find(|g| g.0 == i)).map_or(0, |g| g.1))
+                .collect();
+            let guessed: Vec<Vec<u32>> = guessed.iter_mut().map(|g| g.take().unwrap_or_default()).collect();
+            let start = Instant::now();
             let (ready, logits) = self.run(&takes, &guessed);
-            (guessed, ready, logits)
+            (guessed, tried, start.elapsed().as_secs_f64(), ready, logits)
         });
-        let (guessed, ready, logits) = match done {
+        let (guessed, tried, time, ready, logits) = match done {
             Ok(done) => done,
             Err(e) => {
                 self.recover(e, &takes, &mut events);
@@ -833,6 +863,10 @@ impl<'a> Batch<'a> {
             self.vocab = Some(vocab);
         }
 
+        // Prompts take their own time.
+        let alone = (takes.iter().sum::<usize>() == rooms.len()).then(|| (rooms.len() + guessed.iter().map(Vec::len).sum::<usize>(), time));
+        let total = start.elapsed().as_secs_f64();
+        let mut right = vec![0; self.slots.len()];
         let (mut rows, slots) = (logits.chunks_exact(self.model.vocabulary()), self.slots.len());
         for (i, read, count) in ready {
             let slot = &mut self.slots[i];
@@ -891,20 +925,23 @@ impl<'a> Batch<'a> {
                     break;
                 }
                 slot.seen.push(id);
-                pass.accepted += 1;
+                right[i] += 1;
             }
             if let (Cache::Pooled(id), 2..) = (&slot.cache, count) {
                 self.pool.truncate(*id, slot.seen.len());
             }
         }
+        pass.accepted = right.iter().sum();
+        let guesses: Vec<(usize, usize)> = tried.into_iter().zip(right).filter(|g| g.0 > 0).collect();
+        self.pace.learn(alone, self.drafter.as_mut().and_then(|d| d.each.take()), total, &guesses);
         self.last = pass;
         events
     }
 
     /// What the draft model says that comes next in each slot, up to as many tokens as `most` says of some of them.
-    fn guess(&mut self, most: &[(usize, usize)]) -> Vec<Vec<u32>> {
+    fn guess(&mut self, most: &[(usize, usize)]) -> Vec<Option<Vec<u32>>> {
         let Some(drafter) = self.drafter.as_mut().filter(|_| !most.is_empty()) else {
-            return vec![Vec::new(); self.slots.len()];
+            return vec![None; self.slots.len()];
         };
         let texts = most.iter().filter_map(|&(slot, most)| {
             let job = self.slots[slot].job.as_ref()?;

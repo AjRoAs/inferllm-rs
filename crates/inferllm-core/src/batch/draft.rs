@@ -3,6 +3,7 @@
 //! texts are the same as without it, with any sampler or grammar, up to what a step of more rows rounds differently.
 
 use super::*;
+use std::time::Instant;
 
 /// More tokens than this are read with a cache apart, as a prompt.
 const NEAR: usize = 16;
@@ -25,7 +26,6 @@ pub(super) struct Guess<'t> {
 
 pub(super) struct Drafter<'a> {
     model: &'a Model,
-    pub most: usize,
     /// It stops before a token less likely than this.
     least: f32,
     pool: KvPool,
@@ -33,6 +33,8 @@ pub(super) struct Drafter<'a> {
     sides: Vec<Side>,
     /// After running out of memory, until a text ends.
     pub paused: bool,
+    /// Seconds for each token of the last guesses, if it had nothing else to read.
+    pub each: Option<f64>,
 }
 
 /// Whether `draft` can guess for `target`: their tokens have to be the same, but for some at the end, and both have to
@@ -50,12 +52,12 @@ pub fn can_draft(target: (&Model, &Tokenizer), draft: (&Model, &Tokenizer)) -> R
 }
 
 impl<'a> Drafter<'a> {
-    pub fn new(model: &'a Model, slots: usize, cache: Option<DType>, most: usize, least: f32) -> Drafter<'a> {
+    pub fn new(model: &'a Model, slots: usize, cache: Option<DType>, least: f32) -> Drafter<'a> {
         let empty = model.session(cache);
         let mut pool = KvPool::new();
         pool.reserve(RESERVED);
         let sides = (0..slots).map(|_| Side { cache: Cache::Own(empty.clone()), seen: Vec::new() }).collect();
-        Drafter { model, most, least, pool, empty, sides, paused: false }
+        Drafter { model, least, pool, empty, sides, paused: false, each: None }
     }
 
     /// Forgets all it has read, and gives the memory back.
@@ -66,10 +68,12 @@ impl<'a> Drafter<'a> {
         }
     }
 
-    /// Goes on reading the texts, and returns what it guesses for each slot: nothing while it has not read all.
+    /// Goes on reading the texts, and returns what it guesses for each slot: `None` while it has not read all.
     /// The tokens are fewer than `vocabulary`.
-    pub fn guess(&mut self, texts: &[Guess], tokenizer: &Tokenizer, vocabulary: usize) -> Vec<Vec<u32>> {
-        let mut out = vec![Vec::new(); self.sides.len()];
+    pub fn guess(&mut self, texts: &[Guess], tokenizer: &Tokenizer, vocabulary: usize) -> Vec<Option<Vec<u32>>> {
+        let start = Instant::now();
+        self.each = None;
+        let mut out = vec![None; self.sides.len()];
         let mut takes = vec![0; self.sides.len()];
         let mut ready: Vec<&Guess> = Vec::new();
         let mut room = BATCH;
@@ -105,6 +109,7 @@ impl<'a> Drafter<'a> {
             takes[text.slot] = take;
             if text.most > 0 && take == end - kept {
                 ready.push(text);
+                out[text.slot] = Some(Vec::new());
             }
         }
 
@@ -141,19 +146,28 @@ impl<'a> Drafter<'a> {
         let vocab = self.model.vocabulary();
         let mut found: Vec<(usize, (u32, f32))> =
             last.iter().map(|&(slot, row)| (slot, self.best(&logits[row * vocab..][..vocab]))).collect();
+        // One token is what it reads for the next guess, and two after a step whose guesses were all right.
+        let mut passes = usize::from(!ready.is_empty() && takes.iter().all(|&take| take <= 2));
+        let mut first = if passes > 0 { start } else { Instant::now() };
         loop {
             found.retain(|&(slot, (id, p))| {
                 let text = ready.iter().find(|t| t.slot == slot).expect("it has logits");
                 let good = p >= self.least && (id as usize) < vocabulary && (text.endless || !tokenizer.is_end(id));
+                let guess = out[slot].as_mut().expect("it is ready");
                 if good {
-                    out[slot].push(id);
+                    guess.push(id);
                 }
-                good && out[slot].len() < text.most
+                good && guess.len() < text.most
             });
             if found.is_empty() {
+                self.each = (passes > 0).then(|| first.elapsed().as_secs_f64() / passes as f64);
                 return out;
             }
             let (mut ids, mut tokens) = (Vec::new(), Vec::new());
+            if passes == 0 {
+                first = Instant::now();
+            }
+            passes += 1;
             for &(slot, (token, _)) in &found {
                 let side = &mut self.sides[slot];
                 if let Cache::Own(session) = &side.cache {

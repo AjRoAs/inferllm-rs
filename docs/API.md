@@ -460,7 +460,8 @@ Con `--cache-disk CARPETA`, lo leído de cada conversación se guarda en un arch
 Con `serve -m GRANDE --draft PEQUEÑO`, y lo mismo en `generate` (o `-hfd AUTOR/MODELO` para bajarlo de Hugging Face), el pequeño adelanta hasta `--draft-tokens` tokens de cada texto que se está escribiendo, y el grande los lee todos en el mismo paso. Un adelanto vale si coincide con el token que el grande saca de sus propias probabilidades.
 
 - **El texto es el mismo que sin él,** con cualquier muestreo, gramática, herramienta o adaptador. Un paso con más filas puede redondear distinto la última cifra en algún dispositivo, y eso cambiaría un token muy de vez en cuando.
-- **Compensa si acierta mucho y es mucho más pequeño.** `/metrics`, o `generate` al acabar, dice cuántos tokens adelanta y cuántos valen. Si fallan muchos, sube `--draft-p-min` o baja `--draft-tokens`. Con varios textos a la vez ahorra menos.
+- **Cuántos adelanta se decide en cada paso,** de 0 a `--draft-tokens`: los que den más tokens por segundo, con el tiempo medido de los pasos anteriores y lo que se acertó en cada posición. Uno de cada 32 segundos, más o menos, se va en probar otra cantidad, por si algo ha cambiado. Por eso el número de adelantos no es igual en dos ejecuciones; el texto, sí.
+- **Compensa si acierta mucho y es mucho más pequeño.** `/metrics`, o `generate` al acabar, dice cuántos tokens adelanta y cuántos valen. Con varios textos a la vez ahorra menos.
 - **Los dos modelos deben tener los mismos tokens,** salvo hasta 128 al final. No va con modelos recurrentes. Lo contrario es un error al cargar.
 - **Es del modelo de `-m`:** los que se cargan después van sin él.
 - Usa el mismo dispositivo, `--quant` y `--cache` que el grande. Relee la conversación si esta cambia de hueco.

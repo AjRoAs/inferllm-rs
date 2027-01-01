@@ -135,10 +135,10 @@ const OPTIONS: &[Opt] = &[
     // One text.
     flag(&["--no-display-prompt"], &["generate"]),
     flag(&["--ids"], &["generate"]),
-    with(&["--draft", "-md", "--model-draft"], &["generate", "serve"]),
+    with(&["--draft", "-md", "--model-draft", "--spec-draft-model"], &["generate", "serve"]),
     with(&["-hfd", "-hfrd", "--hf-repo-draft", "--spec-draft-hf"], &["generate", "serve"]),
-    with(&["--draft-tokens", "--draft-max", "--draft-n"], &["generate", "serve"]),
-    with(&["--draft-p-min"], &["generate", "serve"]),
+    with(&["--draft-tokens", "--draft-max", "--draft-n", "--spec-draft-n-max"], &["generate", "serve"]),
+    with(&["--draft-p-min", "--spec-draft-p-min"], &["generate", "serve"]),
     with(&["--rope-scaling"], TEXT),
     with(&["--rope-scale"], TEXT),
     with(&["--rope-orig-ctx", "--yarn-orig-ctx"], TEXT),

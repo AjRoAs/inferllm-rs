@@ -82,7 +82,7 @@ pub struct Options {
     /// [`Batch::disk`].
     pub disk: Option<PathBuf>,
     pub disk_most: u64,
-    /// Tokens that [`Wish::draft`] guesses at each step, and how likely each one has to be.
+    /// Tokens that [`Wish::draft`] guesses at each step at most, and how likely each one has to be.
     pub draft_tokens: usize,
     pub draft_least: f32,
     /// Tokens of a text, prompt included. Without it, all that the model takes.

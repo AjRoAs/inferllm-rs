@@ -34,7 +34,7 @@ fn without_memory_the_texts_take_turns() {
             assert!(device.limit_memory(limit));
             let mut batch = Batch::new(&model, &tokenizer, 3, 4096, None).park(shelf);
             if draft {
-                batch = batch.draft(&model, 3, 0.0);
+                batch = batch.draft(&model, 3, 0.0).guess_always();
             }
             let (mut all, mut read, mut left) = (All::new(), 0, texts.iter());
             // One after another: reading them all at once takes more than what they keep.

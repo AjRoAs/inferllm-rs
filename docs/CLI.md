@@ -130,9 +130,9 @@ inferllm-rs chat -hf Qwen/Qwen3-0.6B-GGUF:Q8_0
 | `--loops` | las que cargan un modelo para usarlo | Vueltas de las capas que se repiten (`dory2`), de 1 al máximo del modelo. Sin ella, las del archivo. En los demás modelos es un error |
 | `--cache` | `generate` `chat` `serve` `bench` `perplexity` | `f32`, `f16` o `q8_0` (también `-ctk` y `-ctv`, juntas) |
 | `--no-display-prompt`, `--ids` | `generate` | No repite el prompt; escribe los ids en la salida de errores |
-| `--draft` (`-md`, `--model-draft`), `--draft-tokens` (`--draft-max`, `--draft-n`) | `generate` `serve` | [Modelo pequeño que adelanta tokens](API.md#modelo-borrador), y cuántos (4). En `generate`, el texto acaba donde el contexto del modelo |
+| `--draft` (`-md`, `--model-draft`, `--spec-draft-model`), `--draft-tokens` (`--draft-max`, `--draft-n`, `--spec-draft-n-max`) | `generate` `serve` | [Modelo pequeño que adelanta tokens](API.md#modelo-borrador), y cuántos como mucho (4): en cada paso se eligen los que más rinden. En `generate`, el texto acaba donde el contexto del modelo |
 | `-hfd` (`-hfrd`, `--hf-repo-draft`, `--spec-draft-hf`) | `generate` `serve` | El modelo borrador por el nombre de su repositorio, [como `-hf`](#modelos-de-hugging-face-por-su-nombre). Con `--draft ARCHIVO`, ese archivo del repositorio. `-hft` y `--offline` valen para los dos modelos |
-| `--draft-p-min` | `generate` `serve` | El modelo pequeño deja de adelantar tokens ante uno con menos probabilidad que esta (0) |
+| `--draft-p-min` (`--spec-draft-p-min`) | `generate` `serve` | El modelo pequeño deja de adelantar tokens ante uno con menos probabilidad que esta (0) |
 | `--rope-scaling`, `--rope-scale`, `--rope-orig-ctx` (`--yarn-orig-ctx`) | `generate` `chat` `margin` `logprobs` | `none`, `linear`, `yarn` o `ntk`, el factor y el contexto original |
 
 ### Muestreo (`generate`, `chat`, `serve`)
