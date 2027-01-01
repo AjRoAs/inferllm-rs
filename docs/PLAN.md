@@ -186,12 +186,12 @@ Las imágenes y el audio son entrada no fiable: límite de bytes, de píxeles y 
 
 | Pieza | Fase | Estado en forja |
 |---|---|---|
-| `route` con sigmoide, sesgo y las variantes raras | 3 | Pendiente, apuntado |
+| `route` con sigmoide, sesgo y las variantes raras | 3 | Hecho: `nn::SigmoidRouter`, con sesgo, grupos y escala; `nn::Moe` lo usa |
 | Leer, fundir y aplicar LoRA | 5 | Hecho |
 | Redimensionar como Pillow; mel y fbank | 9 | Pendiente, apuntado; hay código en `view-rs` y `transcribe-rs` |
-| Atención MLA con su caché | 7 | No está |
-| Mamba 2 | 7 | No está; Mamba 1 sí |
-| RWKV 7 | 7 | No está; RWKV 6 sí |
+| Atención MLA con su caché | 7 | Hecho: `nn::LatentAttention`; la caché es una `KvCache` con los latentes |
+| Mamba 2 | 7 | Hecho: `nn::Mamba2` |
+| RWKV 7 | 7 | Hecho: `nn::Rwkv7Block` y `Tensor::wkv7`, posición a posición y sin kernel propio |
 | Atención dispersa (DSA) y su índice | 11 | No está |
 | Caché KV cuantizada | 10 | `q8_0` sí; en GPU, sin medir |
 | Lanzar de una vez un tramo grabado (`cuGraph`) | 4b | `Graph::capture` ya graba; falta esto (`t_b9bfa84e`) |
