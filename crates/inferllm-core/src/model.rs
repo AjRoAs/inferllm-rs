@@ -601,30 +601,39 @@ impl MoeLayer {
             let mine: Vec<usize> = (0..buckets.len()).filter(|&e| !buckets[e].0.is_empty() && mine(buckets[e].0.len())).collect();
             let gathered: Vec<u32> = mine.iter().flat_map(|&e| buckets[e].0.iter().copied()).collect();
             let count = gathered.len();
-            let (mut at, mut parts, mut back) = (0, Vec::new(), vec![count as u32; tokens * k]);
             let gathered = h.select(&gathered);
-            let (mut asked, mut coming) = (0, 0);
-            for (n, &e) in mine.iter().enumerate() {
-                let (expert, (toks, slots)) = (&self.experts[e], &buckets[e]);
-                while let (Some((kept, first)), Some(next)) = (&self.kept, mine.get(asked)) {
-                    let bytes = kept.bytes(first + next);
-                    if asked > n && coming + bytes > ASKED {
-                        break;
-                    }
-                    kept.ask(first + next);
-                    (asked, coming) = (asked + 1, coming + bytes);
-                }
-                let x = gathered.narrow(0, at, toks.len());
+            let (mut ends, mut back) = (vec![0], vec![count as u32; tokens * k]);
+            for &e in &mine {
+                let at = ends[ends.len() - 1];
+                buckets[e].1.iter().zip(at..).for_each(|(&slot, i)| back[slot as usize] = i as u32);
+                ends.push(at + buckets[e].1.len());
+            }
+            let compute = |n: usize| {
+                let expert = &self.experts[mine[n]];
+                let x = gathered.narrow(0, ends[n], ends[n + 1] - ends[n]);
                 let y = match expert[0].weight.device() == device {
                     true => MoeLayer::run_expert(expert, &x, gelu),
                     false => MoeLayer::run_expert(&expert.each_ref().map(|l| l.to_device(device)), &x, gelu),
                 };
-                parts.push(y.to_dtype(DType::F32));
-                slots.iter().zip(at..).for_each(|(&slot, i)| back[slot as usize] = i as u32);
-                at += toks.len();
+                y.to_dtype(DType::F32)
+            };
+            let costs: Vec<usize> = ends.windows(2).map(|e| e[1] - e[0]).collect();
+            let mut parts: Vec<Tensor> = Vec::new();
+            while parts.len() < mine.len() {
+                let (from, mut to) = (parts.len(), mine.len());
                 if let Some((kept, first)) = &self.kept {
-                    kept.used(first + e);
-                    coming -= kept.bytes(first + e);
+                    // As many as are asked to the disk at once.
+                    let mut coming = 0;
+                    let more = |&&e: &&usize| {
+                        coming += kept.bytes(first + e);
+                        coming <= ASKED
+                    };
+                    to = from + mine[from..].iter().take_while(more).count().max(1);
+                    mine[from..to].iter().for_each(|e| kept.ask(first + e));
+                }
+                parts.extend(device.at_once(&costs[from..to], |i| compute(from + i)));
+                if let Some((kept, first)) = &self.kept {
+                    mine[from..to].iter().for_each(|e| kept.used(first + e));
                 }
             }
             if count < tokens * k {

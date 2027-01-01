@@ -544,9 +544,26 @@ Tokens por segundo al escribir. El texto es el mismo que con memoria de sobra. C
 
 - **El fallo:** los GGUF con los expertos de una capa en un solo tensor, que son los habituales, los abrían a `f32` al cargar. Ya no estaban en el archivo, así que tampoco se podían leer del disco.
 - **Perplejidad** con 12 trozos: 44,06 antes y 43,90 ahora, con un error de 2,7.
-- **llama.cpp sigue por delante** en este modelo, 2,3 veces al generar. Sin investigar.
+- **llama.cpp seguía por delante** en este modelo, 2,3 veces al generar: ver [Expertos a la vez](#expertos-a-la-vez).
 
 Sin probar: una GPU real. Con Vulkan por software y los expertos en la CPU, el texto es el mismo con `--no-op-offload` y sin ella.
+
+## Expertos a la vez
+
+1 de enero de 2027. El mismo modelo y procesador, 64 tokens generados, tres rondas alternadas, en tokens/s. El prompt es de 370 tokens, dos rondas.
+
+| | 1 hilo | 4 hilos | Prompt, ms |
+|---|---:|---:|---:|
+| Antes | 17,5 a 18,3 | 24,4 a 25,0 | 1.608 y 1.883 |
+| Ahora | 17,0 a 17,9 | 46,7 a 51,0 | 1.313 y 1.346 |
+| llama.cpp | 18,2 a 19,6 | 53,1 a 64,1 | sin medir aquí |
+
+- **La causa:** cada producto de un experto dura unos 3 µs, y se repartía entre los hilos uno a uno. Ahora cada hilo calcula expertos enteros (`forja::Device::at_once`).
+- **Mismo texto**, byte a byte, en 200 tokens.
+- **Falta un 20 %** hasta llama.cpp con 4 hilos. Con uno, casi todo el tiempo son ya los productos.
+- **Cuándo se usa:** si ningún experto tiene más trabajo que lo que toca a cada hilo. Con más hilos que expertos por token se sigue repartiendo cada producto.
+
+Sin probar: modelos de expertos grandes y más de 4 hilos.
 
 ## Expertos que no caben en la RAM
 
