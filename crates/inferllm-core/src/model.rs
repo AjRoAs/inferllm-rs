@@ -801,10 +801,6 @@ impl Layer {
     pub fn device(&self) -> &Device {
         self.attn_norm.device()
     }
-    /// Whether [`Layer::lent`] knows all that it has.
-    fn lendable(&self) -> bool {
-        matches!((&self.mixer, &self.feed), (Mixer::Attention(_), Feed::Dense { .. } | Feed::Moe(_)))
-    }
     /// Its experts, if they are on the CPU.
     fn apart(&self) -> &[[Linear; 3]] {
         match &self.feed {
@@ -816,7 +812,7 @@ impl Layer {
     fn lent_bytes(&self) -> usize {
         let bytes = |all: &[&Linear]| all.iter().map(|l| l.weight.bytes()).sum::<usize>();
         let experts = self.apart().iter().map(|e| bytes(&e.each_ref()));
-        let all = if *self.device() == Device::cpu() && self.lendable() { bytes(&self.linears()) } else { 0 };
+        let all = if *self.device() == Device::cpu() { bytes(&self.linears()) } else { 0 };
         all.saturating_sub(experts.clone().sum()).max(experts.max().unwrap_or(0))
     }
     /// A copy on another device, except for the experts, which go there when they are used.
@@ -830,9 +826,14 @@ impl Layer {
         if let Feed::Moe(m) = &mut all.feed {
             m.experts = experts;
         }
-        let Mixer::Attention(a) = &mut all.mixer else { unreachable!("only layers of attention are lent") };
-        let norms = [&mut a.q_norm, &mut a.k_norm, &mut all.attn_post_norm, &mut all.ffn_norm, &mut all.ffn_post_norm];
-        norms.into_iter().flatten().chain([&mut all.attn_norm]).for_each(|t| *t = t.to_device(device));
+        let there = |t: &mut Tensor| *t = t.to_device(device);
+        match &mut all.mixer {
+            Mixer::Attention(a) => [&mut a.q_norm, &mut a.k_norm].into_iter().flatten().for_each(there),
+            Mixer::Delta(d) => d.tensors().for_each(there),
+            Mixer::Mamba(m) => m.tensors().for_each(there),
+        }
+        let norms = [&mut all.attn_post_norm, &mut all.ffn_norm, &mut all.ffn_post_norm];
+        norms.into_iter().flatten().chain([&mut all.attn_norm]).for_each(there);
         all
     }
     pub fn linears(&self) -> Vec<&Linear> {
@@ -1097,6 +1098,12 @@ impl Session {
         new.states().for_each(|(i, t)| *t = t.to_device(device(i)));
         new
     }
+    /// Its state in layer `i`, on another device.
+    fn guest(&self, i: usize, device: &Device) -> Guest {
+        let delta = self.deltas.get(i).map(|d| d.to_device(device));
+        let mamba = self.mambas.get(i).map(|m| m.to_device(device));
+        (self.caches[i].to_device(device), delta.unwrap_or_default(), mamba.unwrap_or_default())
+    }
     /// What such a copy takes.
     pub(crate) fn bytes(&self) -> usize {
         let states: usize = self.clone().states().map(|(_, t)| t.dtype().bytes(t.len())).sum();
@@ -1186,6 +1193,9 @@ pub(crate) struct Shares<'a> {
     pool: Option<(&'a mut KvPool, &'a mut PoolStep, usize)>,
     own: Vec<Own<'a>>,
 }
+
+/// What a sequence has in a layer of the CPU, on the GPU that computes it: see [`Model::lend`].
+type Guest = (KvCache, DeltaState, MambaState);
 
 /// How many rows a sequence has, and its state in this layer.
 struct Own<'a> {
@@ -1599,8 +1609,6 @@ impl Model {
     /// there was nothing to do.
     ///
     /// Experts on the CPU go one by one, and only those that get so many tokens: the CPU computes the others meanwhile.
-    ///
-    /// shortcut: layers of linear attention and of Mamba are not lent. They need copies of their states there.
     pub(crate) fn lend(&mut self, room: impl Fn(&Device, usize) -> Option<usize>) -> Option<bool> {
         let largest = self.layers.iter().map(Layer::lent_bytes).max().filter(|&most| most > 0)?;
         let on = |gpu: &Device| self.layers.iter().filter(|l| l.device() == gpu).count();
@@ -1947,18 +1955,22 @@ impl Model {
         let mut places = None;
         // shortcut: not with a pool, whose texts write a token each. A prompt read in the same step stays on the CPU too.
         let lender = self.lender.as_ref().filter(|_| pool.is_none() && x.shape()[0] >= LENT);
-        // The new keys and values of the last layer that was lent. They come back once the next one is at work, so
-        // that the GPU does not wait.
-        let mut owed: Option<(usize, Vec<KvCache>)> = None;
-        let settle = |owed: Option<(usize, Vec<KvCache>)>, own: &mut [(usize, &mut Session)]| {
+        // The new keys and values of the last layer that was lent, and its states. They come back once the next one is at
+        // work, so that the GPU does not wait.
+        let mut owed: Option<(usize, Vec<Guest>)> = None;
+        let settle = |owed: Option<(usize, Vec<Guest>)>, own: &mut [(usize, &mut Session)]| {
             let Some((i, new)) = owed else { return };
-            for ((_, s), new) in own.iter_mut().zip(new) {
-                let (k, v) = new.to_device(&Device::cpu()).get().expect("new positions");
-                s.caches[i].append(&k, &v);
+            for ((_, s), (cache, delta, mamba)) in own.iter_mut().zip(new) {
+                let host = Device::cpu();
+                if let Some((k, v)) = cache.to_device(&host).get() {
+                    s.caches[i].append(&k, &v);
+                }
+                s.deltas.get_mut(i).into_iter().for_each(|d| *d = delta.to_device(&host));
+                s.mambas.get_mut(i).into_iter().for_each(|m| *m = mamba.to_device(&host));
             }
         };
         for (i, layer) in self.layers.iter().enumerate() {
-            let lender = lender.filter(|_| *layer.device() == Device::cpu() && layer.lendable());
+            let lender = lender.filter(|_| *layer.device() == Device::cpu());
             let lent = lender.map(|gpu| layer.lent(gpu));
             let layer = lent.as_ref().unwrap_or(layer);
             let device = layer.device();
@@ -1977,16 +1989,19 @@ impl Model {
                 });
             }
             let pool = pool.as_mut().map(|(pool, step)| (&mut **pool, step, i));
-            let mut guests: Vec<KvCache> = match lender {
-                Some(gpu) => own.iter().map(|(_, s)| s.caches[i].to_device(gpu)).collect(),
+            let mut guests: Vec<Guest> = match lender {
+                Some(gpu) => own.iter().map(|(_, s)| s.guest(i, gpu)).collect(),
                 None => Vec::new(),
             };
             let mut guest = guests.iter_mut();
-            let own_shares = own.iter_mut().map(|(rows, s)| Own {
-                rows: *rows,
-                cache: guest.next().unwrap_or(&mut s.caches[i]),
-                delta: s.deltas.get_mut(i),
-                mamba: s.mambas.get_mut(i),
+            let own_shares = own.iter_mut().map(|(rows, s)| match guest.next() {
+                Some((cache, delta, mamba)) => Own { rows: *rows, cache, delta: Some(delta), mamba: Some(mamba) },
+                None => Own {
+                    rows: *rows,
+                    cache: &mut s.caches[i],
+                    delta: s.deltas.get_mut(i),
+                    mamba: s.mambas.get_mut(i),
+                },
             });
             let mut shares = Shares { pool, own: own_shares.collect() };
             let places = places.as_ref().expect("just made");
@@ -1996,7 +2011,11 @@ impl Model {
                 false => Some(self.config.step(layer, &x, places, &mut shares)),
             };
             drop(shares);
-            let new = own.iter().zip(&guests).map(|((rows, _), c)| c.narrow(c.len() - rows, *rows)).collect();
+            let new = own.iter().zip(guests).map(|((rows, _), (c, delta, mamba))| match c.is_empty() {
+                true => (c, delta, mamba),
+                false => (c.narrow(c.len() - rows, *rows), delta, mamba),
+            });
+            let new = new.collect();
             settle(owed.replace((i, new)).filter(|(_, new)| !new.is_empty()), own);
             if last {
                 settle(owed.filter(|(_, new)| !new.is_empty()), own);
@@ -2055,15 +2074,15 @@ mod tests {
     }
 
     /// Layers that are on the CPU and computed on the device of the tests give what they give on the CPU, and leave their
-    /// keys and values there, whatever comes before and after and with several texts at once.
+    /// keys, values and states there, whatever comes before and after and with several texts at once.
     #[test]
     fn lent_layers_compute_the_same() {
-        use super::{Device, LENT, Part};
+        use super::{Device, LENT, Part, Session};
         let id = std::env::var("FORJA_TEST_DEVICE").unwrap_or_else(|_| "cpu".into());
         let device = Device::open(&id).unwrap();
         // Of sums of up to 256 products in F32, a few of them one after another.
         let sums = if device == Device::cpu() { 0.0 } else { 2e-5 };
-        for name in ["llama", "qwen2", "qwen3", "gemma2", "gemma3", "mistral3", "qwen2moe", "qwen3moe", "mixtral", "qwen35"] {
+        for name in ["llama", "qwen2", "qwen3", "gemma2", "gemma3", "mistral3", "qwen2moe", "qwen3moe", "mixtral", "qwen35", "mamba"] {
             let dir = format!("{}/../../tests/data/small-{name}", env!("CARGO_MANIFEST_DIR"));
             let file = std::path::Path::new(&dir).join("model.gguf");
             let setup = forja::Setup::from_args(&mut vec!["--device=cpu".to_string()]).unwrap();
@@ -2095,6 +2114,10 @@ mod tests {
                         let Some((k, v)) = c.get() else { continue };
                         assert!(*k.device() == Device::cpu() && *v.device() == Device::cpu());
                         out.extend([k.to_vec(), v.to_vec()]);
+                    }
+                    for (_, t) in sessions.iter_mut().flat_map(Session::states) {
+                        assert!(*t.device() == Device::cpu());
+                        out.push(t.to_vec());
                     }
                     out
                 };

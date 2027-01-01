@@ -4,7 +4,7 @@
 //! a sequence cannot rewind to an earlier position without starting over.
 
 use crate::model::{Linear, Reader};
-use forja::{DType, Error, Result, Tensor};
+use forja::{DType, Device, Error, Result, Tensor};
 
 /// Sizes shared by all Mamba layers of a model.
 #[derive(Clone, Copy, Debug)]
@@ -41,6 +41,11 @@ pub(crate) struct MambaState {
 impl MambaState {
     pub fn tensors(&mut self) -> impl Iterator<Item = &mut Tensor> {
         self.before.iter_mut().flat_map(|(a, b)| [a, b])
+    }
+    pub fn to_device(&self, device: &Device) -> MambaState {
+        let mut new = self.clone();
+        new.tensors().for_each(|t| *t = t.to_device(device));
+        new
     }
 }
 
@@ -95,6 +100,11 @@ impl MambaLayer {
             a,
             d,
         })
+    }
+
+    /// What it has besides its matrices.
+    pub fn tensors(&mut self) -> impl Iterator<Item = &mut Tensor> {
+        [&mut self.conv, &mut self.a, &mut self.d].into_iter().chain(&mut self.conv_bias)
     }
 
     /// Runs `[time, embd]` through the Mamba mixer, updating `state`.
