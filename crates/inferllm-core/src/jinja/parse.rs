@@ -94,16 +94,12 @@ pub enum Block {
     Text(String),
     Print(Expr),
     If(Vec<(Expr, Vec<Stmt>)>, Vec<Stmt>),
-    For {
-        target: Target,
-        list: Expr,
-        only: Option<Expr>,
-        body: Vec<Stmt>,
-        empty: Vec<Stmt>,
-    },
+    For(For),
     Set(Target, Expr),
     Capture(Target, Vec<Stmt>),
     Macro(Macro),
+    /// A call, and its body, which the macro calls as `caller`.
+    Call(Expr, Args, Macro),
     /// The filters apply to the variable [`FILTERED`], which holds the text of the block.
     Filter(Expr, Vec<Stmt>),
     Group(Vec<Stmt>),
@@ -111,10 +107,22 @@ pub enum Block {
     Continue,
 }
 
+pub struct For {
+    pub target: Target,
+    pub list: Expr,
+    pub only: Option<Expr>,
+    pub body: Vec<Stmt>,
+    pub empty: Vec<Stmt>,
+    /// `loop(list)` runs the body again.
+    pub recursive: bool,
+}
+
 pub struct Macro {
     pub name: String,
     pub params: Vec<(String, Option<Expr>)>,
     pub body: Vec<Stmt>,
+    /// The body names `caller`: only then does Jinja2 give it one.
+    pub calls: bool,
 }
 
 /// No template can write this name.
@@ -339,6 +347,8 @@ pub struct Parser {
     tokens: Vec<(Token, usize)>,
     at: usize,
     depth: usize,
+    /// `caller` was named since this was last cleared.
+    caller: bool,
 }
 
 /// Reads a template.
@@ -355,6 +365,7 @@ pub fn parse(source: &str) -> Result<Vec<Stmt>, Fail> {
         tokens: lexer.run()?,
         at: 0,
         depth: 0,
+        caller: false,
     };
     let body = p.body(&[]);
     body.map_err(|e| e.at_line(p.line()))
@@ -533,6 +544,7 @@ impl Parser {
                 let list = self.rest_of_tuple(first, Parser::or)?;
                 let only = self.take_word("if").then(|| self.expression());
                 let only = only.transpose()?;
+                let recursive = self.take_word("recursive");
                 self.want("%}")?;
                 let body = self.body(&["else", "endfor"])?;
                 let mut empty = Vec::new();
@@ -541,13 +553,14 @@ impl Parser {
                     empty = self.body(&["endfor"])?;
                 }
                 self.end()?;
-                Block::For {
+                Block::For(For {
                     target,
                     list,
                     only,
                     body,
                     empty,
-                }
+                    recursive,
+                })
             }
             "set" => {
                 let target = self.target()?;
@@ -565,20 +578,19 @@ impl Parser {
             "macro" => {
                 let name = self.name()?;
                 self.want("(")?;
-                let mut params = Vec::new();
-                while !self.take(")") {
-                    let param = self.name()?;
-                    let default = self.take("=").then(|| self.expression()).transpose()?;
-                    params.push((param, default));
-                    if !self.take(",") {
-                        self.want(")")?;
-                        break;
-                    }
-                }
+                let params = self.params()?;
                 self.want("%}")?;
-                let body = self.body(&["endmacro"])?;
-                self.end()?;
-                Block::Macro(Macro { name, params, body })
+                Block::Macro(self.macro_body(name, params, "endmacro")?)
+            }
+            "call" => {
+                let params = self.take("(").then(|| self.params()).transpose()?;
+                let call = self.expression()?;
+                self.want("%}")?;
+                let Node::Call(f, args) = call.node else {
+                    return fail("a \"call\" block needs a call");
+                };
+                let body = self.macro_body("caller".into(), params.unwrap_or_default(), "endcall")?;
+                Block::Call(*f, args, body)
             }
             "filter" => {
                 let start = expr(Node::Name(FILTERED.into()))?;
@@ -604,8 +616,35 @@ impl Parser {
                     Block::Continue
                 }
             }
+            "include" | "import" | "from" | "extends" => {
+                return fail(format!("tag {tag:?} names another template, and a model has only this one"));
+            }
             other => return fail(format!("tag {other:?} is not supported")),
         })
+    }
+
+    /// The parameters of a macro, after the opening bracket.
+    fn params(&mut self) -> Result<Vec<(String, Option<Expr>)>, Fail> {
+        let mut params = Vec::new();
+        while !self.take(")") {
+            let param = self.name()?;
+            let default = self.take("=").then(|| self.expression()).transpose()?;
+            params.push((param, default));
+            if !self.take(",") {
+                self.want(")")?;
+                break;
+            }
+        }
+        Ok(params)
+    }
+
+    fn macro_body(&mut self, name: String, params: Vec<(String, Option<Expr>)>, end: &str) -> Result<Macro, Fail> {
+        let outside = std::mem::take(&mut self.caller);
+        let body = self.body(&[end])?;
+        self.end()?;
+        let calls = self.caller;
+        self.caller |= outside;
+        Ok(Macro { name, params, body, calls })
     }
 
     /// The left side of `set` and `for`.
@@ -781,7 +820,10 @@ impl Parser {
                 "true" | "True" => Node::Literal(Literal::Bool(true)),
                 "false" | "False" => Node::Literal(Literal::Bool(false)),
                 "none" | "None" => Node::Literal(Literal::None),
-                _ => Node::Name(n),
+                _ => {
+                    self.caller |= n == "caller";
+                    Node::Name(n)
+                }
             },
             Some(Token::Int(i)) => Node::Literal(Literal::Int(i)),
             Some(Token::Float(f)) => Node::Literal(Literal::Float(f)),

@@ -46,8 +46,20 @@ fn errors_name_the_line() {
         "{{ (-9223372036854775807 - 1) // -1 }}",
         "{{ (-9223372036854775807 - 1) % -1 }}",
         "{{ '%s' % () }}",
+        "{% macro f() %}{% endmacro %}{% call f() %}a{% endcall %}",
+        "{% macro f() %}{{ caller() }}{% endmacro %}{{ f() }}",
+        "{% macro f() %}{{ caller() }}{% endmacro %}{% call f() %}{{ caller() }}{% endcall %}",
+        "{% macro f() %}{{ caller(1) }}{% endmacro %}{% call f() %}a{% endcall %}",
+        "{% call 1 %}{% endcall %}",
+        "{% for x in [[1]] %}{{ loop(x) }}{% endfor %}",
+        "{% for x in [1] recursive %}{{ loop(x) }}{% endfor %}",
+        "{% for x in [1] recursive %}{{ loop() }}{% endfor %}",
     ] {
         assert!(render(bad).is_err(), "{bad:?}");
+    }
+    for other in ["{% include 'a' %}", "{% import 'a' as b %}", "{% from 'a' import b %}", "{% extends 'a' %}"] {
+        let e = render(other).unwrap_err().to_string();
+        assert!(e.contains("names another template"), "{e}");
     }
     let year = render("{{ strftime_now('%Y') }}").unwrap();
     assert!(year.starts_with("20"), "{year}");
@@ -118,6 +130,7 @@ fn hostile_templates_fail() {
     all.push(format!("{{{{ {} }}}}", around("", "x", ".y")));
     all.push(format!("{{% set {} = 1 %}}", around("(", "a", ")")));
     all.push(around("{% if 1 %}", "", "{% endif %}"));
+    all.push(around("{% call f() %}", "", "{% endcall %}"));
     all.extend(
         [
             "{% set ns = namespace(x=[1]) %}{% for i in range(90000) %}\
@@ -127,6 +140,10 @@ fn hostile_templates_fail() {
             "{% macro f(x) %}{{ f(x) }}{% endmacro %}{{ f(1) }}",
             "{% macro f(x) %}{{ [[[(1 + f(x))]]] }}{% endmacro %}{{ f(1) }}",
             "{% macro f(x) %}{{ f(x) }}{{ f(x) }}{% endmacro %}{{ f(1) }}",
+            "{% for x in [1] recursive %}{{ loop([1]) }}{% endfor %}",
+            "{% for x in [1] recursive %}{{ loop([1, 2]) }}{{ loop([1, 2]) }}{% endfor %}",
+            "{% macro f() %}{% call f() %}{{ caller() }}{% endcall %}{{ caller() }}{% endmacro %}{{ f() }}",
+            "{% macro f(n) %}{{ caller(n) }}{% endmacro %}{% macro g(n) %}{% call(m) f(n) %}{{ g(m) }}{{ g(m) }}{% endcall %}{% endmacro %}{{ g(1) }}",
             "{{ range(1000000000) | length }}",
             "{{ range(-9223372036854775807, 9223372036854775807) | length }}",
             "{{ 'a' * 9999999999 }}",

@@ -118,7 +118,7 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 - **Gramáticas muy ambiguas:** las lecturas que siguen igual se guardan juntas. Si aun así son demasiadas, es un error.
 - **Anidamiento en las gramáticas:** 128 reglas abiertas a la vez. A esa profundidad solo se permite cerrar.
 - **NTK** solo está comprobado contra las frecuencias de transformers: llama.cpp no lo tiene.
-- **Jinja:** faltan `include`, `call`, herencia y bucles recursivos. `| safe` no escapa el texto que se le suma, como sí hace Jinja2.
+- **Jinja:** `include`, `import` y la herencia son un error, porque un modelo trae una sola plantilla; tampoco están `with`, `raw` ni `do`. `| safe` no escapa el texto que se le suma, como sí hace Jinja2.
 - Lo que no se reconoce es un error al cargar, no un texto malo. De Hugging Face: otros tipos de modelo o de RoPE, ventanas de atención, otro pre-tokenizador, bitsandbytes de 8 bits o tensores de más. De GGUF: otra arquitectura, otro pre-tokenizador o un tensor que el modelo no usa. Una clave de GGUF que no se conozca se ignora sin avisar.
 - De los modelos que cuantizan también las activaciones o la caché (NVFP4, MXFP8) solo se usan los pesos: lo demás sigue en `f32`.
 - **Acentos escritos como carácter aparte (NFC):** se unen a su letra si el modelo lo pide (`tokenizer.json`, o `tokenizer.ggml.normalizer.nfc` en GGUF), como en transformers. Un GGUF que no lo dice sigue al original de su pre-tokenizador: Qwen y los GGUF de Mamba, sí. llama.cpp no lo hace con BPE, así que ahí da otros tokens. Otras normalizaciones (NFKC) son un error.

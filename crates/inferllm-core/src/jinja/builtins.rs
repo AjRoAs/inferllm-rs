@@ -940,7 +940,7 @@ impl<'t> Run<'t> {
                     | Value::Tuple(_)
                     | Value::Dict(_)
             ),
-            "callable" => matches!(v, Value::Macro(_) | Value::Global(_) | Value::Method(_)),
+            "callable" => matches!(v, Value::Macro(_) | Value::Loop(_) | Value::Global(_) | Value::Method(_)),
             "odd" => rest(2)? == 1,
             "even" => rest(2)? == 0,
             "divisibleby" => rest(other()?.as_int().unwrap_or(0))? == 0,
