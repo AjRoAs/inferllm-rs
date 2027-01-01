@@ -53,6 +53,8 @@ pub struct Source {
     experts: Option<usize>,
     /// Whether a GPU computes the layers of the CPU for long inputs.
     lend: bool,
+    /// Whether a GPU keeps copies of experts of the CPU.
+    copies: bool,
 }
 
 /// Whether a weight, without the number of its layer, is of one of the experts: all together, or one by one as in the first
@@ -63,7 +65,7 @@ fn is_expert(name: &str) -> bool {
 }
 
 /// The memory that computing takes besides the weights and the caches.
-const WORK: usize = 256 << 20;
+pub(crate) const WORK: usize = 256 << 20;
 
 /// The names that GPTQModel 7.15 writes instead of those of Hugging Face, to the latter.
 const GPTQMODEL: [(&str, &str); 4] = [
@@ -345,6 +347,7 @@ impl Source {
                 state: 0,
                 experts: None,
                 lend: true,
+                copies: false,
             });
         }
         let dir = if path.is_dir() {
@@ -387,6 +390,7 @@ impl Source {
             state: 0,
             experts: None,
             lend: true,
+            copies: false,
         })
     }
 
@@ -470,6 +474,14 @@ impl Source {
         self.lend = false;
     }
 
+    /// Has the GPU that computes the rest of their layers keep copies of the experts of the CPU that are used the most, in
+    /// the memory that the caches leave. Not with [`Source::keep_layers`].
+    ///
+    /// Which ones depends on what the model read before, and the two devices may not round the same: so may the text.
+    pub fn copy_experts(&mut self) {
+        self.copies = true;
+    }
+
     /// Changes how many times the middle of the model runs for each token, if it is one that does.
     pub fn set_loops(&mut self, loops: usize) -> Result<()> {
         let config = self.config()?;
@@ -520,8 +532,21 @@ impl Source {
                 let free = gpu.free_memory()?.free as usize;
                 Some(free.saturating_sub(self.state / layers * there + WORK))
             };
-            if model.lend(room) == Some(false) {
-                eprintln!("the GPU has no room to read long texts for the layers of the CPU, which will do it itself");
+            match model.lend(room) {
+                Some(false) => {
+                    eprintln!("the GPU has no room to read long texts for the layers of the CPU, which will do it itself");
+                }
+                Some(true) if self.copies => {
+                    if let Some((most, all)) = model.copy_experts(room) {
+                        let gib = |bytes: usize| bytes as f64 / (1u64 << 30) as f64;
+                        eprintln!(
+                            "the GPU has room for {:.1} of the {:.1} GiB of experts of the CPU: it gets copies of those used the most",
+                            gib(most),
+                            gib(all)
+                        );
+                    }
+                }
+                _ => {}
             }
         }
         Ok(model)

@@ -54,6 +54,7 @@ const OPTIONS: &[Opt] = &[
     flag(&["--cpu-moe", "-cmoe"], RUN),
     with(&["--n-cpu-moe", "-ncmoe"], RUN),
     flag(&["--no-op-offload"], RUN),
+    flag(&["--moe-copies"], RUN),
     with(&["--dtype"], ALL),
     with(&["--quant"], ALL),
     with(&["--imatrix"], ALL),

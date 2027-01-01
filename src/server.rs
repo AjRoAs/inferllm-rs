@@ -93,6 +93,8 @@ pub struct Options {
     pub experts: Option<usize>,
     /// Whether the CPU computes its layers with long prompts too: see [`Source::keep_layers`](crate::Source::keep_layers).
     pub keep_layers: bool,
+    /// See [`Source::copy_experts`](crate::Source::copy_experts).
+    pub copy_experts: bool,
     /// What clients must send as `Authorization: Bearer`.
     pub key: Option<String>,
     /// Options of a request to generate, for those that do not give them: `temperature`, `n_predict`...

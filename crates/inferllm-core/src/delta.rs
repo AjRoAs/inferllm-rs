@@ -3,7 +3,7 @@
 //! costs does not grow with the text, but a sequence cannot go back to an earlier position.
 
 use crate::model::{Linear, Reader};
-use forja::{DType, Error, Result, Tensor};
+use forja::{DType, Device, Error, Result, Tensor};
 
 /// Sizes that all the layers share.
 #[derive(Clone, Copy, Debug)]
@@ -46,6 +46,11 @@ pub(crate) struct DeltaState {
 impl DeltaState {
     pub fn tensors(&mut self) -> impl Iterator<Item = &mut Tensor> {
         self.before.iter_mut().flat_map(|(a, b)| [a, b]).chain(&mut self.kept)
+    }
+    pub fn to_device(&self, device: &Device) -> DeltaState {
+        let mut new = self.clone();
+        new.tensors().for_each(|t| *t = t.to_device(device));
+        new
     }
 }
 
@@ -94,6 +99,12 @@ impl DeltaNet {
             unit: Tensor::full(1.0 / (c.key as f32).sqrt(), &[c.key], norm.device()),
             norm,
         })
+    }
+
+    /// What it has besides its matrices.
+    pub fn tensors(&mut self) -> impl Iterator<Item = &mut Tensor> {
+        let others = [&mut self.dt, &mut self.a, &mut self.norm, &mut self.unit];
+        self.conv.iter_mut().chain(others)
     }
 
     /// `h` is `[time, embedding]`.
