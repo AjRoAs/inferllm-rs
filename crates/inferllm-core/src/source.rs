@@ -344,6 +344,34 @@ fn halves(t: &Tensor, axis: usize) -> [Tensor; 2] {
     })
 }
 
+/// Whether llama.cpp only works with a tensor in F32, as it does with all the vectors: the same that its converter keeps so.
+fn only_f32(name: &str) -> bool {
+    let Some(module) = name.strip_suffix(".weight") else { return true };
+    let whole = ["_norm", ".ffn_gate_inp", ".ffn_gate_inp_shexp", ".ssm_conv1d"];
+    whole.iter().any(|end| module.ends_with(end)) || matches!(module, "position_embd" | "token_types")
+}
+
+/// Puts in one the matrices of the experts that are one by one, `blk.0.ffn_up.3.weight`: llama.cpp only reads
+/// `blk.0.ffn_up_exps.weight`. Their bytes are the same.
+fn stack_experts(tensors: &mut BTreeMap<String, Tensor>) -> Result<()> {
+    let first = |n: &String| n.strip_suffix(".0.weight").filter(|n| n.starts_with("blk.")).map(str::to_string);
+    for module in tensors.keys().filter_map(first).collect::<Vec<_>>() {
+        let (mut bytes, mut count, mut kind) = (Vec::new(), 0, None);
+        while let Some(t) = tensors.remove(&format!("{module}.{count}.weight")) {
+            let this = (t.dtype(), t.shape().to_vec());
+            if *kind.get_or_insert_with(|| this.clone()) != this {
+                return Err(bad(format!("{module}: experts of different types or shapes, which GGUF has in one matrix")));
+            }
+            bytes.extend(t.to_bytes());
+            count += 1;
+        }
+        let (dtype, shape) = kind.expect("the first one is there");
+        let shape = [&[count], &shape[..]].concat();
+        tensors.insert(format!("{module}_exps.weight"), Tensor::from_bytes(&bytes, &shape, dtype, &Device::cpu()));
+    }
+    Ok(())
+}
+
 fn bad(why: impl std::fmt::Display) -> Error {
     Error::Format(why.to_string())
 }
@@ -706,8 +734,7 @@ impl Source {
                 }
                 continue;
             }
-            // llama.cpp multiplies by vectors in F32 only.
-            let t = if t.rank() == 1 {
+            let t = if t.rank() == 1 || only_f32(name) {
                 t.to_dtype(DType::F32)
             } else {
                 t
@@ -732,6 +759,7 @@ impl Source {
             }
             tensors.insert(name.to_string(), t);
         }
+        stack_experts(&mut tensors)?;
         let mut metadata = self.metadata;
         if metadata.remove(ROPE_FACTORS).is_some() {
             let f = config.rope.factors.expect("read from the same key");
@@ -885,6 +913,31 @@ mod tests {
         model
             .forward(&[3, 5, 0, 1, 4], &mut model.session(None))
             .to_vec()
+    }
+
+    #[test]
+    fn what_llama_cpp_has_in_f32() {
+        assert!(["blk.1.ssm_a", "blk.1.ssm_conv1d.weight", "blk.0.ffn_gate_inp.weight", "blk.0.attn_q.bias"].into_iter().all(only_f32));
+        assert!(!["blk.1.ssm_in.weight", "blk.0.ffn_gate_exps.weight", "token_embd.weight"].into_iter().any(only_f32));
+    }
+
+    #[test]
+    fn experts_go_in_one_matrix() {
+        let one = |e: usize| {
+            let t = Tensor::from_vec((0..128).map(|i| ((i * (e + 3)) as f32).sin()).collect(), &[2, 64], &Device::cpu());
+            t.to_dtype(DType::Q8_0)
+        };
+        let name = |e: usize| format!("blk.3.ffn_up.{e}.weight");
+        let mut all: BTreeMap<String, Tensor> = (0..12).map(|e| (name(e), one(e))).collect();
+        all.insert("blk.3.ffn_up_shexp.weight".into(), one(20));
+        stack_experts(&mut all).unwrap();
+        assert!(all.keys().eq(["blk.3.ffn_up_exps.weight", "blk.3.ffn_up_shexp.weight"]));
+        let whole = &all["blk.3.ffn_up_exps.weight"];
+        assert_eq!((whole.shape(), whole.dtype()), (&[12, 2, 64][..], one(0).dtype()));
+        // The tenth goes after the ninth, and not after the first.
+        assert_eq!(whole.to_bytes(), (0..12).flat_map(|e| one(e).to_bytes()).collect::<Vec<_>>());
+        let mut mixed = [(name(0), one(0)), (name(1), one(1).to_dtype(DType::F32))].into();
+        assert!(stack_experts(&mut mixed).is_err());
     }
 
     #[test]

@@ -2,6 +2,8 @@
 
 use super::Arch;
 use crate::model::Config;
+use crate::source::config;
+use forja::io::gguf::Value;
 
 pub(super) const ARCH: Arch = Arch {
     name: "qwen2moe",
@@ -13,6 +15,10 @@ pub(super) const ARCH: Arch = Arch {
             moe.normalize = false;
         }
         Ok(c)
+    },
+    extra: |s| {
+        let shared = config::int(s.config, "shared_expert_intermediate_size");
+        Ok(shared.map(|n| ("expert_shared_feed_forward_length", Value::U32(n))).into_iter().collect())
     },
     ..Arch::USUAL
 };

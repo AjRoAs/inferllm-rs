@@ -570,6 +570,8 @@ fn converted_models_are_the_same() {
             .save(&path)
             .unwrap();
         let source = Source::open(&path, &setup()).unwrap();
+        let alone = |n: &str| n.contains(".ffn_") && n.trim_end_matches(".weight").ends_with(|c: char| c.is_ascii_digit());
+        assert!(!source.weights.names().any(alone), "{name}: llama.cpp has the experts in one matrix");
         // What llama.cpp would not find by another name or with another shape.
         let asks: &[(&str, &[usize])] = match name {
             "small-mamba2" => &[("ssm_a", &[6, 1]), ("ssm_d", &[6, 1]), ("ssm_norm.weight", &[2, 48])],

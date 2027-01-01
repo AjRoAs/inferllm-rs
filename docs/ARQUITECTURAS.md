@@ -237,7 +237,6 @@ Las diez que leen en los dos sentidos (`bert`, `neo-bert`, `nomic-bert`, `nomic-
 - **Nunca escribe el token del hueco.** El código de los autores y llama.cpp no lo impiden.
 - **Son un error:** las penalizaciones, DRY, Mirostat, las gramáticas (y las herramientas que las usan), el límite para pensar, los `logprobs`, `--draft`, `--spec-type`, `perplexity`, `imatrix`, `bench`, `gptq` y `awq`. Todo eso cuenta con los tokens anteriores.
 - **Donde llama.cpp hace otra cosa:** con `--diffusion-algorithm 1` rellena primero las posiciones con **más** entropía, las menos claras. Aquí, las que tienen menos, como el código de Dream.
-- **`convert`** de los que tienen expertos no abre en llama.cpp, que espera las matrices de los expertos en una sola. Uniéndolas, sí.
 - **Sin probar:** un `rnd1` publicado, que tiene 30 mil millones de parámetros, y cualquiera en una GPU de verdad. En `serve`, varios textos a la vez van en una pasada cada uno.
 
 ### T5
@@ -260,7 +259,7 @@ Las cinco con estado recurrente (`mamba2`, `rwkv7`, `granitehybrid`, `falcon-h1`
   - RWKV7-Goose-World2.8-0.1B `Q8_0`: el mismo en 3. En el otro, los dos tokens en que se separan están casi empatados.
   - granite-4.0-h-350m `Q4_K_M` y Falcon-H1-Tiny-90M-Instruct `Q8_0`: los 4 textos se separan pronto, por el redondeo de los pesos cuantizados. Con los mismos pesos pasados a `f32`, el token más probable es el mismo en todas las posiciones (147 y 155), y los logits difieren como mucho en 0,015 de 53 y en 0,83 de 120. En Falcon-H1 [quien se separa de transformers es llama.cpp](RESULTADOS.md#modelos-publicados-de-las-arquitecturas-nuevas).
   - mamba2-130m en `f32`: los logits de transformers, a 0,00004 como mucho.
-- **Sin comprobar en llama.cpp:** el GGUF que escribe `convert` de los que tienen expertos (`jamba`, `granitehybrid`), que llama.cpp no abre porque espera las matrices de los expertos de otra forma. Los demás sí los abre.
+- **El GGUF que escribe `convert`** abre en llama.cpp, también con [expertos](RESULTADOS.md#gguf-con-expertos-en-llamacpp).
 - **`falcon-h1`** con embeddings atados tiene dos factores para una sola matriz. Aquí se usa el de la salida (`falcon-h1.logit_scale` en el GGUF que escribe `convert`); el convertidor de llama.cpp lo pierde, y eso cambia el efecto de la temperatura.
 - **Son un error:** límites en `time_step_limit`, y en `falcon-h1` los bias y `mamba_norm_before_gate` con norma.
 

@@ -203,6 +203,8 @@ pub(crate) fn usual(arch: &Arch, config: &Json) -> Result<Metadata> {
     {
         put("expert_count", Value::U32(experts));
         put("expert_used_count", Value::U32(int("num_experts_per_tok").unwrap_or(2)));
+        // llama.cpp needs it in many, and ignores it in the others.
+        put("expert_feed_forward_length", Value::U32(inter));
         let norm = config["norm_topk_prob"] == true;
         let mixed = config["mlp_only_layers"].as_array().is_some_and(|l| !l.is_empty());
         if mixed || int("decoder_sparse_step").is_some_and(|n| n != 1) {

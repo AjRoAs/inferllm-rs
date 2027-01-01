@@ -722,6 +722,17 @@ FLAN-T5 small, 1-1-2027, en CPU y `f32`, greedy:
 - **Texto greedy:** «The capital of France is Paris, and the capital of Japan is» sigue con «Tokyo» en los dos programas y en los tres modelos. Una lista con los días de la semana sale bien en los dos, pero no igual.
 - **Sin medir:** la velocidad frente a llama.cpp y una GPU de verdad.
 
+### GGUF con expertos en llama.cpp
+
+1-1-2027, en CPU. Los GGUF que escribe `convert` desde un directorio, abiertos en llama.cpp:
+
+- **Modelos pequeños en `f32`:** los logits de llama.cpp son los de transformers, a 4e-5 como mucho, en `cohere2moe`, `deepseek2` (V2 y V3), `dots1`, `ernie4_5-moe`, `glm4moe`, `gpt-oss`, `granitehybrid`, `granitemoe`, `jamba`, `llada-moe`, Mixtral, `olmoe`, `qwen2moe`, `qwen3moe` y `rnd1`.
+- **En `q8_0`, `q4_k` e `iq3_xxs`** (Mixtral y `qwen3moe`): los dos programas dan las mismas probabilidades a 0,003 como mucho, en logaritmo.
+- **Jamba-tiny-dev,** con expertos sueltos en su directorio: el mismo texto en los dos programas en 4 prompts de 32 tokens, en `bf16`, `f16` y `q8_0`.
+- **Lo que llama.cpp no admite:** `olmoe` y `dots1` con menos cabezas en `k` y `v` que en `q`, `ernie4_5-moe` con expertos en una de cada varias capas, y un `deepseek2` sin `q_lora_rank` que no tenga las capas de V2-Lite.
+
+Los GGUF con expertos hechos con `convert` antes de esta fecha hay que escribirlos otra vez para abrirlos en llama.cpp. Aquí siguen funcionando.
+
 ## Dory 2.0 (`dory2`)
 
 30 de diciembre de 2026. NVIDIA-Nemotron-Labs-Dory2.0-4B en BF16, contra el pull request 32766 de llama.cpp (commit 9873889, CPU), que es la única referencia que lee este archivo.
