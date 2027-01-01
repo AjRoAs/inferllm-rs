@@ -407,7 +407,7 @@ Las peticiones que no caben en `--parallel` no fallan: esperan su turno.
 
 ## Caché de los modelos recurrentes
 
-Qwen3.5, Dory 2.0 y Mamba resumen lo leído en un estado y no pueden volver a cualquier posición. El servidor guarda copias del estado y sigue desde la última que valga:
+Qwen3.5, Dory 2.0, Mamba 1 y 2, RWKV 7, Granite 4 H, Falcon-H1 y Jamba resumen lo leído en un estado y no pueden volver a cualquier posición. El servidor guarda copias del estado y sigue desde la última que valga:
 
 - **Al final de la conversación recibida,** antes de lo que abre la respuesta. Así no se relee aunque la plantilla quite el razonamiento de la respuesta en el turno siguiente. Vale en las tres formas de conversación.
 - **Al final del sistema y las herramientas,** en las tres formas de conversación, si son 16 tokens o más. Así otra conversación con los mismos sigue desde ahí.
@@ -434,7 +434,7 @@ Un prompt sigue desde donde deja de ser igual a uno ya leído. Con `n_cache_reus
 - **Solo afecta a quien lo pide.** Lo que se leyó así no lo usan las demás peticiones, y no se guarda en el disco. En llama.cpp sí lo usan.
 - **El mínimo real es 16,** aunque se pida menos.
 - **Los trozos van en el mismo orden** en los dos textos, y se toman de uno solo de los ya leídos, el que más ahorre.
-- **No hace nada** en los modelos recurrentes (Qwen3.5, Dory 2.0, Mamba), en Hunyuan, ni con escala de posiciones `dynamic`: se lee todo, sin error. Tampoco con `cache_prompt: false`.
+- **No hace nada** en los modelos recurrentes (los de [arriba](#caché-de-los-modelos-recurrentes)), en Hunyuan, ni con escala de posiciones `dynamic`: se lee todo, sin error. Tampoco con `cache_prompt: false`.
 
 ## Llamadas en streaming
 

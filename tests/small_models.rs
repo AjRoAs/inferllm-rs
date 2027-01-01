@@ -7,7 +7,7 @@ use inferllm_rs::{Lora, Source, gguf_names};
 use std::path::PathBuf;
 
 /// One of each architecture at least, and Dory 2.0 apart.
-const MODELS: [&str; 33] = [
+const MODELS: [&str; 39] = [
     "small-llama",
     "small-mixtral",
     "small-mistral3",
@@ -21,7 +21,13 @@ const MODELS: [&str; 33] = [
     "small-gemma3",
     "small-hunyuan",
     "small-mamba",
+    "small-mamba2",
     "small-granite",
+    "small-granitehybrid",
+    "small-granitehybrid-experts",
+    "small-falcon-h1",
+    "small-falcon-h1-tied",
+    "small-jamba",
     "small-smollm3",
     "small-ernie4_5",
     "small-seed_oss",
@@ -56,7 +62,7 @@ fn dir(name: &str) -> PathBuf {
 
 /// The tokens of the case, and the logits after each one.
 fn case(name: &str) -> (Vec<u32>, Vec<Vec<f32>>) {
-    let text = std::fs::read_to_string(dir(name).join("logits.json")).unwrap();
+    let text = std::fs::read_to_string(dir(name.trim_end_matches("/model.gguf")).join("logits.json")).unwrap();
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     let of = |k: &str| v[k].clone();
     (
@@ -91,7 +97,7 @@ fn every_architecture_has_a_small_model() {
         source.metadata["general.architecture"].as_str().unwrap().to_string()
     };
     let mut have: Vec<String> = MODELS.iter().map(|name| of(dir(name))).collect();
-    have.push(of(dir("small-dory").join("model.gguf")));
+    have.extend(["small-dory", "small-rwkv7"].map(|name| of(dir(name).join("model.gguf"))));
     for arch in inferllm_rs::architectures() {
         assert!(have.iter().any(|a| a == arch), "{arch} has no small model: see scripts/gen_small_models.py");
     }
@@ -128,9 +134,10 @@ fn tensors_that_nobody_reads_are_errors() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// And those of scripts/gen_small_rwkv7.py, for the one that transformers does not have.
 #[test]
 fn logits_are_those_of_transformers() {
-    for name in MODELS {
+    for name in MODELS.into_iter().chain(["small-rwkv7/model.gguf"]) {
         let source = Source::open(dir(name), &setup()).unwrap();
         let model = source.load().unwrap();
         let (ids, want) = case(name);
@@ -156,7 +163,8 @@ fn logits_are_those_of_transformers() {
         // Back to an earlier position, or to the start if the model cannot go there.
         let mut fork = session.clone();
         let kept = fork.truncate(17);
-        let linear = matches!(name, "small-qwen35" | "small-mamba");
+        let states = ["small-qwen35", "small-mamba", "small-rwkv7", "small-granitehybrid", "small-falcon-h1", "small-jamba"];
+        let linear = states.iter().any(|start| name.starts_with(start));
         assert_eq!(kept, if linear { 0 } else { 17 });
         assert_eq!(fork.len(), kept);
         close(
@@ -246,6 +254,17 @@ fn converted_models_are_the_same() {
             .save(&path)
             .unwrap();
         let source = Source::open(&path, &setup()).unwrap();
+        // What llama.cpp would not find by another name or with another shape.
+        let asks: &[(&str, &[usize])] = match name {
+            "small-mamba2" => &[("ssm_a", &[6, 1]), ("ssm_d", &[6, 1]), ("ssm_norm.weight", &[2, 48])],
+            "small-granitehybrid" => &[("ssm_a", &[6, 1]), ("ffn_gate.weight", &[64, 48]), ("ffn_up.weight", &[64, 48])],
+            "small-falcon-h1" => &[("ssm_d", &[6, 1]), ("ffn_norm", &[48])],
+            _ => &[],
+        };
+        for (tensor, shape) in asks {
+            let info = source.weights.info(&format!("blk.0.{tensor}"));
+            assert_eq!(info.expect(tensor).shape, *shape, "{name} {tensor}");
+        }
         let (model, tokenizer) = (source.load(), source.tokenizer());
         std::fs::remove_file(&path).unwrap();
         let (ids, want) = case(name);

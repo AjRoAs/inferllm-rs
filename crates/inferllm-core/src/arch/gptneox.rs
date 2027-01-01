@@ -50,7 +50,7 @@ pub(super) const ARCH: Arch = Arch {
         ("lm_head", "output"),
     ],
     // Older files keep the mask.
-    remap: |remap| remap.exclude("\\.attention\\.(masked_)?bias$"),
+    remap: |remap, _| remap.exclude("\\.attention\\.(masked_)?bias$"),
     ..Arch::USUAL
 };
 

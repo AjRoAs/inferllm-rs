@@ -252,7 +252,9 @@ fn what_cannot_be_done_is_refused() {
 fn other_kinds_of_layers() {
     let names = [
         "small-qwen35", "small-hunyuan", "small-mixtral", "small-qwen2moe", "small-mamba", "small-dory/model.gguf", "small-cohere2",
-        "small-gptneox", "small-olmo", "small-olmo3", "small-phi3", "small-smollm3",
+        "small-gptneox", "small-olmo", "small-olmo3", "small-phi3", "small-smollm3", "small-mamba2",
+        "small-rwkv7/model.gguf", "small-granitehybrid", "small-granitehybrid-experts",
+        "small-falcon-h1", "small-jamba",
     ];
     for name in names {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
@@ -293,14 +295,17 @@ fn other_kinds_of_layers() {
         let more = [&start[..], &first[0].tokens, &text(5, 5)].concat();
         let other = [&start[..60], &text(9, 6)].concat();
         let got = check(&mut batch, &[more, other]);
-        let linear = matches!(name, "small-qwen35" | "small-mamba" | "small-dory/model.gguf");
+        let linear = LINEAR.contains(&name);
         let kept = if linear { [111, 0] } else { [111, 60] };
         assert_eq!([got[0].cached, got[1].cached], kept, "{name}");
     }
 }
 
 /// Models whose state is a summary of what was read, which cannot go back to any position.
-const LINEAR: [&str; 3] = ["small-qwen35", "small-mamba", "small-dory/model.gguf"];
+const LINEAR: [&str; 9] = [
+    "small-qwen35", "small-mamba", "small-mamba2", "small-rwkv7/model.gguf", "small-dory/model.gguf", "small-granitehybrid",
+    "small-granitehybrid-experts", "small-falcon-h1", "small-jamba",
+];
 
 fn linear(name: &str) -> (Model, Tokenizer) {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);

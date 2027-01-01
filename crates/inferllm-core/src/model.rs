@@ -14,7 +14,7 @@
 use crate::arch::{self, Keys};
 use crate::delta::{DeltaNet, DeltaShape, DeltaState};
 use crate::dory::{LoopShape, Looped};
-use crate::mamba::{MambaLayer, MambaShape, MambaState};
+use crate::mamba::{MambaState, Place, Recurrent, RecurrentLayer};
 use crate::source::{Metadata, ROPE_FACTORS, WORK};
 use forja::io::gguf::{Gguf, Value};
 use forja::io::{LowRank, Pager, Residents, Uses, Weight, Weights};
@@ -148,8 +148,8 @@ pub struct Config {
     pub rotate_first: bool,
     /// The linear attention of Qwen3.5, and which layers have it.
     pub delta: Option<(DeltaShape, Vec<bool>)>,
-    /// Mamba-1 selective state space layers, if the architecture is `mamba`.
-    pub mamba: Option<MambaShape>,
+    /// The layers with Mamba or RWKV, if there are.
+    pub recurrent: Option<Recurrent>,
     /// Mixture of Experts feed-forward settings, if `expert_count > 0`.
     pub moe: Option<MoeConfig>,
     /// The layers of Dory 2.0, some of which run several times.
@@ -174,10 +174,12 @@ impl Config {
     /// Bytes that each token of a text takes in a cache stored as `cache`, `None` if they do not fit in a
     /// number. The windows of some layers are not discounted.
     pub fn token_bytes(&self, cache: DType) -> Option<usize> {
-        let layers = match (&self.looped, &self.delta) {
-            (Some(shape), _) => shape.caches()[0],
-            (None, Some((_, linear))) => linear.iter().filter(|&&on| !on).count(),
-            (None, None) => self.layers,
+        let others = |on: &[bool]| on.iter().filter(|&&on| !on).count();
+        let layers = match (&self.looped, &self.delta, &self.recurrent) {
+            (Some(shape), ..) => shape.caches()[0],
+            (None, Some((_, linear)), _) => others(linear),
+            (None, None, Some(r)) if r.place != Place::Beside => others(&r.layers),
+            (None, None, _) => self.layers,
         };
         // Of whole blocks: what is not is refused by [`Config::check_cache`].
         let head = cache.bytes(self.head_dim.checked_next_multiple_of(cache.block().0)?);
@@ -238,7 +240,7 @@ impl Config {
             query_growth: None,
             rotate_first: false,
             delta: None,
-            mamba: None,
+            recurrent: None,
             moe: None,
             looped: None,
             context,
@@ -547,7 +549,12 @@ impl Norm {
         if c.norm == NormKind::Plain {
             return Ok(Norm { scale: Tensor::ones(&[c.embd], device), shift: None });
         }
-        let scale = w.tensor(&format!("{name}.weight"))?.to_dtype(DType::F32);
+        // Falcon-H1 leaves out the end of the name in llama.cpp.
+        let scale = match w.contains(name) {
+            true => w.tensor(name)?,
+            false => w.tensor(&format!("{name}.weight"))?,
+        };
+        let scale = scale.to_dtype(DType::F32);
         let shift = if c.norm == NormKind::Layer { w.find(&format!("{name}.bias"))? } else { None };
         Ok(Norm { scale, shift: shift.map(|t| t.to_dtype(DType::F32)) })
     }
@@ -583,7 +590,7 @@ pub(crate) struct Attention {
 pub(crate) enum Mixer {
     Attention(Attention),
     Delta(DeltaNet),
-    Mamba(MambaLayer),
+    Recurrent(RecurrentLayer),
 }
 
 impl Mixer {
@@ -591,7 +598,7 @@ impl Mixer {
         match self {
             Mixer::Attention(a) => &a.out,
             Mixer::Delta(d) => &d.out,
-            Mixer::Mamba(m) => &m.out_proj,
+            Mixer::Recurrent(m) => m.out(),
         }
     }
 }
@@ -736,12 +743,17 @@ impl MoeLayer {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
-        let shared = if w.contains(&p("ffn_gate_shexp.weight")) {
-            let ex = [
-                Linear::load(w, i, "ffn_gate_shexp")?,
-                Linear::load(w, i, "ffn_up_shexp")?,
-                Linear::load(w, i, "ffn_down_shexp")?,
-            ];
+        let shared = if w.contains(&p("ffn_up_shexp.weight")) {
+            let down = Linear::load(w, i, "ffn_down_shexp")?;
+            let [gate, up] = match w.contains(&p("ffn_gate_shexp.weight")) {
+                true => [Linear::load(w, i, "ffn_gate_shexp")?, Linear::load(w, i, "ffn_up_shexp")?],
+                // The first half of one matrix is the gate.
+                false => {
+                    let half = down.weight.shape()[1];
+                    Linear::split(w, i, "ffn_up_shexp", [("ffn_gate_shexp", half), ("ffn_up_shexp", half)])?
+                }
+            };
+            let ex = [gate, up, down];
             let sgate = if w.contains(&p("ffn_gate_inp_shexp.weight")) {
                 let mut gate = Linear::load(w, i, "ffn_gate_inp_shexp")?;
                 // Old files have it without the axis of 1.
@@ -903,6 +915,8 @@ pub(crate) enum Feed {
 pub(crate) struct Layer {
     pub attn_norm: Option<Norm>,
     pub mixer: Mixer,
+    /// What reads the same as `mixer` and is added to what it gives: see [`Place::Beside`].
+    pub beside: Option<RecurrentLayer>,
     pub attn_post_norm: Option<Norm>,
     pub ffn_norm: Option<Norm>,
     pub feed: Feed,
@@ -945,8 +959,13 @@ impl Layer {
     pub fn load(w: &Reader, i: usize, c: &Config, like: usize) -> Result<Layer> {
         let p = |s: &str| format!("blk.{i}.{s}");
         let linear = |s: &str| Linear::load(w, i, s);
-        let mixer = match (&c.delta, &c.mamba) {
-            (_, Some(shape)) => Mixer::Mamba(MambaLayer::load(w, i, shape)?),
+        let of_recurrent = c.recurrent.as_ref().filter(|r| r.layers[like]);
+        let (recurrent, beside) = match of_recurrent {
+            Some(r) if r.place == Place::Beside => (None, Some(RecurrentLayer::load(w, i, &r.kind)?)),
+            r => (r, None),
+        };
+        let mixer = match (&c.delta, recurrent) {
+            (_, Some(r)) => Mixer::Recurrent(RecurrentLayer::load(w, i, &r.kind)?),
             (Some((shape, linear)), None) if linear[like] => {
                 Mixer::Delta(DeltaNet::load(w, i, shape)?)
             }
@@ -985,10 +1004,11 @@ impl Layer {
         let norm = |s: &str| Norm::load(w, &p(s), c, &device).map(Some);
         let find = |s: &str| Norm::find(w, &p(s), c);
         let attn_norm = if c.norm_before { norm("attn_norm")? } else { None };
-        if matches!(mixer, Mixer::Mamba(_)) {
+        if recurrent.is_some_and(|r| r.place == Place::Alone) {
             return Ok(Layer {
                 attn_norm,
                 mixer,
+                beside,
                 attn_post_norm: None,
                 ffn_norm: None,
                 feed: Feed::None,
@@ -1002,7 +1022,8 @@ impl Layer {
             (_, true, true) => norm("post_attention_norm")?,
             (_, true, false) => norm("ffn_norm")?,
         };
-        let feed = if let Some(moe) = c.moe {
+        // Jamba has experts only in some layers. In the others a file without them has no `ffn_down` either.
+        let feed = if let Some(moe) = c.moe.filter(|_| w.contains(&p("ffn_gate_inp.weight"))) {
             Feed::Moe(Box::new(MoeLayer::load(w, i, moe)?))
         } else {
             let down = linear("ffn_down")?;
@@ -1022,6 +1043,7 @@ impl Layer {
         Ok(Layer {
             attn_norm,
             mixer,
+            beside,
             attn_post_norm: after,
             ffn_norm: before,
             feed,
@@ -1062,8 +1084,9 @@ impl Layer {
         match &mut all.mixer {
             Mixer::Attention(a) => [&mut a.q_norm, &mut a.k_norm].into_iter().flatten().for_each(there),
             Mixer::Delta(d) => d.tensors().for_each(there),
-            Mixer::Mamba(m) => m.tensors().for_each(there),
+            Mixer::Recurrent(m) => m.tensors().into_iter().for_each(there),
         }
+        all.beside.iter_mut().flat_map(|m| m.tensors()).for_each(there);
         let norms = [&mut all.attn_norm, &mut all.attn_post_norm, &mut all.ffn_norm, &mut all.ffn_post_norm];
         norms.into_iter().flatten().for_each(|n| *n = n.to_device(device));
         all
@@ -1072,8 +1095,9 @@ impl Layer {
         let mut all = match &self.mixer {
             Mixer::Attention(a) => vec![&a.q, &a.k, &a.v, &a.out],
             Mixer::Delta(d) => vec![&d.qkv, &d.gate, &d.alpha, &d.beta, &d.out],
-            Mixer::Mamba(m) => vec![&m.in_proj, &m.x_proj, &m.dt_proj, &m.out_proj],
+            Mixer::Recurrent(m) => m.linears(),
         };
+        all.extend(self.beside.iter().flat_map(|m| m.linears()));
         match &self.feed {
             Feed::Dense { gate, up, down } => all.extend(gate.iter().chain([up, down])),
             Feed::Moe(m) => {
@@ -1098,10 +1122,9 @@ impl Layer {
             Mixer::Delta(d) => {
                 vec![&mut d.qkv, &mut d.gate, &mut d.alpha, &mut d.beta, &mut d.out]
             }
-            Mixer::Mamba(m) => {
-                vec![&mut m.in_proj, &mut m.x_proj, &mut m.dt_proj, &mut m.out_proj]
-            }
+            Mixer::Recurrent(m) => m.linears_mut(),
         };
+        all.extend(self.beside.iter_mut().flat_map(|m| m.linears_mut()));
         match &mut self.feed {
             Feed::Dense { gate, up, down } => all.extend(gate.iter_mut().chain([up, down])),
             Feed::Moe(m) => {
@@ -1440,6 +1463,18 @@ struct Own<'a> {
 }
 
 impl<'a> Shares<'a> {
+    /// What `layer` gives for the rows of each sequence, whose states change.
+    fn recurrent(&mut self, layer: &RecurrentLayer, h: &Tensor) -> Tensor {
+        assert!(self.pool.is_none(), "a pool has no state for these layers");
+        let mut at = 0;
+        let each = self.own.iter_mut().map(|own| {
+            let state = own.mamba.as_mut().expect("it has a state");
+            at += own.rows;
+            layer.forward(&h.narrow(0, at - own.rows, own.rows), state)
+        });
+        joined(each.collect(), 0)
+    }
+
     pub fn one(
         rows: usize,
         cache: &'a mut KvCache,
@@ -1575,12 +1610,12 @@ impl Config {
             None => normed(&x, norm),
         };
         let h = normed(x, &layer.attn_norm);
-        let a = match (&layer.mixer, &self.delta, &self.mamba) {
-            (Mixer::Attention(a), _, _) => {
+        let a = match (&layer.mixer, &self.delta) {
+            (Mixer::Attention(a), _) => {
                 let seen = self.heads(a, layer.window, &h, places, shares);
                 (!wanted.is_empty()).then(|| a.out.forward(&pick(&seen)))
             }
-            (Mixer::Delta(d), Some((shape, _)), _) => {
+            (Mixer::Delta(d), Some((shape, _))) => {
                 assert!(shares.pool.is_none(), "a pool has no state for linear attention");
                 let mut at = 0;
                 let each = shares.own.iter_mut().map(|own| {
@@ -1591,19 +1626,21 @@ impl Config {
                 let y = joined(each.collect(), 0);
                 (!wanted.is_empty()).then(|| pick(&y))
             }
-            (Mixer::Mamba(m), _, Some(shape)) => {
-                assert!(shares.pool.is_none(), "a pool has no state for Mamba");
-                let mut at = 0;
-                let each = shares.own.iter_mut().map(|own| {
-                    let state = own.mamba.as_mut().expect("Mamba layer has a state");
-                    at += own.rows;
-                    m.forward(&h.narrow(0, at - own.rows, own.rows), shape, state)
-                });
-                let y = joined(each.collect(), 0);
+            (Mixer::Recurrent(m), _) => {
+                let y = shares.recurrent(m, &h);
+                if m.is_whole() {
+                    return (!wanted.is_empty()).then(|| pick(&y));
+                }
                 (!wanted.is_empty()).then(|| pick(&y))
             }
             _ => unreachable!("mixer matches config"),
-        }?;
+        };
+        // Also if nobody reads its rows, for its state.
+        let beside = layer.beside.as_ref().map(|m| shares.recurrent(m, &h));
+        let a = match beside {
+            Some(y) => &a? + &pick(&y),
+            None => a?,
+        };
         let before = pick(x);
         let x = &before + &after(a, &layer.attn_post_norm);
         if matches!(layer.feed, Feed::None) {
@@ -2030,7 +2067,7 @@ impl Model {
         let normed = |l: &Layer| matches!(&l.mixer, Mixer::Attention(a) if a.k_norm.is_some());
         self.looped.is_none()
             && self.config.dynamic.is_none()
-            && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Attention(_)))
+            && self.layers.iter().all(|l| matches!(l.mixer, Mixer::Attention(_)) && l.beside.is_none())
             && !(self.config.rotate_first && self.layers.iter().any(normed))
     }
 
@@ -2080,10 +2117,9 @@ impl Model {
                 .iter()
                 .flat_map(|(_, on)| on.iter().map(|_| DeltaState::default()))
                 .collect(),
-            mambas: if self.config.mamba.is_some() {
-                vec![MambaState::default(); self.layers.len()]
-            } else {
-                Vec::new()
+            mambas: match &self.config.recurrent {
+                Some(r) => vec![MambaState::default(); r.layers.len()],
+                None => Vec::new(),
             },
             points: Vec::new(),
             pos: 0,
@@ -2436,8 +2472,8 @@ mod tests {
         // Of sums of up to 256 products in F32, a few of them one after another.
         let sums = if device == Device::cpu() { 0.0f32 } else { 2e-5 };
         let names = [
-            "llama", "qwen2", "qwen3", "gemma2", "gemma3", "mistral3", "qwen2moe", "qwen3moe", "mixtral", "qwen35", "mamba", "olmo",
-            "olmo2", "phi3", "gptneox",
+            "llama", "qwen2", "qwen3", "gemma2", "gemma3", "mistral3", "qwen2moe", "qwen3moe", "mixtral", "qwen35", "mamba", "mamba2",
+            "rwkv7", "granitehybrid", "granitehybrid-experts", "falcon-h1", "jamba", "olmo", "olmo2", "phi3", "gptneox",
         ];
         // All the layers on the CPU, and the first or the last one on the device.
         for (name, there) in names.iter().flat_map(|name| [None, Some(0), Some(usize::MAX)].map(|there| (name, there))) {

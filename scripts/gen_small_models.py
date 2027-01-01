@@ -54,6 +54,23 @@ MAMBA = dict(
     intermediate_size=96, time_step_rank=4, use_bias=False, use_conv_bias=True, layer_norm_epsilon=1e-5,
     tie_word_embeddings=True, eos_token_id=300,
 )
+MAMBA2 = dict(
+    vocab_size=VOCABULARY, hidden_size=48, state_size=8, num_hidden_layers=2, conv_kernel=4, expand=2, num_heads=6,
+    head_dim=16, n_groups=2, layer_norm_epsilon=1e-5, eos_token_id=300, bos_token_id=301, pad_token_id=302,
+)
+# Of the kinds that the published ones have: mostly without attention, and without positions in it.
+HYBRID = dict(
+    layer_types=["mamba", "attention", "mamba"], num_hidden_layers=3, mamba_n_heads=6, mamba_d_state=8, mamba_d_conv=4,
+    mamba_expand=2, mamba_n_groups=1, embedding_multiplier=3.0, residual_multiplier=0.4, attention_multiplier=0.2,
+    logits_scaling=2.5, position_embedding_type="nope", shared_intermediate_size=40,
+)
+# Mamba 2 is as wide as it wants.
+FALCON_H1 = dict(
+    mamba_d_ssm=48, mamba_n_heads=6, mamba_d_head=8, mamba_d_state=8, mamba_n_groups=2, mamba_norm_before_gate=False,
+    head_dim=12, mamba_rms_norm=False, embedding_multiplier=2.5, lm_head_multiplier=0.5, key_multiplier=0.7,
+    attention_in_multiplier=1.5, attention_out_multiplier=0.6, ssm_in_multiplier=1.25, ssm_out_multiplier=0.8,
+    mlp_multipliers=[0.9, 0.6], ssm_multipliers=[0.35, 0.5, 0.7, 1.4, 1.1],
+)
 # As those published: only Qwen3-MoE scales the weights of the chosen experts to add up to 1.
 QWEN_MOE = dict(
     vocab_size=VOCABULARY, hidden_size=48, intermediate_size=64, moe_intermediate_size=32, num_hidden_layers=2,
@@ -91,8 +108,21 @@ MODELS = {
     "hunyuan": (t.HunYuanDenseV1ForCausalLM, lambda: t.HunYuanDenseV1Config(**HUNYUAN)),
     "mixtral": (t.MixtralForCausalLM, lambda: t.MixtralConfig(**MIXTRAL)),
     "mamba": (t.MambaForCausalLM, lambda: t.MambaConfig(**MAMBA)),
+    "mamba2": (t.Mamba2ForCausalLM, lambda: t.Mamba2Config(**MAMBA2)),
     "granite": (t.GraniteForCausalLM, lambda: t.GraniteConfig(**usual(
         embedding_multiplier=3.0, residual_multiplier=0.4, attention_multiplier=0.2, logits_scaling=2.5))),
+    "granitehybrid": (t.GraniteMoeHybridForCausalLM, lambda: t.GraniteMoeHybridConfig(**usual(
+        **{**HYBRID, "shared_intermediate_size": 64}, num_local_experts=0, num_experts_per_tok=0))),
+    "granitehybrid-experts": (t.GraniteMoeHybridForCausalLM, lambda: t.GraniteMoeHybridConfig(**usual(
+        **HYBRID, num_local_experts=4, num_experts_per_tok=2))),
+    "falcon-h1": (t.FalconH1ForCausalLM, lambda: t.FalconH1Config(**usual(**FALCON_H1))),
+    # With the norm, and the table of embeddings again at the end, which then has two factors.
+    "falcon-h1-tied": (t.FalconH1ForCausalLM, lambda: t.FalconH1Config(**{
+        **usual(**FALCON_H1), "mamba_rms_norm": True, "tie_word_embeddings": True, "key_multiplier": 1.0})),
+    # Layers 1 and 3 have experts, and layer 2 attention.
+    "jamba": (t.JambaForCausalLM, lambda: t.JambaConfig(**usual(
+        num_hidden_layers=4, num_experts=4, num_experts_per_tok=2, attn_layer_period=4, attn_layer_offset=2,
+        mamba_d_state=8, mamba_d_conv=4, mamba_expand=2, mamba_dt_rank=3))),
     # With a layer that does not rotate.
     "smollm3": (t.SmolLM3ForCausalLM, lambda: t.SmolLM3Config(**usual(num_hidden_layers=5))),
     "ernie4_5": (t.Ernie4_5ForCausalLM, lambda: t.Ernie4_5Config(**usual(head_dim=16, use_bias=True))),
@@ -174,7 +204,7 @@ def fill(name, key, p):
     elif "norm" in key:
         zero = name.startswith(("gemma", "nemotron")) or name == "qwen35" and "linear_attn.norm" not in key
         p.copy_((0.0 if zero else 1.0) + (0.3 if first else 0.2) * torch.randn_like(p))
-    elif "gate" in key and name == "mixtral" or key.endswith("mlp.gate.weight"):
+    elif "gate" in key and name == "mixtral" or key.endswith(("mlp.gate.weight", "router.weight")):
         # Well-separated router weights so top-k never ties between f32 and f64.
         p.normal_(0.0, 0.8)
     else:
@@ -238,8 +268,14 @@ def write(name, out):
     target = out / f"small-{name}"
     target.mkdir(parents=True, exist_ok=True)
     written = config.to_dict()
-    if name in ("qwen2moe", "qwen3moe"):
+    if name in ("qwen2moe", "qwen3moe", "jamba"):
         tensors = by_expert(tensors)
+    if name == "granitehybrid-experts":
+        # Those published are older than transformers 5, which writes the other one.
+        for new, old in [("experts.gate_up_proj", "input_linear.weight"), ("experts.down_proj", "output_linear.weight"),
+                         ("router.weight", "router.layer.weight")]:
+            tensors = {k.replace(f"block_sparse_moe.{new}", f"block_sparse_moe.{old}"): v for k, v in tensors.items()}
+        written["layer_types"] = HYBRID["layer_types"]
     if name in OUTER:
         tensors = {k.replace("model.", "model.language_model.", 1): v for k, v in tensors.items()}
         tensors["model.visual.patch_embed.proj.weight"] = torch.zeros(2, 2)

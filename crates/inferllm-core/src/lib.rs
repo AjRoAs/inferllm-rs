@@ -13,6 +13,7 @@ mod jinja;
 mod mamba;
 pub mod model;
 pub mod quantize;
+mod rwkv;
 pub mod sample;
 pub mod source;
 pub mod stream;

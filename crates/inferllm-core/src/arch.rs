@@ -10,15 +10,19 @@ mod dory2;
 mod ernie4_5;
 mod exaone4;
 mod external;
+mod falcon_h1;
 mod gemma;
 mod gemma2;
 mod gemma3;
 mod glm4;
 mod gptneox;
 mod granite;
+mod granitehybrid;
+mod jamba;
 mod hunyuan_dense;
 mod llama;
 mod mamba;
+mod mamba2;
 mod mistral3;
 mod nemotron;
 mod olmo;
@@ -30,6 +34,7 @@ mod qwen2moe;
 mod qwen3;
 mod qwen35;
 mod qwen3moe;
+mod rwkv7;
 mod seed_oss;
 mod smollm3;
 mod stablelm;
@@ -46,7 +51,7 @@ use forja::io::gguf::Value;
 use forja::{DType, Error, Result, Tensor};
 use serde_json::Value as Json;
 
-static ALL: [&Arch; 30] = [
+static ALL: [&Arch; 35] = [
     &llama::ARCH,
     &mistral3::ARCH,
     &qwen2::ARCH,
@@ -59,6 +64,11 @@ static ALL: [&Arch; 30] = [
     &gemma3::ARCH,
     &hunyuan_dense::ARCH,
     &mamba::ARCH,
+    &mamba2::ARCH,
+    &rwkv7::ARCH,
+    &granitehybrid::ARCH,
+    &falcon_h1::ARCH,
+    &jamba::ARCH,
     &dory2::ARCH,
     &granite::ARCH,
     &smollm3::ARCH,
@@ -130,8 +140,8 @@ pub(crate) struct Arch {
     pub outside: Names,
     /// What GGUF adds to the weights of the norms.
     pub norm_offset: f32,
-    /// What else GGUF stores in another way.
-    pub remap: fn(Remap) -> Result<Remap>,
+    /// What else GGUF stores in another way, with `config.json`.
+    pub remap: fn(Remap, &Json) -> Result<Remap>,
     /// What a file of `--arch` changes of all this.
     pub plan: Option<&'static Plan>,
 }
@@ -161,7 +171,7 @@ impl Arch {
         alone: &[],
         outside: &[("model.embed_tokens", "token_embd"), ("model.norm", "output_norm"), ("lm_head", "output")],
         norm_offset: 0.0,
-        remap: Ok,
+        remap: |remap, _| Ok(remap),
         plan: None,
     };
 }
@@ -293,7 +303,7 @@ pub(crate) fn whole(t: Tensor) -> Tensor {
 }
 
 /// What GGUF changes in the layers with a state: the decay as it is used, and a convolution without its axis of 1.
-fn with_states(remap: Remap) -> Result<Remap> {
+fn with_states(remap: Remap, _: &Json) -> Result<Remap> {
     remap.map("\\.ssm_a$", |t| whole(t).exp().neg())?.map("\\.ssm_conv1d\\.weight$", |t| {
         let shape = [t.shape()[0], t.len() / t.shape()[0].max(1)];
         t.reshape(&shape)
