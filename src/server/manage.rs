@@ -8,7 +8,7 @@
 //! `curl` downloads, because this program has no TLS.
 
 use super::*;
-use crate::batch::{can_draft, directory, fingerprint};
+use crate::batch::{can_draft, directory, fingerprint, goes_back};
 use crate::model::Config;
 use crate::source::{Lora, Metadata};
 use forja::Setup;
@@ -80,7 +80,7 @@ pub(super) struct Face {
     pub context: usize,
     /// Whether it goes back only to some positions: see [`Text::mark`].
     pub linear: bool,
-    /// Whether a small model guesses for it.
+    /// Whether a small model, or what was written before, guesses for it.
     pub drafts: bool,
     /// The device and the types.
     pub about: String,
@@ -188,6 +188,9 @@ impl Options {
                     None => None,
                 };
                 let model = source.place(&setup, room, self.cache)?.load()?;
+                if self.ngram.is_some() {
+                    goes_back(&model)?;
+                }
                 if let Some((tokens, small)) = &small {
                     can_draft((&model, &tokenizer), (small, tokens))?;
                 }
@@ -214,7 +217,7 @@ impl Options {
             longest: tokenizer.longest(),
             context,
             linear: !model.session(None).can_rewind(),
-            drafts: draft.is_some(),
+            drafts: draft.is_some() || self.ngram.is_some(),
             about: setup.describe(),
             wish: wish.clone(),
             strengths: Mutex::new(wish.loras.iter().map(|l| l.strength).collect()),

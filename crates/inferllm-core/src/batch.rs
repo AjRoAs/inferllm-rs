@@ -15,7 +15,7 @@ mod draft;
 mod pace;
 
 pub use disk::{directory, fingerprint};
-pub use draft::can_draft;
+pub use draft::{can_draft, goes_back};
 
 use crate::grammar::{Grammar, GrammarState};
 use crate::model::{BATCH, Next, Part, Piece};
@@ -97,7 +97,7 @@ pub struct Pass {
     pub busy: usize,
     /// Tokens of the longest of them.
     pub longest: usize,
-    /// Tokens that the draft model guessed, and how many were right.
+    /// Tokens that were guessed, and how many were right.
     pub drafted: usize,
     pub accepted: usize,
 }
@@ -297,6 +297,8 @@ pub struct Batch<'a> {
     disk: Option<Disk>,
     /// See [`Batch::draft`].
     drafter: Option<Drafter<'a>>,
+    /// See [`Batch::repeat`]. 0 is not.
+    repeat: usize,
     pace: Pace,
     cache: Option<DType>,
     context: usize,
@@ -331,6 +333,7 @@ impl<'a> Batch<'a> {
             shelf: 0,
             disk: None,
             drafter: None,
+            repeat: 0,
             pace: Pace::default(),
             cache,
             context: context.min(model.config.context),
@@ -394,9 +397,19 @@ impl<'a> Batch<'a> {
     ///
     /// How many of them, or none, is what has given the most tokens per second so far.
     pub fn draft(mut self, model: &'a Model, most: usize, least: f32) -> Batch<'a> {
-        assert!(!self.linear() && model.session(None).can_rewind(), "a state that does not go back");
+        assert!(self.repeat == 0 && !self.linear() && model.session(None).can_rewind(), "a state that does not go back");
         self.drafter = Some(Drafter::new(model, self.slots.len(), self.cache, least));
         self.pace.most = most;
+        self
+    }
+
+    /// Guesses that after the last `n` tokens of a text comes what came after them the last time that they were in it, up
+    /// to `most` tokens: for texts that copy their prompt or themselves. In place of a small model, and as many as there.
+    ///
+    /// The model has to be one that [`goes_back`].
+    pub fn repeat(mut self, n: usize, most: usize) -> Batch<'a> {
+        assert!(n > 0 && self.drafter.is_none() && !self.linear(), "a state that does not go back, or two that guess");
+        (self.repeat, self.pace.most) = (n, most);
         self
     }
 
@@ -791,9 +804,16 @@ impl<'a> Batch<'a> {
         let mut takes = vec![0; self.slots.len()];
         // How many tokens each text that writes can have guessed. The one that comes after all of them is not a guess.
         let guesser = self.drafter.as_ref().is_some_and(|d| !d.paused);
-        let rooms: Vec<usize> = self.slots.iter().filter(|s| s.writes()).filter_map(|s| s.job.as_ref())
-            .map(|job| if guesser { job.limit - job.tokens.len() - 1 } else { 0 })
-            .collect();
+        let mut again = vec![Vec::new(); self.slots.len()];
+        let mut rooms = Vec::new();
+        for (slot, again) in self.slots.iter().zip(&mut again).filter(|x| x.0.writes()) {
+            let Some(job) = &slot.job else { continue };
+            let room = (job.limit - job.tokens.len() - 1).min(self.pace.most);
+            if self.repeat > 0 {
+                *again = draft::repeated(&job.tokens, self.repeat, room);
+            }
+            rooms.push(if guesser { room } else { again.len() });
+        }
         let most = self.pace.next(&rooms);
         let follows = guesser && self.pace.follows();
         let mut guesses = Vec::new();
@@ -807,6 +827,8 @@ impl<'a> Batch<'a> {
                     room -= most;
                 }
             }
+            again[i].truncate(most.min(room.saturating_sub(1)));
+            room -= again[i].len();
             takes[i] = slot.left().min(room);
             if let (Cache::Own(session), Some(job)) = (&slot.cache, &slot.job) {
                 let stop = session.stop(job.mark(slot.seen.len() + 1), job.tokens.len());
@@ -831,9 +853,9 @@ impl<'a> Batch<'a> {
             let mut guessed = self.guess(&guesses);
             // For the small model one that it gave up is a wrong one too: it took its time.
             let tried: Vec<usize> = (0..takes.len())
-                .map(|i| guessed[i].as_ref().and_then(|_| guesses.iter().find(|g| g.0 == i)).map_or(0, |g| g.1))
+                .map(|i| guessed[i].as_ref().and_then(|_| guesses.iter().find(|g| g.0 == i)).map_or(again[i].len(), |g| g.1))
                 .collect();
-            let guessed: Vec<Vec<u32>> = guessed.iter_mut().map(|g| g.take().unwrap_or_default()).collect();
+            let guessed: Vec<Vec<u32>> = guessed.iter_mut().zip(again).map(|(g, again)| g.take().unwrap_or(again)).collect();
             let start = Instant::now();
             let (ready, logits) = self.run(&takes, &guessed);
             (guessed, tried, start.elapsed().as_secs_f64(), ready, logits)

@@ -1189,6 +1189,33 @@ fn completions_of_llama() {
     }
 }
 
+/// What a text repeats is guessed, and it comes out the same. A model that cannot go back is not loaded with that.
+#[test]
+fn guesses_without_a_model() {
+    let (_, want) = start("no-guesses", 1, None);
+    let (address, where_) = channel();
+    std::thread::spawn(move || {
+        let options = Options { setup: device(), parallel: 2, context: Some(512), ngram: Some((1, 8)), ..Options::default() };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/small-qwen35");
+        let why = options.load(&Wish { path, ..Wish::default() }).err().unwrap().to_string();
+        assert!(why.contains("n-grams"), "{why}");
+        let dir = Dir::new("guesses");
+        write(&dir, 2);
+        let first = options.load(&Wish { path: dir.0.clone(), ..Wish::default() }).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        address.send(listener.local_addr().unwrap()).unwrap();
+        serve(&listener, &options, Some(first)).unwrap();
+    });
+    let address = where_.recv().unwrap();
+    for prompt in ["hello", "hello hello hello", "one two one two one"] {
+        let body = json!({"prompt": prompt, "max_tokens": 60, "temperature": 0});
+        assert_eq!(post(address, "/v1/completions", body).json()["choices"][0]["text"], want(prompt, 60), "{prompt}");
+    }
+    let text = send(address, &request("GET", "/metrics", "", "")).body;
+    let drafted = text.lines().find_map(|l| l.strip_prefix("llamacpp:spec_decode_num_draft_tokens_total "));
+    assert!(drafted.unwrap().parse::<f64>().unwrap() > 0.0, "{text}");
+}
+
 /// The adapters of the server, with their strengths or with others for a text or for all.
 #[test]
 fn adapters() {

@@ -1,15 +1,23 @@
-//! With a draft model, right or wrong, the texts are those without it.
+//! With a draft model, or the last time that the same was written, right or wrong, the texts are those without it.
 
 mod small;
 
 use forja::io;
 use forja::{Device, Rng, Tensor};
-use inferllm_rs::batch::{Batch, Event, Request, can_draft};
+use inferllm_rs::batch::{Batch, Event, Request, can_draft, goes_back};
 use inferllm_rs::grammar::Grammar;
 use inferllm_rs::{Sampler, Source};
 use serde_json::json;
 use small::{Dir, setup, write};
 use std::collections::BTreeMap;
+
+/// What guesses, how many tokens at most, and whether always as many as it can.
+#[derive(Clone, Copy)]
+enum Guess<'a> {
+    Small(&'a inferllm_rs::Model, f32),
+    /// Tokens to look for.
+    Repeat(usize),
+}
 
 /// Writes a smaller 1-layer random draft model with the exact same vocabulary as `small::write`.
 fn write_draft(dir: &Dir, seed: u64) {
@@ -98,10 +106,13 @@ fn a_batch_with_a_draft_writes_the_same() {
         }
         s
     };
-    let run = |small: Option<(&inferllm_rs::Model, usize, f32, bool)>, plain: bool| {
+    let run = |with: Option<(Guess, usize, bool)>, plain: bool| {
         let mut batch = Batch::new(&target, &tokenizer, 3, 1300, None);
-        if let Some((small, most, least, always)) = small {
-            batch = batch.draft(small, most, least);
+        if let Some((guess, most, always)) = with {
+            batch = match guess {
+                Guess::Small(small, least) => batch.draft(small, most, least),
+                Guess::Repeat(n) => batch.repeat(n, most),
+            };
             if always {
                 batch = batch.guess_always();
             }
@@ -141,20 +152,27 @@ fn a_batch_with_a_draft_writes_the_same() {
     let first = want.clone();
     assert!(want.values().map(|t| t.0.len()).sum::<usize>() > 250, "short texts");
     for (small, most, least) in [(&target, 4, 0.0), (&target, 1, 0.0), (&target, 9, 0.3), (&draft, 3, 0.0), (&draft, 6, 0.02)] {
-        let (got, steps, drafted, accepted) = run(Some((small, most, least, true)), false);
+        let (got, steps, drafted, accepted) = run(Some((Guess::Small(small, least), most, true)), false);
         println!("{most} {least}: {steps} steps for {alone}, {accepted} of {drafted}");
         assert!(got == want, "{most} {least}");
         assert!(drafted > 0 && accepted <= drafted);
         assert!(small as *const _ != &target || steps < alone, "{steps} steps for {alone}");
     }
+    for (n, most) in [(1, 1), (1, 7), (2, 48), (3, 600)] {
+        let (got, steps, drafted, accepted) = run(Some((Guess::Repeat(n), most, true)), false);
+        println!("the last {n}, {most}: {steps} steps for {alone}, {accepted} of {drafted}");
+        assert!(got == want, "{n} {most}");
+        assert!(accepted > 0 && accepted < drafted);
+    }
     // The model itself always guesses its most likely token, in as few steps as that takes.
     let (want, alone, ..) = run(None, true);
-    let (got, steps, drafted, accepted) = run(Some((&target, 4, 0.0, true)), true);
+    let (got, steps, drafted, accepted) = run(Some((Guess::Small(&target, 0.0), 4, true)), true);
     println!("{steps} steps for {alone}, {accepted} of {drafted}");
     assert!(got == want && accepted == drafted && 3 * steps < 2 * alone, "{steps} steps for {alone}, {accepted} of {drafted}");
     // With as many guesses as the clock says, which are others each time.
-    for (small, plain, want) in [(&target, true, &want), (&target, false, &first), (&draft, false, &first)] {
-        let (got, steps, drafted, accepted) = run(Some((small, 9, 0.0, false)), plain);
+    let (right, wrong) = (Guess::Small(&target, 0.0), Guess::Small(&draft, 0.0));
+    for (guess, plain, want) in [(right, true, &want), (right, false, &first), (wrong, false, &first), (Guess::Repeat(1), true, &want)] {
+        let (got, steps, drafted, accepted) = run(Some((guess, 9, false)), plain);
         println!("{steps} steps for {alone}, {accepted} of {drafted}");
         assert!(&got == want && drafted > 0);
     }
@@ -163,12 +181,13 @@ fn a_batch_with_a_draft_writes_the_same() {
     let (mamba, other) = (source.load().unwrap(), source.tokenizer().unwrap());
     assert!(can_draft((&target, &tokenizer), (&mamba, &tokenizer)).is_err());
     assert!(can_draft((&mamba, &other), (&mamba, &other)).is_err());
+    assert!(goes_back(&target).is_ok() && goes_back(&mamba).is_err());
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/small-qwen3moe");
     let other = Source::open(dir, &setup()).unwrap().tokenizer().unwrap();
     assert!(can_draft((&target, &tokenizer), (&draft, &other)).is_err());
 }
 
-/// `generate --draft` writes what `generate` writes, with everything that chooses the tokens.
+/// `generate --draft` and `--spec-type ngram-simple` write what `generate` writes, with everything that chooses the tokens.
 #[test]
 fn the_command_writes_the_same_with_a_draft() {
     let (target, small) = (Dir::new("command-target"), Dir::new("command-draft"));
@@ -197,9 +216,10 @@ fn the_command_writes_the_same_with_a_draft() {
     ];
     for options in all {
         let want = run(&[options, &["-n", "60"]].concat());
-        for draft in drafts {
-            let got = run(&[options, &["-n", "60", "--draft", draft, "--draft-p-min", "0.01"]].concat());
-            assert!((&got.0, &got.1) == (&want.0, &want.1), "{options:?} with {draft}: {} for {}", got.1, want.1);
+        let repeat = ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-n", "2"];
+        for with in [&["--draft", drafts[0], "--draft-p-min", "0.01"], &["--draft", drafts[1], "--draft-p-min", "0.01"], &repeat] {
+            let got = run(&[options, &["-n", "60"], &with[..]].concat());
+            assert!((&got.0, &got.1) == (&want.0, &want.1), "{options:?} with {with:?}: {} for {}", got.1, want.1);
             assert!(got.2.contains("speculative: "), "{}", got.2);
         }
     }

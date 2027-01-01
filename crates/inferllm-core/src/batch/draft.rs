@@ -1,6 +1,8 @@
 //! The small model that guesses what the texts of a [`Batch`] will say next. The large one reads the guesses with the
 //! token it would read anyway, and draws from its own logits as always: a guess is right if it is what was drawn. So the
 //! texts are the same as without it, with any sampler or grammar, up to what a step of more rows rounds differently.
+//!
+//! [`repeated`] guesses without a model.
 
 use super::*;
 use std::time::Instant;
@@ -45,10 +47,27 @@ pub fn can_draft(target: (&Model, &Tokenizer), draft: (&Model, &Tokenizer)) -> R
     if sizes[0].abs_diff(sizes[1]) > 128 || !(5..sizes[0].min(sizes[1]) as u32).all(|id| same(&id)) {
         return Err(Error::Format("the draft model has other tokens than the model".into()));
     }
-    if ![target.0, draft.0].iter().all(|m| m.session(None).can_rewind()) {
-        return Err(Error::Format("a model with linear attention or Mamba does not go with a draft model, nor is one".into()));
+    [target.0, draft.0].into_iter().try_for_each(goes_back)
+}
+
+/// An error if the state of `model` cannot forget the last tokens, which guesses that are wrong need.
+pub fn goes_back(model: &Model) -> Result<()> {
+    match model.session(None).can_rewind() {
+        true => Ok(()),
+        // shortcut: it could go back to a copy of the state and read again the guesses that were right, which is one more
+        // step for each wrong guess.
+        false => Err(Error::Format(
+            "a model with linear attention or Mamba takes no guesses of its tokens, neither of a draft model nor of n-grams, nor is a draft model".into(),
+        )),
     }
-    Ok(())
+}
+
+/// Up to `most` tokens that come after `tokens` if what came after its last `n` the last time that they were there comes
+/// again, and so on.
+pub(super) fn repeated(tokens: &[u32], n: usize, most: usize) -> Vec<u32> {
+    let Some(start) = tokens.len().checked_sub(n).filter(|&start| start > 0) else { return Vec::new() };
+    let found = tokens[..tokens.len() - 1].windows(n).rposition(|w| *w == tokens[start..]);
+    found.map_or(Vec::new(), |at| tokens[at + n..].iter().copied().cycle().take(most).collect())
 }
 
 impl<'a> Drafter<'a> {
@@ -191,5 +210,23 @@ impl<'a> Drafter<'a> {
         let (id, &top) = row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).expect("a vocabulary");
         let p = if self.least > 0.0 { 1.0 / row.iter().map(|x| (x - top).exp()).sum::<f32>() } else { 1.0 };
         (id as u32, p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::repeated;
+
+    #[test]
+    fn what_came_after_the_last_tokens() {
+        let text = [1, 2, 3, 4, 5, 1, 2, 9, 8, 1, 2];
+        assert_eq!(repeated(&text, 2, 3), [9, 8, 1]);
+        // What it guesses counts as read: after the end comes the guess itself.
+        assert_eq!(repeated(&text, 2, 6), [9, 8, 1, 2, 9, 8]);
+        assert_eq!(repeated(&[7, 7, 7], 2, 4), [7; 4]);
+        assert_eq!(repeated(&[5, 6, 5, 6, 5], 1, 3), [6, 5, 6]);
+        for (text, n, most) in [(&text[..], 3, 3), (&text[..], 2, 0), (&text[..], 11, 3), (&text[..], 40, 3), (&[], 1, 3), (&[1], 1, 3)] {
+            assert!(repeated(text, n, most).is_empty(), "{text:?} {n} {most}");
+        }
     }
 }

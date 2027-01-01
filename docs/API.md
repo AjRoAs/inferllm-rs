@@ -466,6 +466,14 @@ Con `serve -m GRANDE --draft PEQUEÑO`, y lo mismo en `generate` (o `-hfd AUTOR/
 - **Es del modelo de `-m`:** los que se cargan después van sin él.
 - Usa el mismo dispositivo, `--quant` y `--cache` que el grande. Relee la conversación si esta cambia de hueco.
 
+### Adelantar sin otro modelo
+
+Con `--spec-type ngram-simple`, en `serve` y en `generate`, los adelantos salen del propio texto: se buscan sus últimos 12 tokens más atrás, también en el prompt, y se propone lo que vino después la última vez, hasta 48 tokens. Sirve para textos que copian: corregir código, citar o extraer datos. Va apagado si no se pide.
+
+- **El texto es el mismo que sin ello,** y cuántos se adelantan se decide igual que con un modelo borrador. Si no hay nada repetido, no cuesta nada.
+- **Los tamaños** se cambian con `--spec-ngram-simple-size-n` y `--spec-ngram-simple-size-m`. A diferencia de llama.cpp, también se proponen continuaciones más cortas que lo buscado.
+- **No va con `--draft` ni con modelos recurrentes:** son un error al arrancar o al cargar. Vale para todos los modelos que cargue el servidor.
+
 ## Cuando se acaba la memoria del dispositivo
 
 No se para el servidor ni se pierde lo leído. Por este orden:
@@ -489,13 +497,13 @@ En los modelos recurrentes, las peticiones del paso que se cortó vuelven a la �
 | `tokens_predicted_total` | Tokens escritos, sin contar el que acaba el texto |
 | `tokens_predicted_seconds_total` | Tiempo escribiendo, sumado por cada texto: con varios a la vez pasa del que da el reloj |
 | `n_decode_total` | Pasos del modelo |
-| `spec_decode_num_draft_tokens_total`, `spec_decode_num_accepted_tokens_total` | Tokens que adelantó el modelo borrador, y los que valieron |
+| `spec_decode_num_draft_tokens_total`, `spec_decode_num_accepted_tokens_total` | Tokens adelantados, y los que valieron |
 | `n_tokens_max` | Tokens del texto más largo, con su prompt |
 | `prompt_tokens_seconds`, `predicted_tokens_seconds` | Tokens por segundo **desde la petición anterior a `/metrics`**; el segundo, de un solo texto. Con varios que preguntan, usa `rate()` con los totales |
 | `requests_processing`, `requests_deferred` | Textos con hueco, y los que esperan uno |
 | `n_busy_slots_per_decode` | Media de textos en cada paso |
 
-Los tokens adelantados son 0 sin [modelo borrador](#modelo-borrador).
+Los tokens adelantados son 0 sin [modelo borrador](#modelo-borrador) ni `--spec-type ngram-simple`.
 
 ## Diferencias con llama-server
 

@@ -85,6 +85,8 @@ pub struct Options {
     /// Tokens that [`Wish::draft`] guesses at each step at most, and how likely each one has to be.
     pub draft_tokens: usize,
     pub draft_least: f32,
+    /// The sizes of [`Batch::repeat`], for the texts of all the models without a small one.
+    pub ngram: Option<(usize, usize)>,
     /// Tokens of a text, prompt included. Without it, all that the model takes.
     pub context: Option<usize>,
     /// How keys and values are stored.
@@ -608,9 +610,10 @@ impl Host<'_> {
                     }),
                     _ => batch,
                 };
-                match &draft {
-                    Some(draft) => batch.draft(draft, self.options.draft_tokens.max(1), self.options.draft_least),
-                    None => batch,
+                match (&draft, self.options.ngram) {
+                    (Some(draft), _) => batch.draft(draft, self.options.draft_tokens.max(1), self.options.draft_least),
+                    (None, Some((n, most))) => batch.repeat(n, most),
+                    (None, None) => batch,
                 }
             };
             setup.run(|| forja::no_grad(|| run(batch(), &inbox, &face, &self.metrics)));

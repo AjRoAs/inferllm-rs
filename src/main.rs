@@ -61,7 +61,7 @@
 //! `--dtype`, `--quant` and `--imatrix`: see [`forja::Setup`].
 //!
 //! `-hf OWNER/NAME[:QUANTIZATION]` in place of `-m` downloads a GGUF file from Hugging Face the first time, and `-hfd`
-//! in place of `--draft`.
+//! in place of `--draft`. `--spec-type ngram-simple` guesses tokens without one, from what the text already says.
 //!
 //! `--lora FILE,...` and `--lora-scaled FILE:STRENGTH,...` add LoRA adapters: GGUF files for a GGUF model, and
 //! directories of PEFT for one of Hugging Face. `convert` writes the model with them inside.
@@ -75,7 +75,7 @@ use args::{Args, unescape};
 use forja::calibrate::{Gptq, Groups, Order};
 use forja::io::Recipe;
 use forja::{DType, Setup};
-use inferllm_rs::batch::{Batch, Event, Request, can_draft};
+use inferllm_rs::batch::{Batch, Event, Request, can_draft, goes_back};
 use inferllm_rs::quantize::{Method, quantize};
 use inferllm_rs::server::Wish;
 use inferllm_rs::{
@@ -420,6 +420,7 @@ fn serve(
         parallel: args.number::<i64>("--parallel")?.filter(|&n| n != -1).unwrap_or(4).max(1) as usize,
         draft_tokens: args.number("--draft-tokens")?.unwrap_or(4),
         draft_least: args.number("--draft-p-min")?.unwrap_or(0.0),
+        ngram: args.ngram()?,
         // In MiB, and -1 is without limit.
         park: match args.number::<i64>("--cache-ram")? {
             Some(mib) => usize::try_from(mib).map_or(usize::MAX, |mib| mib.saturating_mul(1 << 20)),
@@ -708,6 +709,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         None => flag("--ref").map(|text| tokenizer.encode_raw(&text, false)),
     };
     let after = reference.as_ref().map_or(n, Vec::len);
+    let ngram = args.ngram()?;
     let t0 = Instant::now();
     // First, for the large one to see what memory is left.
     let draft = match flag("--draft") {
@@ -746,6 +748,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some((small, tokens)) = &draft {
         can_draft((&model, &tokenizer), (small, tokens))?;
     }
+    if ngram.is_some() {
+        goes_back(&model)?;
+    }
     let mut session = model.session(cache);
     if command == "margin" {
         let ids_after = reference.ok_or("margin needs --ref TEXT or --ref-ids \"ID ID\", the reference continuation")?;
@@ -780,10 +785,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let t1 = Instant::now();
     // Steps of the large model, and what it did with the guesses.
     let mut stats = None;
-    let out = if let Some((draft, _)) = &draft {
-        let most = args.number("--draft-tokens")?.unwrap_or(4).max(1);
+    let out = if draft.is_some() || ngram.is_some() {
         let mut batch = Batch::new(&model, &tokenizer, 1, ids.len() + n, cache);
-        batch = batch.draft(draft, most, args.number("--draft-p-min")?.unwrap_or(0.0));
+        batch = match (&draft, ngram) {
+            (Some((draft, _)), _) => {
+                let most = args.number("--draft-tokens")?.unwrap_or(4).max(1);
+                batch.draft(draft, most, args.number("--draft-p-min")?.unwrap_or(0.0))
+            }
+            (None, Some((n, most))) => batch.repeat(n, most),
+            (None, None) => batch,
+        };
         if n > 0 {
             let sampler = sampler.clone();
             batch.submit(Request { prompt: ids.clone(), max: n, sampler, ignore_end: false, grammar, strengths: None, mark: None })?;
