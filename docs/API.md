@@ -31,6 +31,7 @@ inferllm-rs serve -m modelo.gguf --device cuda:0 --parallel 4 -c 8192   # http:/
 | `/slots` | GET | Qué hace cada hueco. Con `?fail_on_no_slot=1`, 503 si no queda ninguno libre |
 | `/metrics` | GET | [Métricas](#métricas) para Prometheus, también sin modelo cargado |
 | `/lora-adapters` | GET, POST | Los de `--lora` y `--lora-scaled`, y [cambiar su fuerza](#adaptadores-lora) |
+| `/v1/load_lora_adapter`, `/v1/unload_lora_adapter` | POST | [Cargar y quitar adaptadores en marcha](#cargarlos-en-marcha) |
 | `/health`, `/v1/health` | GET | `{"status": "ok"}`, también sin modelo cargado. Con la página web, lo único que no pide la clave |
 | `/embedding`, `/embeddings`, `/v1/embeddings`, `/rerank`, `/reranking`, `/v1/rerank`, `/v1/reranking`, `/slots/N` | | 501 |
 
@@ -108,7 +109,7 @@ El directorio se lee sin entrar en subcarpetas, salvo las que tienen un `config.
 - **Descargar usa el `curl` del sistema**, solo por HTTPS desde huggingface.co, hasta 4 a la vez. Comprueba el tamaño y que sea un GGUF, no su hash. Mientras baja se llama `AUTOR--MODELO--ARCHIVO.part`. Los repositorios que piden permiso necesitan `HF_TOKEN` al arrancar el servidor, [como `-hf`](CLI.md#modelos-de-hugging-face-por-su-nombre).
 - **Ese token es de todos los que usan el servidor:** quien pueda gestionar los modelos ve y baja lo que tu cuenta puede leer, también tus repositorios privados si sabe su nombre. Dale solo lectura de lo que haga falta. Buscar va sin él, y el servidor nunca lo enseña.
 - **Hugging Face limita las peticiones.** Al pasarse, buscar da 502 con `429` en el mensaje: hay que esperar unos minutos.
-- **Los adaptadores LoRA se buscan, se bajan y se borran, pero no se cargan desde aquí:** da 400. Se usan al arrancar, con `-m MODELO --lora ARCHIVO`, y siguen con ese modelo si se vuelve a cargar. Con `kind: "adapter"`, `supported` es siempre `false`. Un repositorio de adaptador puede traer también el modelo ya mezclado; ese sí se carga, si la arquitectura vale.
+- **Los adaptadores LoRA se buscan, se bajan y se borran, pero no se cargan desde aquí:** da 400. Se usan al arrancar, con `-m MODELO --lora ARCHIVO`, o [en marcha](#cargarlos-en-marcha), y los primeros siguen con ese modelo si se vuelve a cargar. Con `kind: "adapter"`, `supported` es siempre `false`. Un repositorio de adaptador puede traer también el modelo ya mezclado; ese sí se carga, si la arquitectura vale.
 - **`parameters` lo dice Hugging Face** de uno de los archivos del repositorio, y a veces es el de visión: un modelo de 35B puede salir como de 27M, también al filtrar con `max_parameters`.
 - **Gestionar desde otra máquina pide clave.** Si el servidor escucha fuera de `127.0.0.1` y no tiene `--api-key`, estas rutas de POST dan 403.
 
@@ -237,7 +238,25 @@ Se cargan al arrancar, con `--lora` y `--lora-scaled`. Después cada texto puede
 - **En una petición,** `"lora": [{"id": 0, "scale": 0.5}]`, en todas las rutas que generan. El que no se nombra queda apagado. Sin el campo, o con una lista vacía, valen las fuerzas del servidor.
 - **Para todos,** `POST /lora-adapters` con la misma lista. Vale para las peticiones que lleguen después, hasta cargar otra vez el modelo. Aquí una lista vacía los apaga todos. Desde otra máquina pide clave, como [gestionar modelos](#modelos).
 - **Los que no pueden cambiar** dan 400 si se les pide otra fuerza: los que traen tensores enteros (`modules_to_save`), tocan algo que no es una matriz o una que se lee en varias partes, o nombran partes que el modelo de texto no usa (como la visión). Tampoco cambian los de `dory2`.
-- **Coste:** los textos con fuerzas distintas se generan a la vez, pero cada combinación necesita su propia pasada por el modelo. Lo ya leído solo se reutiliza entre textos con las mismas fuerzas.
+- **Coste:** los textos con fuerzas distintas se generan a la vez, en una sola pasada. En los modelos de expertos, cada combinación necesita la suya. Lo ya leído solo se reutiliza entre textos con las mismas fuerzas.
+
+#### Cargarlos en marcha
+
+Con `--lora-dir CARPETA`, como en vLLM:
+
+```sh
+curl http://127.0.0.1:8080/v1/load_lora_adapter -H "Content-Type: application/json" -d '{"lora_name": "sql", "lora_path": "sql-lora"}'
+curl http://127.0.0.1:8080/v1/completions -H "Content-Type: application/json" -d '{"model": "sql", "prompt": "SELECT"}'
+curl http://127.0.0.1:8080/v1/unload_lora_adapter -H "Content-Type: application/json" -d '{"lora_name": "sql"}'
+```
+
+- **`lora_path`** es relativo a la carpeta, o absoluto dentro de ella. Lo que está fuera, también por un enlace, da 400 igual que lo que no existe. Sin `--lora-dir`, 403. Desde otra máquina piden clave, como [gestionar modelos](#modelos).
+- **Con `"model": "sql"`** el texto lleva ese adaptador a fuerza 1, además de los del arranque con las suyas, en todas las rutas que generan. `/v1/models` los lista, con su modelo en `parent`.
+- **Con `--lora-dir`, `model` cuenta:** un nombre que no es de un modelo ni de un adaptador da 404, en vez de responder el modelo solo.
+- **Con varios modelos cargados,** `model` dice al cargar para cuál es. Al descargar un modelo se van sus adaptadores.
+- **Al quitar uno,** los textos que ya lo usan acaban con él. Después, su nombre queda libre.
+- **Dan 400** los que al arrancar serían un error, los que no podrían cambiar de fuerza, y `load_inplace`: quítalo y cárgalo otra vez.
+- **`--cache-disk`** no guarda los textos con adaptadores cargados en marcha.
 
 ## Conversación
 

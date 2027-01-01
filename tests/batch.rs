@@ -9,7 +9,7 @@ use forja::DType;
 use forja::nn::KvPool;
 use inferllm_rs::batch::{Batch, Event, Extra, Request};
 use inferllm_rs::model::{BATCH, Next, Part};
-use inferllm_rs::{Chat, Model, Sampler, Source, Template, Tokenizer, generate};
+use inferllm_rs::{Chat, Lora, Model, Sampler, Source, Template, Tokenizer, generate};
 use texts::{All, Got, alone, finish, greedy, open, open_heads, step, tokens};
 
 /// The logits of sequences of different lengths, together and alone.
@@ -534,6 +534,71 @@ fn each_text_has_its_adapters() {
     for wrong in [vec![1.0], vec![f32::NAN, 1.0]] {
         assert!(batch.submit(Request { strengths: Some(wrong), ..greedy(vec![1], 1) }).is_err());
     }
+}
+
+/// Adapters that come and go while others write. Each text is that of a model loaded with its own, also if it leaves
+/// before the text ends.
+#[test]
+fn adapters_come_and_go() {
+    let dir = small::Dir::new("come-and-go");
+    small::write(&dir, 2);
+    let loras = [
+        small::adapter(&dir, "mlp.down_proj", [64, 128], 0.5),
+        small::adapter(&dir, "self_attn.q_proj", [64, 64], 0.0),
+        // The same matrix as the first, of another model.
+        small::adapter(&dir, "mlp.up_proj", [128, 64], 0.0),
+    ];
+    let open = |loras: &[_]| Source::open_with(&dir.0, &small::setup(), loras, false).unwrap();
+    let with = |strengths: [f32; 3]| {
+        let each = loras.iter().zip(strengths).map(|(l, strength)| Lora { strength, ..l.clone() });
+        open(&each.collect::<Vec<_>>()).load().unwrap()
+    };
+    let source = open(&loras[..1]);
+    let (model, tokenizer, naming) = (source.load().unwrap(), source.tokenizer().unwrap(), source.naming().unwrap());
+    let mut batch = Batch::new(&model, &tokenizer, 6, 4096, None);
+    let (mut all, mut wanted) = (All::new(), Vec::new());
+    let prompt = tokens(90, 8);
+    let mut submit = |batch: &mut Batch, strengths: [f32; 3], given: Vec<f32>, len: usize| {
+        let id = batch.submit(Request { strengths: Some(given), ..greedy(prompt.clone(), len) }).unwrap();
+        wanted.push((id, strengths, len));
+    };
+    submit(&mut batch, [0.5, 0.0, 0.0], vec![0.5], 40);
+    step(&mut batch, &mut all);
+    assert_eq!(batch.load_adapter(&naming.open(&loras[1].path).unwrap()).unwrap(), 1);
+    submit(&mut batch, [0.5, 1.0, 0.0], vec![0.5, 1.0], 40);
+    step(&mut batch, &mut all);
+    assert_eq!(batch.load_adapter(&naming.open(&loras[2].path).unwrap()).unwrap(), 2);
+    submit(&mut batch, [0.5, 0.0, 1.0], vec![0.5, 0.0, 1.0], 30);
+    submit(&mut batch, [0.0, -0.5, 2.0], vec![0.0, -0.5, 2.0], 30);
+    submit(&mut batch, [0.5, 0.0, 0.0], vec![0.5, 0.0, 0.0], 25);
+    (0..4).for_each(|_| step(&mut batch, &mut all));
+    // Two texts have it.
+    batch.unload_adapter(1).unwrap();
+    submit(&mut batch, [0.5, 0.0, 1.0], vec![0.5, 0.0, 1.0], 20);
+    finish(&mut batch, &mut all);
+    let mut different = std::collections::BTreeSet::new();
+    for (id, strengths, len) in &wanted {
+        let want = alone(&with(*strengths), &tokenizer, &prompt, *len, Sampler::greedy());
+        assert_eq!(all[id].tokens, want, "{strengths:?}");
+        different.insert(want[..15.min(want.len())].to_vec());
+    }
+    assert_eq!(different.len(), 4, "the adapters change nothing");
+    // What was read is of use to those with the same, and an adapter that came later changes nothing for the others.
+    assert_eq!((all[&wanted[4].0].cached, all[&wanted[5].0].cached), (89, 89));
+
+    for wrong in [0, 1, 3] {
+        assert!(batch.submit(Request { strengths: Some(vec![0.5, 1.0]), ..greedy(vec![1], 1) }).is_err());
+        assert!(batch.unload_adapter(wrong).is_err(), "{wrong}");
+    }
+    // Of other sizes, and of another format.
+    let wide = small::adapter(&dir, "self_attn.q_proj", [64, 32], 1.0);
+    assert!(batch.load_adapter(&naming.open(&wide.path).unwrap()).is_err());
+    let other = small::adapter(&dir, "self_attn.other", [64, 64], 1.0);
+    assert!(naming.open(&other.path).and_then(|a| batch.load_adapter(&a)).is_err());
+    assert!(naming.open(&dir.0).is_err());
+    let id = batch.submit(Request { strengths: Some(vec![0.5, 0.0, 1.0]), ..greedy(prompt.clone(), 20) }).unwrap();
+    finish(&mut batch, &mut all);
+    assert_eq!(all[&id].tokens, all[&wanted[5].0].tokens);
 }
 
 /// Pieces of a cache in blocks go to other positions, and a head that does not fill words is refused before anything.

@@ -123,6 +123,7 @@ const OPTIONS: &[Opt] = &[
     with(&["--api-key-file"], &["serve"]),
     with(&["--alias", "-a"], &["serve"]),
     with(&["--models-dir"], &["serve"]),
+    with(&["--lora-dir"], &["serve"]),
     with(&["--models-max"], &["serve"]),
     flag(&["--models-autoload"], &["serve"]),
     flag(&["--no-webui"], &["serve"]),

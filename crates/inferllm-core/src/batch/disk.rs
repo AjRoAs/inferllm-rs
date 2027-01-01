@@ -211,6 +211,9 @@ pub(super) struct Disk {
     reading: Option<(Entry, JoinHandle<Result<Session>>)>,
     /// After a failure to write.
     broken: bool,
+    /// How many adapters the model was loaded with. The texts with others are not written: after the server starts again
+    /// their places can be of different ones.
+    pub adapters: usize,
 }
 
 impl Disk {
@@ -232,13 +235,13 @@ impl Disk {
                 }
             }
         }
-        Ok(Disk { dir: dir.to_path_buf(), most, model, like, entries, writing: None, reading: None, broken: false })
+        Ok(Disk { dir: dir.to_path_buf(), most, model, like, entries, writing: None, reading: None, broken: false, adapters: 0 })
     }
 
     /// Whether there is no need to write a text: it is in a file already, it is short or it does not fit.
     pub fn has(&self, seen: &[u32], strengths: &[f32], bytes: usize) -> bool {
         let whole = |e: &Entry| e.strengths == strengths && e.seen.starts_with(seen) && e.reachable(seen.len()) == seen.len();
-        seen.len() < LONG || bytes as u64 > self.most || self.entries.iter().any(whole)
+        seen.len() < LONG || strengths.len() > self.adapters || bytes as u64 > self.most || self.entries.iter().any(whole)
     }
 
     /// Whether it can write now. If it is writing, it will be able later.

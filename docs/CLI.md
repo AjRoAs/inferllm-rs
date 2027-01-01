@@ -201,6 +201,7 @@ Para los archivos que no traen la suya, o la traen mal. Son las 54 de llama.cpp 
 | `--cache-disk-max` | 10240 | MiB que pueden ocupar sus archivos, los de todos los modelos; -1 no pone límite |
 | `--api-key`, `--api-key-file` | | Una sola clave. Mejor en `INFERLLM_API_KEY` o `LLAMA_API_KEY`: la línea de comandos la ven otros usuarios de la máquina |
 | `--alias` (`-a`) | nombre del archivo | Nombre del modelo en las respuestas |
+| `--lora-dir` | | Carpeta con los adaptadores LoRA que se pueden [cargar en marcha](API.md#cargarlos-en-marcha). Sin ella, no se puede |
 | `--models-dir` | | Carpeta con los modelos que se pueden cargar, descargar y borrar desde la página o la [API](API.md#modelos). Con ella `-m` no hace falta: arranca sin modelo |
 | `--models-max` | 1 | Modelos en la memoria [a la vez](API.md#varios-a-la-vez). Para cargar otro sale el que lleva más tiempo sin usarse |
 | `--models-autoload` | | Cada petición [carga el modelo que nombra](API.md#cargar-el-que-nombra-la-petición), de `--models-dir` |

@@ -8,7 +8,8 @@
 //! continues from there. What another text takes the place of can wait in the memory of the host: see
 //! [`Batch::park`]. And in files, for another day: see [`Batch::disk`].
 //!
-//! Texts with other strengths for the LoRA adapters of the model go through it in a pass of their own.
+//! Texts with other strengths for the LoRA adapters of the model go through it in the same pass, where each row has its
+//! own, or in one for each if the model has experts.
 
 mod disk;
 mod draft;
@@ -21,6 +22,7 @@ use crate::grammar::{Grammar, GrammarState};
 use crate::model::{BATCH, Next, Part, Piece};
 use crate::sample::compute_logprob;
 use crate::{Model, Sampler, Session, TokenLogprob, Tokenizer};
+use forja::io::Adapter;
 use forja::nn::KvPool;
 use forja::{DType, Device, Error, Result};
 use disk::Disk;
@@ -309,6 +311,8 @@ pub struct Batch<'a> {
     disk: Option<Disk>,
     /// See [`Batch::draft`].
     drafter: Option<Drafter<'a>>,
+    /// The model with the adapters of [`Batch::load_adapter`], if there was any.
+    adapted: Option<Model>,
     /// See [`Batch::repeat`]. 0 is not.
     repeat: usize,
     pace: Pace,
@@ -339,6 +343,7 @@ impl<'a> Batch<'a> {
             slots: (0..slots).map(slot).collect(),
             empty,
             allowed: slots,
+            adapted: None,
             rows: BATCH,
             reading: BATCH,
             waiting: VecDeque::new(),
@@ -370,8 +375,35 @@ impl<'a> Batch<'a> {
         let mut like = self.empty.clone();
         forja::attempt(|| forja::no_grad(|| self.model.forward(&[0; disk::PROBE], &mut like)))?;
         let host = Device::cpu();
-        self.disk = Some(Disk::open(dir, most, model, like.to_devices(|_| &host))?);
+        let mut disk = Disk::open(dir, most, model, like.to_devices(|_| &host))?;
+        disk.adapters = self.model.adapters().count();
+        self.disk = Some(disk);
         Ok(self)
+    }
+
+    /// The model with all the adapters that there are now.
+    fn whole(&self) -> &Model {
+        self.adapted.as_ref().unwrap_or(self.model)
+    }
+
+    /// Adds an adapter to the model, beside its weights, and returns its place in [`Request::strengths`]. It does nothing
+    /// for the texts that do not give it a strength. [`Naming::open`](crate::Naming::open) reads it.
+    ///
+    /// An error, with everything as before, if it does not fit the model or if it changes what
+    /// [`Model::with_strengths`] cannot.
+    pub fn load_adapter(&mut self, adapter: &Adapter) -> Result<usize> {
+        let model = forja::attempt(|| self.whole().with_adapter(adapter))??;
+        self.adapted = Some(model);
+        Ok(self.whole().adapters().count() - 1)
+    }
+
+    /// Frees an adapter of [`Batch::load_adapter`] when the texts that have it end. Nobody gets its place later.
+    pub fn unload_adapter(&mut self, place: usize) -> Result<()> {
+        if place < self.model.adapters().count() || !self.whole().adapters().nth(place).is_some_and(|a| a.1) {
+            return Err(Error::Format(format!("there is no adapter {place} loaded after the model")));
+        }
+        self.adapted = Some(self.whole().without_adapter(place)?);
+        Ok(())
     }
 
     /// Starts to write the next thing that has been read and is not in a file, if there is a directory for it. False if
@@ -482,12 +514,16 @@ impl<'a> Batch<'a> {
             return Err(Error::Format(format!("the model has no token {id}")));
         }
         let loaded: Vec<f32> = self.model.adapters().map(|(strength, _)| strength).collect();
-        let strengths = r.strengths.unwrap_or_else(|| loaded.clone());
+        let mut strengths = r.strengths.unwrap_or_else(|| loaded.clone());
+        // Without those that came later and it does not use: they say nothing of what it reads.
+        while strengths.len() > loaded.len() && strengths.last() == Some(&0.0) {
+            strengths.pop();
+        }
         let jobs = self.waiting.iter().chain(self.slots.iter().filter_map(|s| s.job.as_ref()));
         let model = match { jobs }.find(|j| j.strengths == strengths) {
             Some(job) => job.model.clone(),
             None if strengths == loaded => None,
-            None => Some(Arc::new(self.model.with_strengths(&strengths)?)),
+            None => Some(Arc::new(self.whole().with_strengths(&self.padded(&strengths))?)),
         };
         let start = extra.start.filter(|&at| at >= WORTH);
         let mut marks: Vec<usize> = start.into_iter().chain(r.mark).collect();
@@ -512,6 +548,15 @@ impl<'a> Batch<'a> {
             model,
         });
         Ok(self.clock)
+    }
+
+    /// With a strength for every adapter that there is. Those that came with the model have to be there.
+    fn padded(&self, strengths: &[f32]) -> Vec<f32> {
+        let mut all = strengths.to_vec();
+        if all.len() >= self.model.adapters().count() {
+            all.resize(all.len().max(self.whole().adapters().count()), 0.0);
+        }
+        all
     }
 
     /// Stops a text. What was read stays in the cache.
@@ -995,7 +1040,7 @@ impl<'a> Batch<'a> {
         drafter.guess(&texts.collect::<Vec<_>>(), self.tokenizer, self.model.vocabulary())
     }
 
-    /// Runs the next `takes[i]` tokens of each slot `i`, with a pass for each model there is, and what is `guessed` that
+    /// Runs the next `takes[i]` tokens of each slot `i`, with a pass for each model there is if they cannot share it, and what is `guessed` that
     /// comes after its last one. Returns the slots that have logits, with how many rows are of what they read and how many
     /// of what comes after it, and those of each of them one after another.
     fn run(&mut self, takes: &[usize], guessed: &[Vec<u32>]) -> (Vec<(usize, usize, usize)>, Vec<f32>) {
@@ -1007,19 +1052,27 @@ impl<'a> Batch<'a> {
                 None => passes.push((job.model.clone(), vec![i])),
             }
         }
+        // Without the adapters that are not there any more, which the models of their texts still have.
+        let there = |(i, &strength): (usize, &f32)| strength == 0.0 || i < self.model.adapters().count() || self.whole().adapters().nth(i).is_some_and(|a| a.1);
+        let known = |(_, of): &(_, Vec<usize>)| self.slots[of[0]].strengths.iter().enumerate().all(there);
+        if passes.len() > 1 && self.whole().mixes() && passes.iter().all(known) {
+            return self.pass(None, takes, guessed);
+        }
         let (mut ready, mut logits) = (Vec::new(), Vec::new());
         for (model, of) in passes {
             let takes: Vec<usize> = (0..takes.len()).map(|i| if of.contains(&i) { takes[i] } else { 0 }).collect();
-            let (some, more) = self.pass(model.as_deref().unwrap_or(self.model), &takes, guessed);
+            let (some, more) = self.pass(Some(model.as_deref().unwrap_or(self.model)), &takes, guessed);
             ready.extend(some);
             logits.extend(more);
         }
         (ready, logits)
     }
 
-    /// [`Batch::run`] of the slots that go through the same model.
-    fn pass(&mut self, model: &Model, takes: &[usize], guessed: &[Vec<u32>]) -> (Vec<(usize, usize, usize)>, Vec<f32>) {
+    /// [`Batch::run`] of the slots that go through the same model, or `None` if each has its strengths.
+    fn pass(&mut self, model: Option<&Model>, takes: &[usize], guessed: &[Vec<u32>]) -> (Vec<(usize, usize, usize)>, Vec<f32>) {
         let (mut ids, mut tokens, mut ready) = (Vec::new(), Vec::new(), Vec::new());
+        // How many are of each slot in this step, and how many of them have logits, in the order that they go.
+        let mut rows = Vec::new();
         let linear = self.linear();
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if takes[i] == 0 || linear || slot.left() != 1 || slot.seen.is_empty() {
@@ -1034,21 +1087,30 @@ impl<'a> Batch<'a> {
                 tokens.push(job.tokens[slot.seen.len()]);
                 tokens.extend_from_slice(&guessed[i]);
                 ids.resize(tokens.len(), *id);
+                rows.push((1 + guessed[i].len(), 1 + guessed[i].len(), i));
                 ready.push((i, 0, 1 + guessed[i].len()));
             }
         }
+        let all: Vec<_> = self.slots.iter().map(|s| self.padded(&s.strengths)).collect();
         let mut parts = Vec::new();
         for (i, slot) in self.slots.iter_mut().enumerate() {
             let last = usize::from(takes[i] == slot.left());
             if let (Cache::Own(session), Some(job), 1..) = (&mut slot.cache, &slot.job, takes[i]) {
                 let tokens = &job.tokens[slot.seen.len()..][..takes[i]];
                 let read = if job.scored < job.prompt_len { takes[i] - last } else { 0 };
+                rows.push((takes[i], read + last, i));
                 parts.push(Part { tokens, session, logits: read + last });
                 if read + last > 0 {
                     ready.push((i, read, last));
                 }
             }
         }
+        let mixed = model.is_none().then(|| {
+            let texts: Vec<_> = rows.iter().map(|&(rows, logits, slot)| (rows, logits, all[slot].clone())).collect();
+            let whole = self.adapted.as_ref().unwrap_or(self.model);
+            whole.with_strengths_of(&texts).expect("each of its texts has a model")
+        });
+        let model = model.or(mixed.as_ref()).expect("one of the two");
         let next = Next { pool: &mut self.pool, ids: &ids, tokens: &tokens };
         let logits = model.forward_batch((!ids.is_empty()).then_some(next), &mut parts);
         let logits = logits.map(|t| t.to_vec()).unwrap_or_default();

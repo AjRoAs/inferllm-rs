@@ -27,6 +27,7 @@ use crate::http::{Bad, Connection, Request};
 use crate::sample::random_seed;
 use crate::{Model, Sampler, Source, Template, TextStream, TokenLogprob, Tokenizer};
 use forja::DType;
+use forja::io::Adapter;
 use serde_json::{Map, Value as Json, json};
 use std::collections::HashMap;
 use std::io;
@@ -65,6 +66,8 @@ pub struct Options {
     pub setup: Vec<String>,
     /// Where the models that clients can load are.
     pub models: Option<PathBuf>,
+    /// Where the LoRA adapters that clients can load are. Without it, they cannot.
+    pub loras: Option<PathBuf>,
     /// Of a user of Hugging Face, to download from the repositories that ask for permission.
     pub hub_token: Option<String>,
     /// Whether `/` is a page to talk with the model.
@@ -104,6 +107,10 @@ pub struct Options {
 /// What the thread of a model is told.
 enum Order {
     Text(Box<(Text, Client)>),
+    /// Adds an adapter with a name, and says how it went.
+    Adapt(String, Box<Adapter>, Sender<Result<(), String>>),
+    /// Frees the adapter of a place.
+    Forget(usize),
     Quit,
 }
 
@@ -161,6 +168,10 @@ struct Host<'a> {
 /// The server with the model that a request found.
 struct Server<'a> {
     face: &'a Arc<manage::Face>,
+    /// What the answers call the model: an adapter has its name.
+    name: &'a str,
+    /// The place of that adapter.
+    adapter: Option<usize>,
     tokenizer: &'a Tokenizer,
     template: Option<&'a Template>,
     options: &'a Options,
@@ -281,8 +292,24 @@ fn run(
             None
         };
         for order in first.into_iter().chain(inbox.try_iter()) {
-            let Order::Text(ticket) = order else { break 'all };
-            let (text, client) = *ticket;
+            let (text, client) = match order {
+                Order::Text(ticket) => *ticket,
+                Order::Adapt(name, adapter, answer) => {
+                    let done = match face.adapter(&name) {
+                        Some(_) => Err(format!("there is already an adapter {name:?}")),
+                        None => batch.load_adapter(&adapter).map_err(|e| e.to_string()),
+                    };
+                    let _ = answer.send(done.map(|place| face.adapters().push((name, place))));
+                    continue;
+                }
+                Order::Forget(place) => {
+                    if let Err(e) = batch.unload_adapter(place) {
+                        eprintln!("{}: {e}", face.name);
+                    }
+                    continue;
+                }
+                Order::Quit => break 'all,
+            };
             match batch.submit_with(text, client.extra) {
                 Ok(id) => {
                     clients.insert(id, client);
@@ -651,15 +678,17 @@ impl Host<'_> {
 
     /// A default that is wrong would be an error in every request.
     fn defaults_fit(&self, face: &Arc<manage::Face>) -> Result<(), String> {
-        let server = self.server(face);
+        let server = self.server(face, None);
         let native = server.native(&self.options.defaults, Vec::new()).map(|_| ());
         let all = native.and_then(|_| server.ask(&server.body(br#"{"prompt": [0]}"#)?, false).map(|_| ()));
         all.map_err(|Refusal(_, why, _)| format!("the options by default: {why}"))
     }
 
-    fn server<'a>(&'a self, face: &'a Arc<manage::Face>) -> Server<'a> {
+    fn server<'a>(&'a self, face: &'a Arc<manage::Face>, adapter: Option<&'a (String, usize)>) -> Server<'a> {
         Server {
             face,
+            name: adapter.map_or(&face.name, |(name, _)| name),
+            adapter: adapter.map(|&(_, place)| place),
             tokenizer: &face.tokenizer,
             template: face.template.as_ref(),
             options: self.options,
@@ -775,11 +804,20 @@ impl Host<'_> {
                 Refusal(401, "the API key is not the one of this server".into(), Some("invalid_api_key"))
             }
             "/v1/models" => {
-                let one = |face: &Arc<manage::Face>| {
-                    json!({"id": face.name, "object": "model", "created": self.started,
-                        "owned_by": "inferllm-rs", "meta": {"n_ctx": face.context, "n_vocab": face.vocabulary}})
-                };
-                let mut data: Vec<Json> = self.state().loaded.iter().map(one).collect();
+                let mut data = Vec::new();
+                for face in &self.state().loaded {
+                    let model = json!({"id": face.name, "object": "model", "created": self.started,
+                        "owned_by": "inferllm-rs", "meta": {"n_ctx": face.context, "n_vocab": face.vocabulary}});
+                    let adapters = face.adapters();
+                    let adapters = adapters.iter().map(|(name, _)| {
+                        let mut adapter = model.clone();
+                        (adapter["id"], adapter["parent"]) = (name.as_str().into(), face.name.as_str().into());
+                        adapter
+                    });
+                    let adapters: Vec<Json> = adapters.collect();
+                    data.push(model);
+                    data.extend(adapters);
+                }
                 if self.options.autoload {
                     // If the directory cannot be read, those in memory still answer.
                     for (name, _) in self.loadable().unwrap_or_default() {
@@ -806,7 +844,7 @@ impl Host<'_> {
                 self.guarded().expect_err("just seen")
             }
             _ if method.is_some() => match self.choose(r, &|| c.gone()) {
-                Ok(hold) => match self.server(&hold.0).write(c, r, path, &headers) {
+                Ok(hold) => match self.server(&hold.0, hold.1.as_ref()).write(c, r, path, &headers) {
                     Ok(Reply::Sent(end)) => return end,
                     Ok(Reply::Whole(body)) => return ok(c, body),
                     Err(refusal) => refusal,
@@ -824,11 +862,18 @@ impl Host<'_> {
     }
 
     /// The model for a request. With room for only one, it is the one there is, whatever `model` says: many clients
-    /// send any name.
+    /// send any name. Not if they can be of adapters, whose texts are others.
     fn choose(&self, r: &Request, gone: &dyn Fn() -> bool) -> Result<manage::Hold, Refusal> {
-        let several = self.options.models_max > 1 || self.options.autoload;
+        let several = self.options.models_max > 1 || self.options.autoload || self.options.loras.is_some();
         let named = if several { model_of(r) } else { None };
         let state = self.state();
+        let adapter = named.as_ref().and_then(|name| state.loaded.iter().find_map(|face| Some((face, face.adapter(name)?))));
+        if let Some((face, adapter)) = adapter {
+            self.touch(face);
+            let mut hold = manage::Hold::new(face);
+            hold.1 = Some(adapter);
+            return Ok(hold);
+        }
         let found = match &named {
             Some(name) => state.loaded.iter().find(|face| face.is(name)),
             None => state.loaded.first().filter(|_| state.loaded.len() == 1),
@@ -890,6 +935,15 @@ enum Reply {
 }
 
 impl Server<'_> {
+    /// The strengths of the adapters that came with the model, and that of the one that the request names.
+    fn adapted(&self, mut strengths: Vec<f32>) -> Vec<f32> {
+        if let Some(place) = self.adapter {
+            strengths.resize(place, 0.0);
+            strengths.push(1.0);
+        }
+        strengths
+    }
+
     /// Answers what needs a model.
     fn write(&self, c: &mut Connection, r: &Request, path: &str, headers: &[(&str, &str)]) -> Result<Reply, Refusal> {
         let chat = path == "/v1/chat/completions";
@@ -1051,7 +1105,7 @@ impl Server<'_> {
             ignore_end: flag(given("ignore_eos"), "ignore_eos")?,
             stream: flag(given("stream"), "stream")?,
             usage: flag(given("stream_options").and_then(|o| o.get("include_usage")), "include_usage")?,
-            strengths: tuned.strengths,
+            strengths: self.adapted(tuned.strengths),
             mark,
             limits: tuned.limits,
             extra: Extra { reuse: tuned.reuse, start },
@@ -1270,7 +1324,7 @@ impl Server<'_> {
         let id = format!("{kind}-{:x}-{number:x}", self.started);
         let created = now();
         let frame = |object: &str, choices: Json| {
-            json!({"id": id, "object": object, "created": created, "model": self.face.name, "choices": choices})
+            json!({"id": id, "object": object, "created": created, "model": self.name, "choices": choices})
         };
         let usage = |all: &[Choice]| {
             let written: usize = all.iter().map(|c| c.ids.len()).sum();

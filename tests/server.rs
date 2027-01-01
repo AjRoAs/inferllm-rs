@@ -1255,6 +1255,83 @@ fn adapters() {
     }
 }
 
+/// Adapters that requests load, name as `model` and unload, only from their directory.
+#[test]
+fn adapters_while_it_runs() {
+    let plain = start("no-later", 1, None).1;
+    let with = |name, strength| start_all(name, 1, None, json!({}), Some(strength)).1;
+    let (once, half) = (with("later-alone", 1.0), with("later-half", 0.5));
+    // The same adapter at two strengths: one comes with the model and the other later.
+    let both = with("later-both", 1.5);
+    let (address, where_) = channel();
+    std::thread::spawn(move || {
+        let dir = Dir::new("later");
+        write(&dir, 2);
+        let loras = dir.0.join("loras");
+        std::fs::create_dir(&loras).unwrap();
+        let first = adapter(&dir, "mlp.down_proj", [64, 128], 0.5);
+        std::fs::create_dir(loras.join("one")).unwrap();
+        for file in ["adapter_model.safetensors", "adapter_config.json"] {
+            std::fs::copy(first.path.join(file), loras.join("one").join(file)).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&first.path, loras.join("link")).unwrap();
+        std::fs::write(loras.join("broken.gguf"), b"GGUF\x03\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff").unwrap();
+        let options = Options { setup: device(), parallel: 4, context: Some(512), loras: Some(loras), ..Options::default() };
+        let wish = Wish { path: dir.0.clone(), name: Some("small".into()), template: Some(TEMPLATE.into()), loras: vec![first], ..Wish::default() };
+        let first = options.load(&wish).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        address.send((listener.local_addr().unwrap(), wish.loras[0].path.clone())).unwrap();
+        serve(&listener, &options, Some(first)).unwrap();
+    });
+    let (address, outside) = where_.recv().unwrap();
+    let load = |name: &str, path: &str| post(address, "/v1/load_lora_adapter", json!({"lora_name": name, "lora_path": path}));
+    let unload = |name: &str| post(address, "/v1/unload_lora_adapter", json!({"lora_name": name})).status;
+    let ask = |model: &str, more: Json| {
+        let mut body = json!({"prompt": "hello", "max_tokens": 20, "temperature": 0, "model": model});
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        post(address, "/v1/completions", body)
+    };
+    let text = |answer: Answer| answer.json()["choices"][0]["text"].as_str().unwrap_or_else(|| panic!("{}", answer.body)).to_string();
+    assert_eq!(text(ask("small", json!({}))), half("hello", 20));
+    assert_eq!(ask("one", json!({})).status, 404);
+    // Nothing out of the directory, and nothing that says what is there.
+    let outside = outside.to_string_lossy().into_owned();
+    let whys = [&*outside, "/etc/passwd", "../adapter-mlp.down_proj", "link", "none"].map(|path| {
+        let answer = load("one", path);
+        assert_eq!(answer.status, 400, "{path}");
+        answer.json()["error"]["message"].as_str().unwrap().replace(path, "")
+    });
+    assert!(whys.iter().all(|why| *why == whys[0]), "{whys:?}");
+    for (name, path) in [("one", "broken.gguf"), ("one", "."), ("small", "one"), ("", "one")] {
+        assert_eq!(load(name, path).status, 400, "{name} {path}");
+    }
+    assert_eq!(post(address, "/v1/load_lora_adapter", json!({"lora_name": "one"})).status, 400);
+    assert_eq!(load("one", "one").status, 200);
+    assert_eq!(load("one", "one").status, 400);
+    let models = send(address, &request("GET", "/v1/models", "", "")).json();
+    assert_eq!((&models["data"][1]["id"], &models["data"][1]["parent"]), (&json!("one"), &json!("small")));
+    let answer = ask("one", json!({}));
+    assert_eq!((text(ask("one", json!({}))), answer.json()["model"].as_str()), (both("hello", 20), Some("one")));
+    assert_eq!(text(ask("one", json!({"lora": [{"id": 0, "scale": 0}]}))), once("hello", 20));
+    assert_eq!(text(ask("small", json!({"lora": [{"id": 0, "scale": 0}]}))), plain("hello", 20));
+    // All at once, in the same steps.
+    std::thread::scope(|threads| {
+        let (ask, text) = (&ask, &text);
+        let all = ["one", "small", "one", "small"].map(|model| (model, threads.spawn(move || text(ask(model, json!({"max_tokens": 60}))))));
+        for (model, got) in all {
+            assert_eq!(got.join().unwrap(), if model == "one" { both("hello", 60) } else { half("hello", 60) });
+        }
+    });
+    assert_eq!((unload("one"), unload("one"), ask("one", json!({})).status), (200, 404, 404));
+    assert_eq!(text(ask("small", json!({}))), half("hello", 20));
+    assert_eq!(load("one", "one").status, 200);
+    assert_eq!(text(ask("one", json!({}))), both("hello", 20));
+    // Only with a directory.
+    let (other, _) = start("no-lora-dir", 1, None);
+    assert_eq!(post(other, "/v1/load_lora_adapter", json!({"lora_name": "a", "lora_path": "a"})).status, 403);
+}
+
 /// What llama.cpp's clients send to the paths of OpenAI.
 #[test]
 fn options_of_llama_in_the_paths_of_openai() {

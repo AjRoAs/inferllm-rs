@@ -64,7 +64,8 @@
 //! in place of `--draft`. `--spec-type ngram-simple` guesses tokens without one, from what the text already says.
 //!
 //! `--lora FILE,...` and `--lora-scaled FILE:STRENGTH,...` add LoRA adapters: GGUF files for a GGUF model, and
-//! directories of PEFT for one of Hugging Face. `convert` writes the model with them inside.
+//! directories of PEFT for one of Hugging Face. With `--lora-dir DIR`, `serve` also loads those of a directory while it
+//! runs. `convert` writes the model with them inside.
 //!
 //! `--device cuda:0+cpu` puts on the CPU the layers that the GPU has no memory for.
 
@@ -392,6 +393,10 @@ fn serve(
     if let Some(dir) = models.as_ref().filter(|dir| !dir.is_dir()) {
         return Err(format!("--models-dir {}: there is no such directory", dir.display()).into());
     }
+    let loras = args.get("--lora-dir").map(std::path::PathBuf::from);
+    if let Some(dir) = loras.as_ref().filter(|dir| !dir.is_dir()) {
+        return Err(format!("--lora-dir {}: there is no such directory", dir.display()).into());
+    }
     if models.is_none() && args.has("--models-autoload") {
         return Err("--models-autoload needs --models-dir DIR".into());
     }
@@ -409,6 +414,7 @@ fn serve(
     let options = server::Options {
         setup: args.setup(|| forja::Device::best().id())?,
         models,
+        loras,
         hub_token: hub_token(args),
         autoload: args.has("--models-autoload"),
         models_max: match args.number::<usize>("--models-max")? {

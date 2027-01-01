@@ -132,8 +132,9 @@ Leer prompts en CUDA sigue limitado por los bytes por activación, no por esto: 
 
 1. Hecho en forja: leer adaptadores en GGUF y de PEFT, fundirlos o dejarlos aparte del peso.
 2. Hecho aquí: `--lora`, `--lora-scaled` y `/lora-adapters`, con los nombres de llama.cpp.
-3. Hecho: una fuerza distinta para cada adaptador en cada petición. Falta hacerlo en una sola pasada, cargar adaptadores en marcha y elegirlos con `model`, como vLLM.
-4. aLoRA, y los adaptadores internos de `graniteswitch`.
+3. Hecho: una fuerza distinta para cada adaptador en cada petición. Van en una sola pasada, salvo con expertos: cada uno recibe filas salteadas, y hay que llevarle la fuerza de cada una.
+4. Hecho: cargar y quitar adaptadores en marcha y elegirlos con `model`, como vLLM (`--lora-dir`).
+5. aLoRA, y los adaptadores internos de `graniteswitch`.
 
 Sobre GPTQ y AWQ, fundir es un error; sin fundir, sí se puede.
 

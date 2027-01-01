@@ -266,7 +266,7 @@ impl Server<'_> {
                 "cache_read_input_tokens": c.cached, "output_tokens": c.ids.len()})
         };
         let message = |c: &Choice, content: Json, stop: Json| {
-            json!({"id": format!("msg_{number}"), "type": "message", "role": "assistant", "model": self.face.name,
+            json!({"id": format!("msg_{number}"), "type": "message", "role": "assistant", "model": self.name,
                 "content": content, "stop_reason": stop["stop_reason"], "stop_sequence": stop["stop_sequence"],
                 "usage": usage(c)})
         };
