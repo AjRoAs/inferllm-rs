@@ -29,7 +29,7 @@ cargo run --release -- server -m model.gguf -ngl 99 -c 8192                 # co
 cargo run --release -- translate --from es --to en "Hola, mundo."           # traduce sin conexión
 ```
 
-Todas las opciones: [docs/CLI.md](docs/CLI.md). La API del servidor: [docs/API.md](docs/API.md). Lo que falta y en qué orden: [docs/PLAN.md](docs/PLAN.md).
+Todas las opciones: [docs/CLI.md](docs/CLI.md). La API del servidor: [docs/API.md](docs/API.md). Tabla frente a llama.cpp, con las familias de modelos: [docs/COMPARATIVA.md](docs/COMPARATIVA.md). Lo que falta y en qué orden: [docs/PLAN.md](docs/PLAN.md).
 
 ## Qué incluye
 
