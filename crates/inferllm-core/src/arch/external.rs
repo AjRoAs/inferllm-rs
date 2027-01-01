@@ -265,7 +265,7 @@ fn read(file: &Json) -> Result<Arch> {
         let found = ALL.into_iter().find(|a| b.value == a.name);
         // Their graphs are others.
         let apart = ["mamba", "mamba2", "rwkv7", "granitehybrid", "falcon-h1", "jamba", "dory2"];
-        match found.filter(|a| !apart.contains(&a.name)) {
+        match found.filter(|a| !a.both_ways && !apart.contains(&a.name)) {
             Some(arch) => Ok(arch),
             None => b.bad(format!("{} is not an architecture to start from", b.value)),
         }

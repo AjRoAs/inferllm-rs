@@ -17,6 +17,8 @@ Las opciones van como `--nombre valor` o `--nombre=valor`; repetidas, cuenta la 
 | `template` | El texto que la plantilla hace de `--messages ARCHIVO.json` |
 | `tokenize` | Los tokens de un texto |
 | `bench` | Tokens por segundo, como `llama-bench` |
+| `embed` | El vector del texto de `-p`, o de cada línea de `-f`, como una lista JSON por línea |
+| `rerank` | Ordena las líneas de `-f` según lo que responden a la pregunta de `-p`, con su puntuación |
 | `perplexity`, `imatrix` | Como `llama-perplexity` y `llama-imatrix` |
 | `convert` | Escribe un GGUF, cuantizado o no |
 | `gptq`, `awq` | Calibra un directorio de Hugging Face |
@@ -130,6 +132,8 @@ inferllm-rs chat -hf Qwen/Qwen3-0.6B-GGUF:Q8_0
 | `-n` (`--predict`, `--n-predict`) | `generate` `chat` `serve` `bench` | Tokens como máximo. -1: hasta llenar el contexto |
 | `-c` (`--ctx-size`, `--ctx`) | casi todas | Contexto. En `serve`, de cada texto; 0 es el del modelo. La memoria se toma según crecen los textos. En `perplexity` y las que calibran, tamaño del trozo (512) |
 | `--loops` | las que cargan un modelo para usarlo | Vueltas de las capas que se repiten (`dory2`), de 1 al máximo del modelo. Sin ella, las del archivo. En los demás modelos es un error |
+| `--pooling` | `embed` `serve` | De qué sale el vector de un texto: `mean`, `cls`, `last` o `none` (uno por token). Por defecto, lo que diga el archivo |
+| `--embd-normalize` | `embed` | 2 (por defecto): longitud 1. -1: sin normalizar. Los demás, en [API.md](API.md#vectores-de-textos) |
 | `--cache` | `generate` `chat` `serve` `bench` `perplexity` | `f32`, `f16` o `q8_0` (también `-ctk` y `-ctv`, juntas) |
 | `--no-display-prompt`, `--ids` | `generate` | No repite el prompt; escribe los ids en la salida de errores |
 | `--draft` (`-md`, `--model-draft`, `--spec-draft-model`), `--draft-tokens` (`--draft-max`, `--draft-n`, `--spec-draft-n-max`) | `generate` `serve` | [Modelo pequeño que adelanta tokens](API.md#modelo-borrador), y cuántos como mucho (4): en cada paso se eligen los que más rinden. En `generate`, el texto acaba donde el contexto del modelo |
@@ -233,4 +237,4 @@ inferllm-rs translate -m index-translate-2b --device cuda:0 --quant q8_0 -f es -
 
 ### Se aceptan y no hacen nada
 
-Cambian cómo calcula llama.cpp, no lo que escribe, o piden lo que aquí es siempre así: `-b`, `-ub`, `-tb`, `-fa`, `--numa`, `--prio`, `--poll`, `--jinja`, `--mmap`, `--no-mmap`, `--mlock`, `--warmup`, `--no-warmup`, `-cb`, `--no-context-shift`, `--slots`, `--metrics`, `--simple-io`, `--perf`, `--no-perf`, `--log-disable`, `-lv`, `-v`; `-cnv` en `cli` y `-no-cnv` en `completion`.
+Cambian cómo calcula llama.cpp, no lo que escribe, o piden lo que aquí es siempre así: `-b`, `-ub`, `-tb`, `-fa`, `--numa`, `--prio`, `--poll`, `--jinja`, `--mmap`, `--no-mmap`, `--mlock`, `--warmup`, `--no-warmup`, `-cb`, `--no-context-shift`, `--slots`, `--metrics`, `--embedding` y `--rerank` (en `serve`: lo que da cada modelo lo dice su archivo), `--simple-io`, `--perf`, `--no-perf`, `--log-disable`, `-lv`, `-v`; `-cnv` en `cli` y `-no-cnv` en `completion`.

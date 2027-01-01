@@ -11,15 +11,20 @@
 //! Each layer computes where its weights are, so they may be on several devices: see
 //! [`crate::Source::place`].
 
+mod embed;
+
+pub use embed::{Passage, normalize};
+
 use crate::arch::{self, Keys};
 use crate::delta::{DeltaNet, DeltaShape, DeltaState};
 use crate::dory::{LoopShape, Looped};
 use crate::latent::{Latent, LatentShape};
 use crate::mamba::{MambaState, Place, Recurrent, RecurrentLayer};
 use crate::source::{Metadata, ROPE_FACTORS, WORK};
+use embed::{After, First};
 use forja::io::gguf::{Gguf, Value};
 use forja::io::{Adapter, LowRank, Pager, Residents, Uses, Weight, Weights};
-use forja::nn::{AttentionOptions, KvCache, KvPool, PoolStep, Projected, Rope, Routing, SigmoidRouter, Yarn, layer_norm_scaled, route};
+use forja::nn::{attention_with, AttentionOptions, KvCache, KvPool, PoolStep, Projected, Rope, Routing, SigmoidRouter, Yarn, layer_norm_scaled, route};
 use forja::{DType, Device, Error, Result, Tensor};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -118,6 +123,43 @@ pub enum Activation {
     Relu2,
     /// That of gpt-oss, always with a gate: see [`Activation::gated`].
     Oss,
+    /// Only between the two matrices of a [`Classifier`].
+    Tanh,
+}
+
+/// Which states of a text its vector is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pooling {
+    /// All of them, one vector for each token.
+    None,
+    Mean,
+    First,
+    Last,
+}
+
+impl std::str::FromStr for Pooling {
+    type Err = Error;
+
+    /// The names of llama.cpp.
+    fn from_str(name: &str) -> Result<Pooling> {
+        match name {
+            "none" => Ok(Pooling::None),
+            "mean" => Ok(Pooling::Mean),
+            "cls" => Ok(Pooling::First),
+            "last" => Ok(Pooling::Last),
+            other => Err(Error::Format(format!("pooling {other:?}: there are none, mean, cls and last"))),
+        }
+    }
+}
+
+/// What a model that classifies does with its states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Classifier {
+    pub pooling: Pooling,
+    /// Between its two matrices, if it has both.
+    pub activation: Activation,
+    /// Its two outputs are the logits of `yes` and `no`, and the score is the probability of the first (Qwen3-Reranker).
+    pub yes_no: bool,
 }
 
 impl Activation {
@@ -128,6 +170,7 @@ impl Activation {
             Activation::GeluErf => x.gelu_erf(),
             Activation::Relu => x.relu(),
             Activation::Relu2 => x.relu().square(),
+            Activation::Tanh => x.tanh(),
             Activation::Oss => {
                 let x = x.clamp(f32::NEG_INFINITY, 7.0);
                 &x * &(&x * 1.702).sigmoid()
@@ -171,6 +214,19 @@ pub struct Config {
     pub norm: NormKind,
     /// Whether attention and the feed-forward layer have a norm before them (not OLMo 2).
     pub norm_before: bool,
+    /// Each block is added and then normalized, as in BERT.
+    pub norm_after: bool,
+    /// Whether the embeddings have a norm, and whether the last states do.
+    pub norm_first: bool,
+    pub norm_last: bool,
+    /// The embeddings get a vector of their position, from a table.
+    pub learned_positions: bool,
+    /// Whether each token sees only those before it. Otherwise the model does not write, and [`Config::windows`] are half to
+    /// each side.
+    pub causal: bool,
+    /// What the vector of a text is made of, if the file says it.
+    pub pooling: Option<Pooling>,
+    pub classifier: Classifier,
     /// The file calls the norm before the feed-forward layer `post_attention_norm`, by the place it has (Qwen3.5).
     pub named_by_place: bool,
     pub flow: Flow,
@@ -285,6 +341,13 @@ impl Config {
             residual_scale: None,
             norm: NormKind::Rms,
             norm_before: true,
+            norm_after: false,
+            norm_first: false,
+            norm_last: true,
+            learned_positions: false,
+            causal: true,
+            pooling: None,
+            classifier: Classifier { pooling: Pooling::First, activation: Activation::Tanh, yes_no: false },
             named_by_place: false,
             flow: Flow::Serial,
             activation: Activation::Silu,
@@ -378,6 +441,25 @@ impl Config {
             truncate: k.get("rope.scaling.yarn_truncate").and_then(Value::as_bool) != Some(false),
         };
 
+        let pooling = |key: &str| match num(key).map(|n| n as usize) {
+            // 4 is that there is a classifier.
+            None | Some(4) => Ok(None),
+            Some(n @ 0..4) => Ok(Some([Pooling::None, Pooling::Mean, Pooling::First, Pooling::Last][n])),
+            Some(other) => Err(Error::Format(format!("{key} {other} is not supported"))),
+        };
+        let causal = !k.arch.both_ways && k.get("attention.causal").and_then(Value::as_bool) != Some(false);
+        let classifier = Classifier {
+            pooling: pooling("classifier.pooling_type")?.unwrap_or(if causal { Pooling::Last } else { Pooling::First }),
+            activation: match k.get("classifier.activation").and_then(Value::as_str) {
+                None | Some("tanh") => Activation::Tanh,
+                Some("gelu") => Activation::GeluErf,
+                Some("silu") => Activation::Silu,
+                Some(other) => return Err(Error::Format(format!("classifier.activation {other} is not supported"))),
+            },
+            yes_no: k.get("classifier.output_labels").and_then(Value::as_array).is_some_and(|labels| {
+                labels.iter().map(Value::as_str).eq([Some("yes"), Some("no")])
+            }),
+        };
         let growth = num("attention.temperature_scale").filter(|&b| b != 0.0);
         let mut config = Config {
             heads,
@@ -388,6 +470,9 @@ impl Config {
             query_growth: growth.map(|b| (b as f32, yarn.trained)),
             moe,
             guessing,
+            causal,
+            pooling: pooling("pooling_type")?,
+            classifier,
             yarn,
             yarn_weight: num("rope.scaling.yarn_log_multiplier").unwrap_or(0.0) as f32,
             ..Config::plain(k.arch.name, layers, embd, context)
@@ -558,6 +643,15 @@ impl Linear {
             name: weight,
             bias: w.find(&format!("blk.{i}.{name}.bias"))?,
         })
+    }
+
+    /// A matrix outside of the layers, if the file has it.
+    fn outside(w: &Reader, name: &str) -> Result<Option<Linear>> {
+        let weight = format!("{name}.weight");
+        if !w.contains(&weight) {
+            return Ok(None);
+        }
+        Ok(Some(Linear { weight: w.weight(&weight)?, name: weight, bias: w.find(&format!("{name}.bias"))? }))
     }
 
     /// The matrix `name` of layer `i`, and its bias, as several: what each one is called and how many rows it has.
@@ -1114,7 +1208,9 @@ impl Layer {
         let device = mixer.out().weight.device().clone();
         let norm = |s: &str| Norm::load(w, &p(s), c, &device).map(Some);
         let find = |s: &str| Norm::find(w, &p(s), c);
-        let attn_norm = if c.norm_before { norm("attn_norm")? } else { None };
+        // ModernBERT leaves out the first, after that of the embeddings.
+        let bare = !c.norm_before || (c.norm_first && i == 0 && !w.contains(&p("attn_norm.weight")));
+        let attn_norm = if bare { None } else { norm("attn_norm")? };
         if recurrent.is_some_and(|r| r.place == Place::Alone) {
             return Ok(Layer {
                 attn_norm,
@@ -1127,7 +1223,11 @@ impl Layer {
                 window: None,
             });
         }
-        let after = if c.named_by_place { None } else { find("post_attention_norm")? };
+        let after = match (c.norm_after, c.named_by_place) {
+            (true, _) => norm("attn_output_norm")?,
+            (false, true) => None,
+            (false, false) => find("post_attention_norm")?,
+        };
         let before = match (c.flow, c.norm_before, c.named_by_place) {
             (Flow::Parallel, ..) | (_, false, _) => None,
             (_, true, true) => norm("post_attention_norm")?,
@@ -1158,7 +1258,7 @@ impl Layer {
             attn_post_norm: after,
             ffn_norm: before,
             feed,
-            ffn_post_norm: find("post_ffw_norm")?,
+            ffn_post_norm: if c.norm_after { norm("layer_output_norm")? } else { find("post_ffw_norm")? },
             window: c.windows[like],
         })
     }
@@ -1270,6 +1370,8 @@ pub struct Model {
     embd: Tensor,
     norm: Norm,
     output: Linear,
+    first: First,
+    after: After,
     /// None if they are in `looped`.
     pub(crate) layers: Vec<Layer>,
     looped: Option<Looped>,
@@ -1626,6 +1728,7 @@ impl<'a> Shares<'a> {
         for own in &mut self.own {
             let [q, k, v] = part(at, own.rows);
             all.push(match sinks {
+                _ if !options.causal => both_ways([&q, &k, &v], options),
                 Some(sinks) => own.cache.attention_with_sinks(&q, &k, &v, sinks, options),
                 None => own.cache.attention_with(&q, &k, &v, options),
             });
@@ -1633,6 +1736,25 @@ impl<'a> Shares<'a> {
         }
         joined(all, 2)
     }
+}
+
+/// The attention of a whole text whose tokens also see those after them, half of the window to each side if there is one.
+fn both_ways([q, k, v]: [&Tensor; 3], options: &AttentionOptions) -> Tensor {
+    let t = q.shape()[2];
+    let plain = AttentionOptions { window: None, ..*options };
+    let half = options.window.map(|w| w / 2).filter(|half| half + 1 < t);
+    // In parts, or the scores would take memory with the square of the text.
+    let part = |at: usize| {
+        let end = t.min(at + BATCH);
+        let q = q.narrow(2, at, end - at);
+        let Some(half) = half else { return attention_with(&q, k, v, None, &plain) };
+        let (from, to) = (at.saturating_sub(half), t.min(end + half));
+        let seen = (at..end).flat_map(|i| (from..to).map(move |j| i32::from(i.abs_diff(j) <= half)));
+        let mask = Tensor::from_i32(seen.collect(), &[end - at, to - from], q.device()).to_dtype(DType::Bool);
+        let [k, v] = [k, v].map(|x| x.narrow(2, from, to - from));
+        attention_with(&q, &k, &v, Some(&mask), &plain)
+    };
+    joined((0..t).step_by(BATCH).map(part).collect(), 2)
 }
 
 /// What came out for each sequence, one after another along `axis`.
@@ -1746,10 +1868,11 @@ impl Config {
             Some(n) => self.norm(x, n),
             None => x.clone(),
         };
-        // What a block adds.
-        let after = |x: Tensor, norm: &Option<Norm>| match self.residual_scale {
-            Some(scale) => &normed(&x, norm) * scale,
-            None => normed(&x, norm),
+        // `x` with what a block adds.
+        let sum = |x: &Tensor, y: Tensor, norm: &Option<Norm>| match self.residual_scale {
+            _ if self.norm_after => normed(&(x + &y), norm),
+            Some(scale) => x + &(&normed(&y, norm) * scale),
+            None => x + &normed(&y, norm),
         };
         let h = normed(x, &layer.attn_norm);
         let a = match (&layer.mixer, &self.delta) {
@@ -1788,7 +1911,7 @@ impl Config {
             None => a?,
         };
         let before = pick(x);
-        let x = &before + &after(a, &layer.attn_post_norm);
+        let x = sum(&before, a, &layer.attn_post_norm);
         if matches!(layer.feed, Feed::None) {
             return Some(x);
         }
@@ -1797,7 +1920,7 @@ impl Config {
             Flow::Parallel => pick(&h),
             Flow::ParallelTwoNorms => normed(&before, &layer.ffn_norm),
         };
-        Some(&x + &after(self.feed(layer, &h), &layer.ffn_post_norm))
+        Some(sum(&x, self.feed(layer, &h), &layer.ffn_post_norm))
     }
 
     /// What the heads of attention give, `[rows, heads * head_dim]`, before the last product.
@@ -1817,6 +1940,7 @@ impl Config {
             scale: c.score_scale,
             softcap: c.score_cap,
             window,
+            causal: self.causal,
             ..AttentionOptions::causal()
         };
         if let Some(a) = self.attention_in_one(layer, h, places, tables, &options, shares) {
@@ -1874,7 +1998,7 @@ impl Config {
         options: &AttentionOptions,
         shares: &mut Shares,
     ) -> Option<Tensor> {
-        if layer.gated || layer.sinks.is_some() || places.growth.is_some() || self.clamp.is_some() || shares.pool.iter().len() + shares.own.len() != 1 {
+        if !self.causal || layer.gated || layer.sinks.is_some() || places.growth.is_some() || self.clamp.is_some() || shares.pool.iter().len() + shares.own.len() != 1 {
             return None;
         }
         let all = [&layer.q, &layer.k, &layer.v];
@@ -1967,7 +2091,14 @@ impl Model {
             return Err(Error::Format("experts without a gate, or with other activation than SiLU, GELU and that of gpt-oss, are not supported".into()));
         }
         let head = if w.contains(HEAD) { Some(w.weight(HEAD)?) } else { None };
-        let norm = Norm::load(w, "output_norm", &config, head.as_ref().map_or(embd.device(), Weight::device))?;
+        let device = head.as_ref().map_or(embd.device(), Weight::device);
+        let norm = match config.norm_last {
+            true => Norm::load(w, "output_norm", &config, device)?,
+            // Only for its device.
+            false => Norm { scale: Tensor::ones(&[1], device), shift: None },
+        };
+        let first = First::load(w, &config)?;
+        let after = After::load(w)?;
         // Tied embeddings when there is no separate output matrix.
         let (name, weight) = match head {
             Some(head) => (HEAD, head),
@@ -1979,6 +2110,8 @@ impl Model {
             embd,
             norm,
             output,
+            first,
+            after,
             layers,
             looped,
             config,
@@ -2261,6 +2394,8 @@ impl Model {
             embd: self.embd.clone(),
             norm: self.norm.clone(),
             output,
+            first: self.first.clone(),
+            after: self.after.clone(),
             layers,
             looped: None,
             adapters,
@@ -2419,11 +2554,17 @@ impl Model {
     }
 
     fn normalized(&self, x: &Tensor) -> Tensor {
+        if !self.config.norm_last {
+            return x.to_device(self.norm.scale.device());
+        }
         self.config.norm(&x.to_device(self.norm.scale.device()), &self.norm)
     }
 
     /// The logits of some states after the last layer.
     fn head(&self, x: &Tensor) -> Tensor {
+        if let Err(why) = self.writes() {
+            panic!("{why}");
+        }
         self.output(&self.normalized(x))
     }
 
@@ -2965,7 +3106,7 @@ mod tests {
             let path = if file.is_file() { file } else { entry.path() };
             let setup = forja::Setup::from_args(&mut vec!["--device=cpu".to_string()]).unwrap();
             let mut model = Source::open(path, &setup).unwrap().load().unwrap();
-            if !model.can_pick() {
+            if !model.can_pick() || model.writes().is_err() {
                 continue;
             }
             let text: Vec<u32> = (0..70).map(|t| ((t * t * 7 + t) % model.vocabulary()) as u32).collect();

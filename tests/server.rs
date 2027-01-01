@@ -3,7 +3,7 @@
 mod small;
 
 use inferllm_rs::server::{Options, Wish, serve};
-use inferllm_rs::{Sampler, Source, Tokenizer, generate};
+use inferllm_rs::{Pooling, Sampler, Source, Tokenizer, generate};
 use serde_json::{Value as Json, json};
 use small::{Dir, adapter, setup, write};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -1648,7 +1648,9 @@ fn other_paths_of_llama() {
     // This model has no tokens to fill in the middle.
     let missing = post("/infill", json!({"input_prefix": "a", "input_suffix": "b"}));
     assert_eq!((missing.status, &missing.json()["error"]["type"]), (501, &json!("not_supported_error")));
-    assert_eq!(post("/embedding", json!({"content": "a"})).status, 501);
+    // It writes, and its file says nothing of vectors: only those of each token.
+    assert_eq!(post("/v1/embeddings", json!({"input": "a"})).status, 400);
+    assert_eq!(post("/embedding", json!({"content": "a"})).json()[0]["embedding"].as_array().unwrap().len(), 1);
     assert_eq!(get("/completion").status, 405);
 }
 
@@ -1984,4 +1986,97 @@ fn channels() {
     let body = json!({"input": "a", "grammar": text});
     let output = post(address, "/v1/responses", body).json()["output"].clone();
     assert_eq!((&output[0]["type"], &output[1]["content"][0]["text"]), (&json!("reasoning"), &json!("yes")), "{output}");
+}
+
+/// A server of a model of tests/data, which reads whole texts.
+fn reader(name: &'static str, pooling: Option<Pooling>) -> SocketAddr {
+    let (address, where_) = channel();
+    std::thread::spawn(move || {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
+        let options = Options { setup: device(), parallel: 2, ..Options::default() };
+        let first = options.load(&Wish { path, pooling, ..Wish::default() }).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        address.send(listener.local_addr().unwrap()).unwrap();
+        serve(&listener, &options, Some(first)).unwrap();
+    });
+    where_.recv().unwrap()
+}
+
+fn numbers(v: &Json) -> Vec<f32> {
+    v.as_array().unwrap_or_else(|| panic!("{v}")).iter().map(|x| x.as_f64().unwrap() as f32).collect()
+}
+
+#[test]
+fn vectors_of_texts() {
+    let address = reader("small-nomic-bert", Some(Pooling::Mean));
+    let ask = |body: Json| post(address, "/v1/embeddings", body);
+    let answer = ask(json!({"input": ["hello", "the end"], "model": "x"})).json();
+    assert_eq!((&answer["object"], &answer["usage"]["prompt_tokens"]), (&json!("list"), &json!(12)));
+    let [a, b] = [0, 1].map(|i| {
+        let one = &answer["data"][i];
+        assert_eq!((&one["index"], &one["object"]), (&json!(i), &json!("embedding")));
+        numbers(&one["embedding"])
+    });
+    assert!(a.len() == 48 && a != b);
+    let near = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5);
+    let length = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    assert!((length(&a) - 1.0).abs() < 1e-5);
+    // As tokens, as bytes, without changing its length, and only its first values.
+    let ids = post(address, "/tokenize", json!({"content": "the end"})).json()["tokens"].clone();
+    for input in [ids.clone(), json!([ids])] {
+        assert!(near(&numbers(&ask(json!({"input": input})).json()["data"][0]["embedding"]), &b));
+    }
+    let packed = ask(json!({"input": "hello", "encoding_format": "base64"})).json();
+    assert_eq!(packed["data"][0]["embedding"].as_str().unwrap().len(), 256);
+    let raw = numbers(&ask(json!({"input": "hello", "embd_normalize": -1})).json()["data"][0]["embedding"]);
+    assert!(near(&raw.iter().map(|x| x / length(&raw)).collect::<Vec<_>>(), &a));
+    let short = numbers(&ask(json!({"input": "hello", "dimensions": 8})).json()["data"][0]["embedding"]);
+    assert!(near(&short, &a[..8].iter().map(|x| x / length(&a[..8])).collect::<Vec<_>>()));
+    // The one of llama.cpp.
+    let theirs = post(address, "/embedding", json!({"content": "hello"})).json();
+    assert!(near(&numbers(&theirs[0]["embedding"][0]), &a));
+    for wrong in [
+        json!({}), json!({"input": ""}), json!({"input": []}), json!({"input": ["a", ""]}), json!({"input": [[1], 2]}),
+        json!({"input": [99999]}), json!({"input": "a".repeat(513)}), json!({"input": "a", "dimensions": 49}),
+        json!({"input": "a", "encoding_format": "int8"}), json!({"input": {"a": 1}}),
+    ] {
+        assert_eq!(ask(wrong.clone()).status, 400, "{wrong}");
+    }
+    assert_eq!(ask(json!({"input": "a".repeat(512)})).status, 200);
+    for (path, body) in [
+        ("/v1/completions", json!({"prompt": "a"})), ("/completion", json!({"prompt": "a"})),
+        ("/v1/chat/completions", json!({"messages": [{"role": "user", "content": "a"}]})),
+        ("/v1/rerank", json!({"query": "a", "documents": ["b"]})),
+    ] {
+        assert_eq!(post(address, path, body).status, 501, "{path}");
+    }
+}
+
+#[test]
+fn vectors_of_tokens() {
+    let address = reader("small-nomic-bert", None);
+    assert_eq!(post(address, "/v1/embeddings", json!({"input": "hello"})).status, 400);
+    let all = post(address, "/embedding", json!({"input": ["hello", "a"]})).json();
+    assert_eq!([0, 1].map(|i| all[i]["embedding"].as_array().unwrap().len()), [5, 1]);
+}
+
+#[test]
+fn scores_of_pairs() {
+    let address = reader("small-bert", None);
+    let documents = ["the end", "hello there", "42"];
+    let answer = post(address, "/v1/rerank", json!({"query": "hello", "documents": documents})).json();
+    let results = answer["results"].as_array().unwrap();
+    let scores: Vec<f32> = results.iter().map(|r| r["relevance_score"].as_f64().unwrap() as f32).collect();
+    assert!(results.len() == 3 && scores.is_sorted_by(|a, b| a >= b), "{answer}");
+    let best = json!({"query": "hello", "documents": documents, "top_n": 1});
+    let best = post(address, "/rerank", best).json();
+    assert_eq!((best["results"].as_array().unwrap().len(), &best["results"][0]["index"]), (1, &results[0]["index"]));
+    // As in Text Embeddings Inference.
+    let theirs = post(address, "/rerank", json!({"query": "hello", "texts": documents, "return_text": true})).json();
+    let first = results[0]["index"].as_u64().unwrap() as usize;
+    assert_eq!((&theirs[0]["index"], &theirs[0]["text"]), (&json!(first), &json!(documents[first])));
+    for wrong in [json!({"documents": ["a"]}), json!({"query": "a"}), json!({"query": "a", "documents": []}), json!({"query": "a", "documents": [1]})] {
+        assert_eq!(post(address, "/rerank", wrong.clone()).status, 400, "{wrong}");
+    }
+    assert_eq!(post(address, "/v1/embeddings", json!({"input": "a"})).status, 501);
 }

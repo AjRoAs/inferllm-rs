@@ -27,8 +27,7 @@ pub(super) fn method(path: &str, given: &str) -> Option<&'static str> {
         "/props" | "/slots" | "/metrics" | "/lora-adapters" => Some("GET"),
         "/completion" | "/infill" | "/tokenize" | "/detokenize" | "/apply-template" => Some("POST"),
         "/chat/completions/input_tokens" | "/v1/chat/completions/input_tokens" => Some("POST"),
-        "/embedding" | "/embeddings" | "/v1/embeddings" => Some("POST"),
-        "/rerank" | "/reranking" | "/v1/rerank" | "/v1/reranking" => Some("POST"),
+        path if embed::is(path) => Some("POST"),
         _ => path.starts_with("/slots/").then_some("POST"),
     }
 }
@@ -621,7 +620,7 @@ pub(super) struct Tuned {
 }
 
 impl manage::Face {
-    fn strengths(&self) -> Vec<f32> {
+    pub(super) fn strengths(&self) -> Vec<f32> {
         self.strengths.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 }

@@ -1,6 +1,6 @@
 # Arquitecturas: un archivo cada una
 
-Es la fase 1 del [plan](PLAN.md). **Hecho:** el registro, un archivo para cada una de las 43 de hoy, el error por tensores que nadie lee y el archivo externo (fase 1b). **Sin hacer:** las piezas que ninguna de esas 43 usa.
+Es la fase 1 del [plan](PLAN.md). **Hecho:** el registro, un archivo para cada una de las 48 de hoy, el error por tensores que nadie lee y el archivo externo (fase 1b). **Sin hacer:** las piezas que ninguna de esas 48 usa.
 
 ## ¿Se puede?
 
@@ -177,7 +177,7 @@ En **negrita**, las que ya funcionan.
 | 1 | Ninguna o pequeñas: escalas, FFN sin compuerta, esquemas | 40 | **`llama`** (con Mixtral), **`gemma`**, **`gemma2`**, **`gemma3`**, **`hunyuan-dense`**, **`qwen2`**, **`qwen3`**, `aion`, `apertus`, **`arcee`**, `bitnet`, `chatglm`, `cogvlm`, `deci`, `domynedge`, **`ernie4_5`**, `exaone`, **`exaone4`**, **`glm4`**, `hrm_text`, `hunyuan_vl`, `internlm2`, `maincoder`, `muse-glimmer`, **`olmo2`**, `openelm`, `paddleocr`, `pangu-embedded`, `plamo`, `plamo3`, `qwen`, `qwen2vl`, `qwen3vl`, `ricursive`, **`seed_oss`**, `sensenova_u1`, **`smollm3`**, `spark2_5`, `talkie`, `xverse` |
 | 2 | LayerNorm, posiciones aprendidas, ALiBi | 21 | `baichuan`, `bloom`, `chameleon`, `codeshell`, **`cohere2`**, **`command-r`**, `falcon`, `gpt2`, **`gptneox`**, `jais`, `jais2`, `mpt`, **`nemotron`**, **`olmo`**, `orion`, **`phi2`**, `refact`, **`stablelm`**, `starcoder`, **`starcoder2`**, `vllm-decision2` |
 | 3 | Expertos en todas sus formas | 47 | **`mistral3`** (sin expertos), `afmoe`, `arctic`, `bailingmoe`, `bailingmoe2`, `beam`, `bienenelfe1`, `clef-omni`, **`cohere2moe`**, `dbrx`, `deepseek`, **`dots1`**, `ergo`, **`ernie4_5-moe`**, `exaone-moe`, `flint`, **`glm4moe`**, **`gpt-oss`**, **`granite`** (sin expertos), `granite_swa`, **`granitemoe`**, `graniteswitch`, `grok`, `grovemoe`, `hunyuan-moe`, `hy_v3`, `k2-horizon`, `kolibri1`, `laguna`, `llama4`, `maion-coder`, `maple`, `mellum`, `mimo2`, `minicpm`, `minicpm5_moe`, `minimax-m2`, `minimax-m3`, `muse-spark`, **`olmoe`**, **`phi3`** (hasta 4K o 16K), `phimoe`, **`qwen2moe`**, **`qwen3moe`**, `qwen3vlmoe`, `smallthinker`, `step35` |
-| 4 | Sin máscara causal, atención cruzada, difusión de texto | 16 | `bert`, `dream`, `eurobert`, `gemma-embedding`, `jina-bert-v2`, `jina-bert-v3`, `llama-embed`, `llada`, `llada-moe`, `modern-bert`, `neo-bert`, `nomic-bert`, `nomic-bert-moe`, `rnd1`, `t5`, `t5encoder` |
+| 4 | Sin máscara causal, atención cruzada, difusión de texto | 16 | **`bert`**, `dream`, **`eurobert`**, **`gemma-embedding`**, `jina-bert-v2`, `jina-bert-v3`, `llama-embed`, `llada`, `llada-moe`, **`modern-bert`**, `neo-bert`, **`nomic-bert`**, `nomic-bert-moe`, `rnd1`, `t5`, `t5encoder` |
 | 5 | MLA | 5 | **`deepseek2`** (con V3), `deepseek2-ocr`, `minicpm3`, `mistral4`, `plm` |
 | 6 | Estados recurrentes: Mamba 2, RWKV, delta, KDA, convolución corta | 28 | **`mamba`**, **`mamba2`**, **`rwkv7`**, **`granitehybrid`**, **`falcon-h1`**, **`jamba`**, **`qwen35`**, `arwkv7`, `bailingmoe3`, `clef`, `clover_moe`, `inkling2`, `inkling2_loop`, `kimi-linear`, `lfm2`, `lfm2moe`, `lfm3`, `metis16`, `minimax-01`, `nemotron_h`, `nemotron_h_moe`, `plamo2`, `quark`, `qwen35moe`, `qwen3next`, `rwkv6`, `rwkv6qwen2`, `zaya1` |
 | 7 | Embeddings por capa, capas en bucle | 4 | `gemma-embedding2`, `gemma3n`, `gemma4`, `nanbeige` |
@@ -203,6 +203,15 @@ También están en nivel `pequeño`, comprobadas del mismo modo (el GGUF de llam
 - **Las capas que adivinan varios tokens** (`nextn`, MTP) de DeepSeek V3 y GLM no se usan.
 - **`gpt-oss`** tiene en cada cabeza una puntuación fija que no mira a ningún token (`self_attn.sinks`). Sus pesos MXFP4 se leen del GGUF. El directorio de Hugging Face que los trae empaquetados (`gate_up_proj_blocks` y `_scales`, como los publicados) es un error: usa el GGUF. Uno en `bf16` o `f32` sí se abre. El servidor separa sus [canales](API.md#conversación); `chat` los enseña con sus marcas.
 - **`deepseek`** (V1) no está: transformers 5.27 no tiene su clase.
+
+Las cinco que leen en los dos sentidos (`bert`, `nomic-bert`, `modern-bert`, `eurobert` y `gemma-embedding`) no escriben: dan el vector de un texto o la puntuación de un par.
+
+- **Comprobado** con modelos pequeños contra transformers en `f64` (a menos de 1e-4): los estados de cada token y las puntuaciones, desde el directorio y desde el GGUF que escribe `convert`. Con modelos publicados, en [RESULTADOS.md](RESULTADOS.md#embeddings-y-rerank).
+- **`bert`** lee también RoBERTa, XLM-RoBERTa y CamemBERT. De CamemBERT no se ha probado ningún modelo.
+- **EmbeddingGemma** es un Gemma 3 con `use_bidirectional_attention`. Su directorio trae capas `Dense` en `modules.json`, y eso hoy es un error: usa el GGUF, que las trae dentro.
+- **Son un error:** los clasificadores de varias clases, los de `nomic-bert` y `eurobert`, un pooling que no sea `mean`, `cls` o `last`, y `gptq` y `awq`.
+- **Qwen3-Reranker** solo desde GGUF: su directorio es el de un modelo que escribe, y no dice que puntúe.
+- **Donde llama.cpp da otros números:** usa en `bert` la GELU aproximada, y transformers la exacta. En bge-reranker-v2-m3 son hasta 0,023 de diferencia en la puntuación.
 
 Las cinco con estado recurrente (`mamba2`, `rwkv7`, `granitehybrid`, `falcon-h1` y `jamba`):
 

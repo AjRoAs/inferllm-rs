@@ -181,6 +181,11 @@ fn names_after(mut remap: Remap, tied: bool, arch: &Arch, moe: bool, config: &Js
         }
     }
     let root = arch.root;
+    remap = (arch.first)(remap)?;
+    if root == "model" {
+        // Files of a model without its output, such as those that give vectors, have no prefix.
+        remap = remap.rename("^(layers|embed_tokens|norm)\\.", "model.$1.")?;
+    }
     if arch.outer.is_some() {
         remap = remap
             // Only the text: without what reads images or guesses several tokens at once.
@@ -436,6 +441,7 @@ impl Source {
             about["chat_template"] = template.into();
         }
         metadata.extend(vocabulary::tokenizer(dir, &about, &config)?);
+        metadata.extend(config::pooling(dir, arch)?);
         Ok(Source {
             weights,
             metadata,
@@ -466,6 +472,11 @@ impl Source {
 
     pub fn tokenizer(&self) -> Result<Tokenizer> {
         Tokenizer::from_metadata(&self.metadata)
+    }
+
+    /// The text that models such as Qwen3-Reranker read for a pair, for [`Tokenizer::pair`].
+    pub fn pairs(&self) -> Option<&str> {
+        self.metadata.get("tokenizer.chat_template.rerank").and_then(Value::as_str)
     }
 
     /// The chat template.

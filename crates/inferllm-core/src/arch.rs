@@ -4,6 +4,7 @@
 //! To add one, see `docs/ARQUITECTURAS.md`.
 
 mod arcee;
+mod bert;
 mod cohere2;
 mod cohere2moe;
 mod command_r;
@@ -12,12 +13,14 @@ mod dory2;
 mod dots1;
 mod ernie4_5;
 mod ernie4_5_moe;
+mod eurobert;
 mod exaone4;
 mod external;
 mod falcon_h1;
 mod gemma;
 mod gemma2;
 mod gemma3;
+mod gemma_embedding;
 mod glm4;
 mod glm4moe;
 mod gpt_oss;
@@ -31,7 +34,9 @@ mod llama;
 mod mamba;
 mod mamba2;
 mod mistral3;
+mod modern_bert;
 mod nemotron;
+mod nomic_bert;
 mod olmo;
 mod olmo2;
 mod olmoe;
@@ -59,7 +64,7 @@ use forja::io::gguf::Value;
 use forja::{DType, Error, Result, Tensor};
 use serde_json::Value as Json;
 
-static ALL: [&Arch; 43] = [
+static ALL: [&Arch; 48] = [
     &llama::ARCH,
     &mistral3::ARCH,
     &qwen2::ARCH,
@@ -103,6 +108,11 @@ static ALL: [&Arch; 43] = [
     &ernie4_5_moe::ARCH,
     &cohere2moe::ARCH,
     &gpt_oss::ARCH,
+    &bert::ARCH,
+    &nomic_bert::ARCH,
+    &modern_bert::ARCH,
+    &eurobert::ARCH,
+    &gemma_embedding::ARCH,
 ];
 
 /// Names of Hugging Face and what GGUF calls the same.
@@ -156,8 +166,12 @@ pub(crate) struct Arch {
     pub outside: Names,
     /// What GGUF adds to the weights of the norms.
     pub norm_offset: f32,
+    /// Each token also sees those after it, so the model does not write.
+    pub both_ways: bool,
     /// Some layers have no attention, and say so with 0 heads for the keys: see `Recurrent::instead`.
     pub some_attend: bool,
+    /// Changes of the names of Hugging Face that go before all the others.
+    pub first: fn(Remap) -> Result<Remap>,
     /// What else GGUF stores in another way, with `config.json`.
     pub remap: fn(Remap, &Json) -> Result<Remap>,
     /// What a file of `--arch` changes of all this.
@@ -175,6 +189,8 @@ impl Arch {
         same_rows: false,
         by_head: false,
         some_attend: false,
+        both_ways: false,
+        first: Ok,
         defaults: |_| {},
         translate: config::usual,
         activations: &[("hidden_act", &["silu"]), ("hidden_activation", &["silu"])],
@@ -188,7 +204,12 @@ impl Arch {
         root: "model",
         layer: &[COMMON, &[("post_attention_layernorm", "ffn_norm")]],
         alone: &[],
-        outside: &[("model.embed_tokens", "token_embd"), ("model.norm", "output_norm"), ("lm_head", "output")],
+        outside: &[
+            ("model.embed_tokens", "token_embd"),
+            ("model.norm", "output_norm"),
+            ("lm_head", "output"),
+            ("score", "cls.output"),
+        ],
         norm_offset: 0.0,
         remap: |remap, _| Ok(remap),
         plan: None,

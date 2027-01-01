@@ -10,6 +10,7 @@ mod wordpiece;
 pub(crate) use spm::byte_of;
 pub(crate) use wordpiece::LONGEST as LONGEST_WORD;
 
+use crate::model::Passage;
 use crate::source::Metadata;
 use forja::io::gguf::{Gguf, Value};
 use std::cmp::Reverse;
@@ -328,6 +329,10 @@ pub struct Tokenizer {
     pub add_bos: bool,
     /// What [`Tokenizer::encode`] puts last: models that read a whole text, such as BERT and T5, were trained with it.
     last: Option<u32>,
+    /// What closes a text for the models that give its vector: `last`, or the end that others were trained with for that.
+    closing: Option<u32>,
+    /// Two of those go between the texts of a pair, as in RoBERTa.
+    twice: bool,
     /// Takes the blanks before it, as in RoBERTa.
     mask: Option<u32>,
     pub fim: Fim,
@@ -563,6 +568,8 @@ impl Tokenizer {
             id(&format!("tokenizer.ggml.{key}_token_id")).or_else(known)
         });
         let fim = [prefix, suffix, middle, repository, file, pad];
+        let closing = last.or(eos.filter(|_| flag("tokenizer.ggml.add_eos_token") == Some(true)));
+        let twice = matches!(kind, Kind::Unigram(_)) || g.get("tokenizer.ggml.pre").and_then(Value::as_str) == Some("roberta-bpe");
         // In gpt-oss this one only ends a message, and others follow.
         let goes_on = |t: &str| t == "<|end|>" && ["<|return|>", "<|call|>"].iter().all(|&t| ids.contains_key(t));
         let named: Vec<u32> = ENDS.iter().filter(|t| !goes_on(t)).filter_map(|&t| ids.get(t).copied()).collect();
@@ -598,6 +605,8 @@ impl Tokenizer {
             eos,
             add_bos: flag("tokenizer.ggml.add_bos_token").unwrap_or(add_bos),
             last,
+            closing,
+            twice,
             mask,
             fim: Fim { prefix, suffix, middle, repository, file },
             tokens,
@@ -643,6 +652,45 @@ impl Tokenizer {
             .chain(self.encode_raw(text, parse_special))
             .chain(self.last)
             .collect()
+    }
+
+    /// A text for [`Model::vectors`](crate::Model::vectors), with the tokens that go around it. Special tokens written in it
+    /// are so, as in transformers.
+    pub fn passage(&self, text: &str) -> Passage {
+        let bos = self.bos.filter(|_| self.add_bos);
+        Passage::from(bos.into_iter().chain(self.encode_raw(text, true)).chain(self.closing).collect::<Vec<_>>())
+    }
+
+    /// Two texts for [`Model::scores`](crate::Model::scores): what is asked and what may answer it. `template` is that of
+    /// the models that write, with `{query}` and `{document}`: see [`Source::pairs`](crate::Source::pairs). Without it, special
+    /// tokens written in them are only text.
+    pub fn pair(&self, query: &str, document: &str, template: Option<&str>) -> Passage {
+        if let Some(template) = template {
+            // At once, for a text with the name of the other one.
+            let mut text = String::new();
+            let mut rest = template;
+            while let Some(at) = rest.find('{') {
+                let (before, after) = rest.split_at(at);
+                text += before;
+                rest = [("{query}", query), ("{document}", document)].iter().find_map(|(name, value)| {
+                    let rest = after.strip_prefix(name)?;
+                    text += value;
+                    Some(rest)
+                }).unwrap_or_else(|| {
+                    text.push('{');
+                    &after[1..]
+                });
+            }
+            return Passage::from(self.encode_raw(&(text + rest), true));
+        }
+        let mut tokens: Vec<u32> = self.bos.filter(|_| self.add_bos).into_iter().collect();
+        tokens.extend(self.encode_raw(query, false));
+        tokens.extend(self.closing);
+        let second = tokens.len();
+        tokens.extend(self.closing.filter(|_| self.twice));
+        tokens.extend(self.encode_raw(document, false));
+        tokens.extend(self.closing);
+        Passage { tokens, second }
     }
 
     /// [`Tokenizer::encode`] without the tokens it puts first and last, for text that continues other text.

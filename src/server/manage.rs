@@ -48,6 +48,8 @@ pub struct Wish {
     pub loops: Option<usize>,
     /// A chat template in Jinja in place of the one of the model.
     pub template: Option<String>,
+    /// What the vector of a text is made of, in place of what the file says.
+    pub pooling: Option<Pooling>,
     /// LoRA adapters, for all the texts.
     pub loras: Vec<Lora>,
     /// A small model that guesses what comes next: see [`Batch::draft`].
@@ -78,6 +80,13 @@ pub(super) struct Face {
     /// Bytes of the longest token.
     pub longest: usize,
     pub context: usize,
+    /// Why it does not write, if it only reads.
+    pub unable: Option<String>,
+    /// What the vector of a text is made of, and whether it gives scores to pairs of them.
+    pub pooling: Option<Pooling>,
+    pub ranks: bool,
+    /// What it reads for one of those pairs, for [`Tokenizer::pair`].
+    pub pairs: Option<String>,
     /// Whether it goes back only to some positions: see [`Text::mark`].
     pub linear: bool,
     /// Whether a small model, or what was written before, guesses for it.
@@ -182,6 +191,7 @@ impl Options {
         if self.copy_experts {
             source.copy_experts();
         }
+        let pairs = source.pairs().map(str::to_string);
         let (tokenizer, whole, naming) = (source.tokenizer()?, source.config()?.context, source.naming()?);
         let template = match &wish.template {
             Some(text) => Some(source.template_of(text)?),
@@ -216,7 +226,8 @@ impl Options {
         };
         let model = catch_unwind(AssertUnwindSafe(place));
         let model = model.unwrap_or_else(|_| Err(forja::Error::Format("the model is not valid".into())));
-        let (model, draft) = model.and_then(|model| model).inspect_err(|_| release(&setup))?;
+        let (mut model, draft) = model.and_then(|model| model).inspect_err(|_| release(&setup))?;
+        model.config.pooling = wish.pooling.or(model.config.pooling);
         let print = match &self.disk {
             Some(dir) => {
                 directory(dir)?;
@@ -233,6 +244,10 @@ impl Options {
             vocabulary: model.vocabulary(),
             longest: tokenizer.longest(),
             context,
+            unable: model.writes().err().map(|why| why.to_string()),
+            pooling: model.config.pooling,
+            ranks: model.ranks(),
+            pairs,
             linear: !model.session(None).can_rewind(),
             drafts: draft.is_some() || self.ngram.is_some(),
             about: setup.describe(),
@@ -794,7 +809,7 @@ impl Host<'_> {
                 let room = !state.tight && state.loaded.len() < self.options.models_max.max(1);
                 if room || state.loaded.is_empty() || state.loaded.iter().any(|face| state.idle(face)) {
                     (state.loading, state.tight, tried) = (Some(wish.path.clone()), false, true);
-                    let _ = self.changes.send(Change::Load(wish.clone(), true));
+                    let _ = self.changes.send(Change::Load(Box::new(wish.clone()), true));
                 }
             }
             drop(state);
@@ -847,7 +862,7 @@ impl Host<'_> {
                 }
                 state.loading = Some(wish.path.clone());
                 state.failed = None;
-                let _ = self.changes.send(Change::Load(wish, false));
+                let _ = self.changes.send(Change::Load(Box::new(wish), false));
             }
             "/models/unload" => {
                 let name = text("model")?;

@@ -5,7 +5,7 @@ use forja::io::{Adapter, Recipe, gguf};
 use forja::{Device, Setup, Tensor};
 use forja::nn::KvPool;
 use inferllm_rs::model::{Next, Part};
-use inferllm_rs::{Lora, Source, gguf_names};
+use inferllm_rs::{Lora, Passage, Pooling, Source, gguf_names};
 use std::path::PathBuf;
 
 /// One of each architecture at least, and Dory 2.0 apart.
@@ -60,6 +60,17 @@ const MODELS: [&str; 50] = [
     "small-cohere2moe",
     "small-cohere2moe-sigmoid",
     "small-gpt-oss",
+];
+
+/// Those that give the vector of a text or the score of a pair.
+const ENCODERS: [&str; 7] = [
+    "small-bert",
+    "small-xlm-roberta",
+    "small-nomic-bert",
+    "small-modern-bert",
+    "small-eurobert",
+    "small-gemma-embedding",
+    "small-qwen3-score",
 ];
 
 /// Those with experts.
@@ -128,6 +139,7 @@ fn every_architecture_has_a_small_model() {
         source.metadata["general.architecture"].as_str().unwrap().to_string()
     };
     let mut have: Vec<String> = MODELS.iter().map(|name| of(dir(name))).collect();
+    have.extend(ENCODERS.iter().map(|name| of(dir(name))));
     have.extend(["small-dory", "small-rwkv7"].map(|name| of(dir(name).join("model.gguf"))));
     for arch in inferllm_rs::architectures() {
         assert!(have.iter().any(|a| a == arch), "{arch} has no small model: see scripts/gen_small_models.py");
@@ -204,6 +216,74 @@ fn logits_are_those_of_transformers() {
             &format!("{name}, again"),
         );
         assert_eq!((session.truncate(100), session.len()), (at, at));
+    }
+}
+
+/// The states of a text, alone and with others, and its score, from the directory and from its copy in GGUF.
+#[test]
+fn whole_texts_are_those_of_transformers() {
+    for name in ENCODERS {
+        let text = std::fs::read_to_string(dir(name).join("states.json")).unwrap();
+        let case: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let tokens: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
+        let want: Vec<Vec<f32>> = serde_json::from_value(case["states"].clone()).unwrap();
+        let pair = Passage { tokens: tokens.clone(), second: case["second"].as_u64().unwrap() as usize };
+        let other = Passage::from(tokens[3..20].to_vec());
+        let path = std::env::temp_dir().join(format!("inferllm-{name}-{}.gguf", std::process::id()));
+        Source::open(dir(name), &Setup::default()).unwrap().save(&path).unwrap();
+        if ["small-bert", "small-nomic-bert", "small-xlm-roberta"].contains(&name) {
+            // llama.cpp does not open it without this.
+            let kinds = u64::from(name != "small-xlm-roberta") + 1;
+            let count = Source::open(&path, &setup()).unwrap().metadata.get("tokenizer.ggml.token_type_count").and_then(gguf::Value::as_u64);
+            assert_eq!(count, Some(kinds), "{name}");
+        }
+        for from in [dir(name), path.clone()] {
+            let mut model = Source::open(&from, &setup()).unwrap().load().unwrap();
+            let ranks = case["score"].is_number();
+            assert_eq!((model.ranks(), model.writes().is_ok()), (ranks, false), "{name}");
+            if let Some(want) = case["score"].as_f64() {
+                for pairs in [&[pair.clone()][..], &[other.clone(), pair.clone()]] {
+                    close(&model.scores(pairs).unwrap()[pairs.len() - 1..], &[want as f32], &format!("{name}, score"));
+                }
+                assert!(model.vectors(std::slice::from_ref(&pair), Pooling::Mean).is_err(), "{name}");
+            } else {
+                assert!(model.scores(std::slice::from_ref(&pair)).is_err(), "{name}");
+            }
+            // The file does not say how to make vectors, as it has a classifier.
+            model.config.pooling = Some(Pooling::Mean);
+            let alone = model.vectors(std::slice::from_ref(&pair), Pooling::None).unwrap();
+            close(&alone[0].to_vec(), &want.concat(), &format!("{name}, states"));
+            let mean: Vec<f32> = (0..want[0].len()).map(|i| want.iter().map(|row| row[i]).sum::<f32>() / want.len() as f32).collect();
+            for (pooling, want) in [(Pooling::First, &want[0]), (Pooling::Last, &want[31]), (Pooling::Mean, &mean)] {
+                let all = model.vectors(&[other.clone(), pair.clone(), other.clone()], pooling).unwrap();
+                close(&all[1].to_vec(), want, &format!("{name}, {pooling:?}"));
+                assert_eq!(all[0].shape(), [1, model.vector_size()]);
+                close(&all[0].to_vec(), &all[2].to_vec(), &format!("{name}, {pooling:?} of the others"));
+            }
+            assert!(model.vectors(&[Passage::default()], Pooling::Mean).is_err());
+            assert!(model.vectors(&[vec![5; model.config.context + 1].into()], Pooling::Mean).is_err());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+/// A text longer than what goes through the layers at once: in parts, or with the scores of attention in parts.
+#[test]
+fn long_texts_in_parts() {
+    let tokens: Vec<u32> = (0..1100).map(|i| (7 * i * i + 3 * i + 5) % 256).collect();
+    for name in ["small-gemma-embedding", "small-eurobert", "small-qwen3-score"] {
+        let mut model = Source::open(dir(name), &setup()).unwrap().load().unwrap();
+        (model.config.context, model.config.pooling) = (2048, Some(Pooling::Mean));
+        let states = |tokens: &[u32]| model.vectors(&[tokens.to_vec().into()], Pooling::None).unwrap()[0].to_vec();
+        let (all, size) = (states(&tokens), model.config.embd);
+        assert_eq!(all.len(), 1100 * size);
+        let mean = model.vectors(&[tokens.clone().into()], Pooling::Mean).unwrap()[0].to_vec();
+        let want: Vec<f32> = (0..size).map(|i| all.iter().skip(i).step_by(size).sum::<f32>() / 1100.0).collect();
+        close(&mean, &want, &format!("{name}, mean"));
+        // What each one sees does not reach the other end, or does not see what comes after.
+        if name == "small-qwen3-score" {
+            close(&all[..500 * size], &states(&tokens[..500]), name);
+        }
     }
 }
 

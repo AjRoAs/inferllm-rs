@@ -13,6 +13,7 @@
 //! page of outside pretends to be local.
 
 mod anthropic;
+mod embed;
 mod llama;
 mod manage;
 mod metrics;
@@ -22,11 +23,11 @@ mod formats;
 
 pub use manage::{Loaded, Wish, from_hub};
 
-use crate::batch::{self, Batch, Event, Extra, Request as Text, Working};
+use crate::batch::{self, Batch, Event, Extra, Pass, Request as Text, Working};
 use crate::grammar::{Grammar, Trigger};
 use crate::http::{Bad, Connection, Request};
 use crate::sample::random_seed;
-use crate::{Model, Sampler, Source, Template, TextStream, TokenLogprob, Tokenizer};
+use crate::{Model, Passage, Pooling, Sampler, Source, Template, TextStream, TokenLogprob, Tokenizer};
 use forja::DType;
 use forja::io::Adapter;
 use serde_json::{Map, Value as Json, json};
@@ -114,13 +115,15 @@ enum Order {
     Adapt(String, Box<Adapter>, Sender<Result<(), String>>),
     /// Frees the adapter of a place.
     Forget(usize),
+    /// Texts to read whole, and where their vectors or scores go.
+    Read(Vec<Passage>, embed::Wanted, Sender<Result<Vec<Vec<f32>>, String>>),
     Quit,
 }
 
 /// What the thread that loads models is told.
 enum Change {
     /// With `true`, without cutting the answers of others: if it cannot be, nothing changes.
-    Load(Wish, bool),
+    Load(Box<Wish>, bool),
     /// All of them without one.
     Unload(Option<Arc<manage::Face>>),
 }
@@ -309,6 +312,14 @@ fn run(
                     if let Err(e) = batch.unload_adapter(place) {
                         eprintln!("{}: {e}", face.name);
                     }
+                    continue;
+                }
+                Order::Read(texts, wanted, answer) => {
+                    let (start, tokens) = (Instant::now(), texts.iter().map(|t| t.tokens.len()));
+                    let pass = Pass { read: tokens.clone().sum(), busy: 1, longest: tokens.max().unwrap_or(0), ..Pass::default() };
+                    let done = forja::attempt(|| wanted.of(batch.model(), &texts)).and_then(|done| done).map_err(|e| e.to_string());
+                    metrics.lock().unwrap_or_else(PoisonError::into_inner).add(pass, start.elapsed(), &[]);
+                    let _ = answer.send(done);
                     continue;
                 }
                 Order::Quit => break 'all,
@@ -568,7 +579,7 @@ impl Host<'_> {
         let mut running: Vec<Seat> = first.into_iter().map(|loaded| self.seat(threads, loaded)).collect();
         for change in changes {
             let (wish, gentle) = match change {
-                Change::Load(wish, gentle) => (wish, gentle),
+                Change::Load(wish, gentle) => (*wish, gentle),
                 Change::Unload(face) => {
                     let one = |seat: &Seat| face.as_ref().is_none_or(|face| Arc::ptr_eq(&seat.0, face));
                     while let Some(at) = running.iter().position(one) {
@@ -950,6 +961,10 @@ impl Server<'_> {
     /// Answers what needs a model.
     fn write(&self, c: &mut Connection, r: &Request, path: &str, headers: &[(&str, &str)]) -> Result<Reply, Refusal> {
         let chat = path == "/v1/chat/completions";
+        let writes = chat || anthropic::is(path) || responses::is(path) || ["/v1/completions", "/completion", "/infill"].contains(&path);
+        if let Some(why) = self.face.unable.as_ref().filter(|_| writes) {
+            return Err(Refusal(501, why.clone(), None));
+        }
         if anthropic::is(path) {
             return self.anthropic(c, r, path, headers);
         }
@@ -959,6 +974,9 @@ impl Server<'_> {
         if chat || path == "/v1/completions" {
             let ask = self.ask(&self.body(&r.body)?, chat)?;
             return Ok(Reply::Sent(self.generate(c, r, headers, ask)));
+        }
+        if embed::is(path) {
+            return self.read(path, &object(&r.body)?, &|| c.gone()).map(Reply::Whole);
         }
         Ok(match self.llama(path, r)? {
             llama::Reply::Whole(body) => Reply::Whole(body),

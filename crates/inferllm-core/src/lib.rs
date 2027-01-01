@@ -28,7 +28,7 @@ pub use arch::{architectures, load_architecture};
 pub use batch::Batch;
 pub use chat::Chat;
 pub use grammar::Grammar;
-pub use model::{Config, Model, RopeScaling, Session};
+pub use model::{Config, Model, Passage, Pooling, RopeScaling, Session, normalize};
 pub use sample::{Sampler, TokenLogprob};
 pub use source::{Lora, Naming, Source, gguf_names};
 pub use stream::TextStream;

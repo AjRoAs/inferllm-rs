@@ -33,7 +33,10 @@ inferllm-rs serve -m modelo.gguf --device cuda:0 --parallel 4 -c 8192   # http:/
 | `/lora-adapters` | GET, POST | Los de `--lora` y `--lora-scaled`, y [cambiar su fuerza](#adaptadores-lora) |
 | `/v1/load_lora_adapter`, `/v1/unload_lora_adapter` | POST | [Cargar y quitar adaptadores en marcha](#cargarlos-en-marcha) |
 | `/health`, `/v1/health` | GET | `{"status": "ok"}`, también sin modelo cargado. Con la página web, lo único que no pide la clave |
-| `/embedding`, `/embeddings`, `/v1/embeddings`, `/rerank`, `/reranking`, `/v1/rerank`, `/v1/reranking`, `/slots/N` | | 501 |
+| `/v1/embeddings` | POST | [Vectores de textos](#vectores-de-textos), forma de OpenAI |
+| `/embedding`, `/embeddings` | POST | Lo mismo, forma de llama.cpp |
+| `/v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking` | POST | [Ordenar textos](#ordenar-textos) según lo que responden a una pregunta |
+| `/slots/N` | | 501 |
 
 `/completions` es la ruta de llama.cpp y `/v1/completions` la de OpenAI: no responden lo mismo.
 
@@ -382,6 +385,41 @@ Con varios textos, la respuesta es una lista.
 ### `/infill`
 
 Rellena entre `input_prefix` e `input_suffix`, los dos obligatorios. `prompt` se añade tras el prefijo, e `input_extra` es una lista de `{"filename": ..., "text": ...}` con otros archivos. Admite las opciones de `/completion`. Alrededor del cursor lee como mucho 2048 tokens, o medio contexto si es menos; lo que sobra se corta. Si el modelo no tiene tokens para esto (FIM), da 501.
+
+## Vectores de textos
+
+`/v1/embeddings`, con un modelo de embeddings (BERT, Nomic Embed, ModernBERT, EmbeddingGemma, Qwen3-Embedding...):
+
+```sh
+curl http://127.0.0.1:8080/v1/embeddings -d '{"input": ["hola", "adiós"]}'
+```
+
+| Campo | Qué hace |
+|---|---|
+| `input` (o `content`) | Un texto, una lista de tokens, o una lista de hasta 2048 de cualquiera de los dos. Los tokens se leen tal cual, sin añadir los de los extremos |
+| `encoding_format` | `float` o `base64` (`f32` en little endian) |
+| `dimensions` | Solo los primeros valores, normalizados después. Úsalo con modelos entrenados para eso; llama.cpp no lo tiene |
+| `embd_normalize` | 2 (por defecto): longitud 1. -1: sin normalizar. 0: el valor mayor es 32760. Otro: norma p |
+
+- **De qué estados sale el vector** (`mean`, `cls` o `last`) lo dice el archivo. Si no lo dice, hace falta `--pooling`; sin él, `/v1/embeddings` responde 400.
+- **Prefijos:** el servidor no los añade. Los que pida el modelo (`query: `, `search_document: `...) van en el texto.
+- **Un texto más largo que el contexto es un error**, no se recorta.
+- `/embedding` responde `[{"index", "embedding": [[...]]}]`. Con `--pooling none`, o si no hay otro, da un vector por token, sin normalizar.
+- Con un adaptador que nombra la petición, o con la fuerza de los de `--lora` cambiada, responde 501.
+- Los modelos que solo leen responden 501 a las rutas que escriben.
+
+## Ordenar textos
+
+`/v1/rerank`, con un modelo que puntúa pares (bge-reranker, los cross-encoder de BERT, ModernBERT o RoBERTa, y Qwen3-Reranker en GGUF):
+
+```sh
+curl http://127.0.0.1:8080/v1/rerank -d '{"query": "¿Capital de Francia?", "documents": ["París", "Berlín"], "top_n": 1}'
+```
+
+Responde `results`, de más a menos `relevance_score`, con el `index` de cada documento. Con `texts` en lugar de `documents` responde como Text Embeddings Inference: una lista con `index`, `score` y, con `return_text`, `text`.
+
+- **La puntuación es la del modelo, sin pasar por una sigmoide**, como en llama.cpp. En Qwen3-Reranker es una probabilidad.
+- **El par se escribe como en transformers:** con el separador del final y, en BERT, con el segundo texto marcado como tal. llama.cpp omite las dos cosas si el GGUF no trae plantilla, así que puntúa distinto.
 
 ## Tokens
 

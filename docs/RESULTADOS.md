@@ -636,6 +636,37 @@ Las diferencias son menores que las que hay entre dos rondas del mismo programa.
 
 Sin probar: un modelo publicado de las otras arquitecturas (V3, R1 y gpt-oss entre ellas), y textos largos.
 
+## Embeddings y rerank
+
+1-1-2027, en CPU y con los pesos en `f32`. Siete textos en varios idiomas, uno a uno en la referencia y juntos aquí. **En GPU no se han probado los modelos publicados;** los pequeños, en `gpu:0` con Vulkan por software (llvmpipe).
+
+Contra transformers 5.27.1 en `f32`, con `scripts/compare_embeddings.py`. Diferencia máxima en un valor del vector, o en la puntuación:
+
+| Modelo | Da | Diferencia |
+|---|---|---:|
+| all-MiniLM-L6-v2 | vector, `mean` | 1,2e-7 |
+| multilingual-e5-small | vector, `mean` | 1,0e-7 |
+| nomic-embed-text-v1.5 | vector, `mean` | 1,2e-7 |
+| gte-modernbert-base | vector, `cls` | 3,0e-7 |
+| Qwen3-Embedding-0.6B | vector, `last` | 1,9e-7 |
+| ms-marco-MiniLM-L6-v2 | puntuación | 2,8e-6 |
+| stsb-roberta-base | puntuación | 4,8e-6 |
+| stsb-distilroberta-base | puntuación | 1,4e-6 |
+| bge-reranker-base | puntuación | 5,8e-6 |
+| gte-reranker-modernbert-base | puntuación | 9,9e-6 |
+
+Contra llama.cpp, con GGUF publicados:
+
+| Modelo | Resultado |
+|---|---|
+| bge-small-en-v1.5 `f16`, nomic-embed-text-v1.5 `f16` | Coseno de 0,999999 o más |
+| embeddinggemma-300M `Q8_0` | Coseno de 0,9996 o más; 1,000000 con los mismos pesos pasados a `f32` |
+| Qwen3-Embedding-0.6B `Q8_0` | Coseno de 0,9993 o más |
+| Qwen3-Reranker-0.6B `Q8_0` | Misma probabilidad a 0,0005, y a 0,00005 con los pesos en `f32` |
+| bge-reranker-v2-m3 `Q8_0` | Hasta 0,14 en la puntuación. Con los pesos en `f32`, 0,023, y 0,0016 si aquí se usa también la GELU aproximada |
+
+Los GGUF que escribe `convert` de all-MiniLM-L6-v2, multilingual-e5-small, gte-modernbert-base y nomic-embed-text-v1.5 abren en llama.cpp y dan los mismos vectores: coseno de 0,999999 o más.
+
 ## Dory 2.0 (`dory2`)
 
 30 de diciembre de 2026. NVIDIA-Nemotron-Labs-Dory2.0-4B en BF16, contra el pull request 32766 de llama.cpp (commit 9873889, CPU), que es la única referencia que lee este archivo.

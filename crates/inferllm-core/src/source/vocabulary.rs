@@ -411,21 +411,25 @@ pub(super) fn tokenizer_metadata(
     };
     // A template that starts with a special token is what adds BOS. Models that read whole texts, such as RoBERTa,
     // close them with their separator.
-    let (mut first, mut closing) = (None, None);
+    let (mut first, mut closing, mut end, mut roberta) = (None, None, None, false);
     for step in steps(&file["post_processor"], "processors") {
         let special = |part: Option<&Json>| ids.get(part?["SpecialToken"]["id"].as_str()?).copied();
         if step["type"] == "RobertaProcessing" {
-            (first, closing) = (step["cls"][1].as_u64(), step["sep"][1].as_u64());
+            (first, closing, roberta) = (step["cls"][1].as_u64(), step["sep"][1].as_u64(), true);
         } else if let Some(all) = step["single"].as_array() {
             first = first.or(special(all.first()));
-            closing = closing.or(special(all.last()).filter(|&id| Some(id) == named("sep_token")));
+            let last = special(all.last().filter(|_| all.len() > 1));
+            closing = closing.or(last.filter(|&id| Some(id) == named("sep_token")));
+            // Of the models that give vectors, whose end may not be that of what they write.
+            end = last.filter(|_| closing.is_none());
         }
     }
     // Several in LLaMA 3. The tokenizer knows the others by their names.
     let number = |key: &str| config[key].as_u64().or(config[key][0].as_u64());
     let special = [
         ("bos_token_id", first.or(named("bos_token")).or(number("bos_token_id"))),
-        ("eos_token_id", named("eos_token").or(number("eos_token_id"))),
+        ("eos_token_id", end.or(named("eos_token")).or(number("eos_token_id"))),
+        ("eot_token_id", end.and(named("eos_token"))),
         ("unknown_token_id", named("unk_token")),
         ("padding_token_id", named("pad_token").or(number("pad_token_id"))),
         ("seperator_token_id", closing),
@@ -434,6 +438,10 @@ pub(super) fn tokenizer_metadata(
     let mut out = Metadata::new();
     let mut put = |key: &str, v: Value| out.insert(format!("tokenizer.ggml.{key}"), v);
     put("add_sep_token", Value::Bool(closing.is_some()));
+    // llama.cpp closes a text of BPE only with this one.
+    if end.is_some() || closing.is_some() && closing == named("eos_token").or(number("eos_token_id")) {
+        put("add_eos_token", Value::Bool(true));
+    }
     if sentencepiece {
         let (prefix, scheme) = space_prefix(file, about, config)?;
         put("model", Value::String("llama".into()));
@@ -462,7 +470,8 @@ pub(super) fn tokenizer_metadata(
         let split = SPLITS.iter().find(|(r, _)| *r == cuts);
         let (_, pre) = split.ok_or_else(|| wrong(format!("words cut by {cuts:?} are not supported")))?;
         put("model", Value::String("gpt2".into()));
-        put("pre", Value::String(pre.to_string()));
+        // The same words, and GGUF's only sign of how it joins two texts.
+        put("pre", Value::String(if roberta && *pre == "gpt-2" { "roberta-bpe" } else { pre }.into()));
         let merges = merges()?.into_iter().map(|(a, b)| Value::String(format!("{a} {b}")));
         put("merges", Value::Array(merges.collect()));
     }
@@ -680,7 +689,7 @@ fn base64(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::Tokenizer;
+    use crate::{Passage, Tokenizer};
 
     pub fn small_tokenizer() -> Json {
         json!({
@@ -788,6 +797,18 @@ pub(super) mod tests {
         let t = read(&plain, &about, &config).unwrap();
         assert_eq!((t.encode("a", false), t.encode(" a", false)), (vec![9, 2, 0, 8], vec![9, 2, 0, 8]));
         assert_eq!((t.encode_raw("a", false), t.encode_chat("a")), (vec![2, 0], vec![9, 2, 0]));
+        // For a model that gives vectors or scores: RoBERTa closes the first of a pair twice.
+        assert_eq!(t.passage("a"), vec![9, 2, 0, 8].into());
+        assert_eq!(t.pair("a", "b", None), Passage { tokens: vec![9, 2, 0, 8, 8, 2, 1, 8], second: 4 });
+        // Each text goes once, whatever it says.
+        let pair = t.pair("{document}", "b{query}", Some("a{query}{x}{document}a"));
+        assert_eq!(pair, t.encode_raw("a{document}{x}b{query}a", true).into());
+        // The end that Qwen3-Embedding adds, which is not that of what it writes.
+        let special = |id: &str| json!({"SpecialToken": {"id": id, "type_id": 0}});
+        let mut ends = plain.clone();
+        ends["post_processor"] = json!({"type": "TemplateProcessing", "single": [{"Sequence": {"id": "A", "type_id": 0}}, special("<tool>")]});
+        let t = read(&ends, &about, &config).unwrap();
+        assert_eq!((t.encode("a", false), t.passage("a")), (vec![2, 0], vec![2, 0, 7].into()));
         let mask = json!({"id": 12, "content": "<mask>", "lstrip": true, "special": true});
         plain["added_tokens"].as_array_mut().unwrap().push(mask);
         let t = read(&plain, &about, &json!({"vocab_size": 13})).unwrap();

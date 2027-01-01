@@ -197,6 +197,25 @@ MODELS = {
                              truncate=False, original_max_position_embeddings=16)))),
     "nemotron": (t.NemotronForCausalLM, lambda: t.NemotronConfig(**usual(head_dim=16, attention_bias=True))),
 }
+# Those that read a whole text at once, and what gives its states. Their case has the states of a pair of texts and, if they
+# have a classifier, its score.
+def encoder(**more):
+    return usual(pad_token_id=1, num_labels=1, **{"num_key_value_heads": 4, **more})
+
+
+ENCODERS = {
+    "bert": (t.BertForSequenceClassification, lambda: t.BertConfig(**encoder())),
+    "xlm-roberta": (t.XLMRobertaForSequenceClassification, lambda: t.XLMRobertaConfig(**encoder(type_vocab_size=1))),
+    "nomic-bert": (t.NomicBertModel, lambda: t.NomicBertConfig(**encoder())),
+    # A window shorter than the text.
+    "modern-bert": (t.ModernBertForSequenceClassification, lambda: t.ModernBertConfig(**encoder(
+        num_hidden_layers=5, local_attention=8, classifier_pooling="mean"))),
+    "eurobert": (t.EuroBertModel, lambda: t.EuroBertConfig(**encoder(num_key_value_heads=2))),
+    "gemma-embedding": (t.Gemma3TextModel, lambda: t.Gemma3TextConfig(**encoder(
+        **{**GEMMA, "sliding_window": 8}, num_key_value_heads=1, num_hidden_layers=7, use_bidirectional_attention=True))),
+    # It writes, and here it gives a score.
+    "qwen3-score": (t.Qwen3ForSequenceClassification, lambda: t.Qwen3Config(**encoder(num_key_value_heads=2, head_dim=16))),
+}
 # Those whose text is a part of a model that also reads images, with the parts that a text does not use.
 OUTER = {"qwen35": "qwen3_5", "gemma3": "gemma3", "mistral3": "mistral3"}
 # Those whose published files have each expert apart.
@@ -235,12 +254,16 @@ def byte_chars():
 
 def exact(model, ids):
     """The logits in f64, also where the model converts to f32 inside."""
+    return widely(lambda: model(torch.tensor([ids])).logits[0])
+
+
+def widely(run):
     real_float, real_to = torch.Tensor.float, torch.Tensor.to
     wide = lambda a: torch.float64 if a is torch.float32 else a
     torch.Tensor.float = torch.Tensor.double
     torch.Tensor.to = lambda t, *a, **k: real_to(t, *map(wide, a), **{n: wide(x) for n, x in k.items()})
     try:
-        return model(torch.tensor([ids])).logits[0]
+        return run()
     finally:
         torch.Tensor.float, torch.Tensor.to = real_float, real_to
 
@@ -257,7 +280,7 @@ def fill(name, key, p):
         p.copy_(torch.linspace(-2.0, 0.2, p.numel()))
     elif key.endswith(".D"):
         p.copy_(1.0 + 0.2 * torch.randn_like(p))
-    elif "norm" in key:
+    elif "norm" in key or "LayerNorm" in key:
         zero = name.startswith(("gemma", "nemotron")) or name == "qwen35" and "linear_attn.norm" not in key
         p.copy_((0.0 if zero else 1.0) + (0.3 if first else 0.2) * torch.randn_like(p))
     elif "gate" in key and name == "mixtral" or key.endswith(("mlp.gate.weight", "router.weight")):
@@ -361,10 +384,38 @@ def write(name, out):
     print(name, tuple(logits.shape), float(logits.std()), sum(f.stat().st_size for f in target.iterdir()))
 
 
+def write_encoder(name, out):
+    cls, config = ENCODERS[name][0], ENCODERS[name][1]()
+    config._attn_implementation = "eager"
+    ids, second = [(7 * i * i + 3 * i + 5) % 256 for i in range(32)], 13
+    torch.manual_seed(7)
+    model = cls(config).to(torch.float32).eval()
+    with torch.no_grad():
+        for key, p in model.named_parameters():
+            fill(name, key, p)
+        tensors = {k: v.clone().contiguous() for k, v in model.state_dict().items()}
+        model = model.double()
+        kinds = {}
+        if getattr(config, "type_vocab_size", 1) > 1:
+            kinds = dict(token_type_ids=torch.tensor([[int(i >= second) for i in range(len(ids))]]))
+        states = widely(lambda: model.base_model(torch.tensor([ids]), **kinds).last_hidden_state[0])
+        case = dict(ids=ids, second=second, states=[[round(x, 5) for x in row] for row in states.tolist()])
+        if "Classification" in cls.__name__:
+            case["score"] = round(widely(lambda: model(torch.tensor([ids]), **kinds).logits[0, 0]).item(), 5)
+    target = out / f"small-{name}"
+    target.mkdir(parents=True, exist_ok=True)
+    save_file(tensors, target / "model.safetensors", metadata={"format": "pt"})
+    config.architectures = [cls.__name__]
+    config.save_pretrained(target)
+    write_tokenizer(name, target)
+    (target / "states.json").write_text(json.dumps(case))
+    print(name, tuple(states.shape), float(states.std()), case.get("score"), sum(f.stat().st_size for f in target.iterdir()))
+
+
 if __name__ == "__main__":
     args = argparse.ArgumentParser()
     args.add_argument("--out", type=pathlib.Path, default=pathlib.Path(__file__).parent.parent / "tests/data")
     args.add_argument("names", nargs="*", metavar="NAME")
     args = args.parse_args()
-    for name in args.names or MODELS:
-        write(name, args.out)
+    for name in args.names or [*MODELS, *ENCODERS]:
+        (write if name in MODELS else write_encoder)(name, args.out)

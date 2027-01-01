@@ -32,7 +32,7 @@ A 1 de enero de 2027. La columna de llama.cpp sale de leer sus fuentes (las de l
 | Otros expertos | 🟡 dots.llm1 | MiniMax, Kimi, Grok, DBRX, Hunyuan MoE... |
 | Recurrentes | ✅ Mamba, Mamba 2, RWKV 7 | RWKV 6, LFM 2, Kimi Linear |
 | Híbridas | ✅ Falcon-H1, Jamba | Plamo 2, Zaya |
-| Encoders y embeddings | | BERT, ModernBERT, T5, Jina, Nomic |
+| Encoders y embeddings | ✅ BERT, RoBERTa, XLM-R, ModernBERT, Nomic Embed, EuroBERT, EmbeddingGemma, Qwen3-Embedding | T5, Jina, NeoBERT, Nomic con expertos |
 | Difusión de texto | | Dream, LLaDA |
 | **Una que el programa no trae** | ✅ `--arch ARCHIVO.json`, sin recompilar; llama.cpp no lo tiene | |
 
@@ -111,7 +111,7 @@ Proporción frente a llama.cpp: más de 1, gana inferllm-rs. Son medidas de fech
 | Prompt largo que no frena a los demás, por tiempo medido | ✅ 🟡 sin medir en una GPU | 🟡 trozo de tamaño fijo |
 | Herramientas y razonamiento: Qwen, GLM, DeepSeek, Kimi, MiniMax, Mistral, Gemma, LLaMA | ✅ contra sus plantillas | ✅ |
 | Los de gpt-oss | 🟡 contra su plantilla, sin el modelo | ✅ |
-| Embeddings y rerank | ❌ | ✅ |
+| Embeddings y rerank | ✅ | ✅ |
 | Imagen, sonido y voz | ❌ | ✅ |
 | HTTPS, servidores MCP | ❌ | ✅ |
 | Traducción sin conexión (OPUS-MT, MADLAD, Hy-MT2) | ✅ `translate` | ❌ |

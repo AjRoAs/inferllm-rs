@@ -18,10 +18,11 @@ const RUN: &[&str] =
     &["generate", "chat", "serve", "margin", "logprobs", "bench", "perplexity", "imatrix", "gptq", "awq"];
 /// Not `gptq` and `awq`, which copy the tensors that they do not quantize from the files.
 const ADAPT: &[&str] =
-    &["generate", "chat", "serve", "margin", "logprobs", "bench", "perplexity", "imatrix", "convert"];
+    &["generate", "chat", "serve", "embed", "rerank", "margin", "logprobs", "bench", "perplexity", "imatrix", "convert"];
 /// Those that take a GGUF file, which is what `-hf` downloads.
 const HUB: &[&str] = &[
     "generate", "chat", "serve", "margin", "logprobs", "bench", "perplexity", "imatrix", "convert", "tokenize", "template",
+    "embed", "rerank",
 ];
 const ALL: &[&str] = &[];
 
@@ -61,15 +62,18 @@ const OPTIONS: &[Opt] = &[
     with(&["--lora"], ADAPT),
     with(&["--lora-scaled"], ADAPT),
     with(&["-t", "--threads"], ALL),
-    with(&["-p", "--prompt"], &["generate", "chat", "margin", "logprobs", "tokenize", "bench"]),
+    with(&["-p", "--prompt"], &["generate", "chat", "margin", "logprobs", "tokenize", "bench", "embed", "rerank"]),
     with(
         &["-f", "--file"],
-        &["generate", "chat", "margin", "logprobs", "tokenize", "perplexity", "imatrix", "gptq", "awq"],
+        &["generate", "chat", "margin", "logprobs", "tokenize", "perplexity", "imatrix", "gptq", "awq", "embed", "rerank"],
     ),
     flag(&["-e", "--escape"], &["generate", "chat", "tokenize"]),
     flag(&["--no-escape"], &["generate", "chat", "tokenize"]),
     with(&["-n", "--predict", "--n-predict"], &["generate", "chat", "margin", "logprobs", "bench", "serve"]),
     with(&["-c", "--ctx", "--ctx-size"], RUN),
+    // Of the vector of a text.
+    with(&["--pooling"], &["embed", "serve"]),
+    with(&["--embd-normalize"], &["embed"]),
     // Of models with layers that repeat.
     with(&["--loops"], RUN),
     with(&["--cache"], &["generate", "chat", "margin", "logprobs", "bench", "perplexity", "serve"]),
@@ -188,6 +192,9 @@ const IDLE: &[Opt] = &[
     flag(&["--no-context-shift"], ALL),
     flag(&["--slots"], ALL),
     flag(&["--metrics"], ALL),
+    // Which of them a model does depends on its file.
+    flag(&["--embedding", "--embeddings"], &["serve"]),
+    flag(&["--rerank", "--reranking"], &["serve"]),
     flag(&["--simple-io"], ALL),
     flag(&["--perf"], ALL),
     flag(&["--no-perf"], ALL),
@@ -238,6 +245,7 @@ const VARIABLES: &[(&str, &str)] = &[
     ("HOST", "--host"),
     ("PORT", "--port"),
     ("ALIAS", "--alias"),
+    ("POOLING", "--pooling"),
     ("API_KEY_FILE", "--api-key-file"),
     ("MODELS_DIR", "--models-dir"),
     ("MODELS_MAX", "--models-max"),

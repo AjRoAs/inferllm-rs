@@ -360,6 +360,11 @@ impl<'a> Batch<'a> {
         }
     }
 
+    /// The model that it runs.
+    pub fn model(&self) -> &'a Model {
+        self.model
+    }
+
     /// Lets what was read for the texts that lose their slot wait in up to `bytes` of the memory of the host, to go on
     /// from there if they come back. The ones used longest ago leave first. Without it nothing waits.
     pub fn park(mut self, bytes: usize) -> Batch<'a> {
@@ -503,6 +508,7 @@ impl<'a> Batch<'a> {
 
     /// [`Batch::submit`] with what most texts do not need.
     pub fn submit_with(&mut self, r: Request, extra: Extra) -> Result<u64> {
+        self.model.writes()?;
         if r.prompt.is_empty() || r.max == 0 {
             return Err(Error::Format("nothing to read or to generate".into()));
         }

@@ -54,6 +54,11 @@
 //! [--samples 128] [--ctx 512] [--order groups|energy|natural] [--damp 0.05]`: calibrates a model of
 //! Hugging Face and writes another that transformers loads.
 //!
+//! `inferllm-rs embed -m MODEL -p TEXT|-f LINES.txt [--pooling mean|cls|last|none] [--embd-normalize 2]`: the vector of the
+//! text, or of each line of the file, as a list of JSON in a line. With `none`, one list for each token.
+//!
+//! `inferllm-rs rerank -m MODEL -p QUESTION -f LINES.txt`: the lines that answer the question best, with their scores.
+//!
 //! `inferllm-rs translate --from es --to en TEXT`: translates without a connection. It has its own options,
 //! which `inferllm-rs translate --help` lists.
 //!
@@ -80,19 +85,19 @@ use inferllm_rs::batch::{Batch, Event, Request, can_draft, goes_back};
 use inferllm_rs::quantize::{Method, quantize};
 use inferllm_rs::server::Wish;
 use inferllm_rs::{
-    Chat, Grammar, Model, RopeScaling, Sampler, Source, Template, TextStream, Thinking, Tokenizer, generate_until,
-    sample, server, text,
+    Chat, Grammar, Model, Passage, RopeScaling, Sampler, Source, Template, TextStream, Thinking, Tokenizer, generate_until,
+    normalize, sample, server, text,
 };
 use serde_json::{Map, Value as Json};
 use std::io::{BufRead, IsTerminal, Write};
 use std::time::Instant;
 
-const COMMANDS: [&str; 13] = [
+const COMMANDS: [&str; 15] = [
     "generate", "chat", "serve", "template", "tokenize", "margin", "logprobs", "bench", "convert", "perplexity",
-    "imatrix", "gptq", "awq",
+    "imatrix", "gptq", "awq", "embed", "rerank",
 ];
 const USAGE: &str = "usage: inferllm-rs \
-    generate|chat|serve|template|tokenize|margin|logprobs|bench|convert|perplexity|imatrix|gptq|awq -m MODEL ...\n\
+    generate|chat|serve|template|tokenize|margin|logprobs|bench|convert|perplexity|imatrix|gptq|awq|embed|rerank -m MODEL ...\n\
     or completion|cli|server, the same as the first three with the defaults of llama.cpp\n\
     or translate --from es --to en TEXT, with its own options: see translate --help";
 
@@ -101,6 +106,42 @@ fn main() {
         eprintln!("error: {e}");
         std::process::exit(1);
     }
+}
+
+/// `embed` and `rerank`.
+fn read(args: &Args, setup: &Setup, source: Source) -> Result<(), Box<dyn std::error::Error>> {
+    let file = args.get("-f").map(std::fs::read_to_string).transpose()?;
+    let lines = || file.iter().flat_map(|text| text.lines()).filter(|line| !line.trim().is_empty());
+    let tokenizer = source.tokenizer()?;
+    let ranks = args.command == "rerank";
+    let pairs = source.pairs().map(str::to_string);
+    let texts: Vec<Passage> = match (args.get("-p"), &file) {
+        (Some(question), Some(_)) if ranks => lines().map(|line| tokenizer.pair(question, line, pairs.as_deref())).collect(),
+        _ if ranks => return Err("rerank needs -p QUESTION and -f LINES.txt".into()),
+        (Some(text), None) => vec![tokenizer.passage(text)],
+        (None, Some(_)) => lines().map(|line| tokenizer.passage(line)).collect(),
+        _ => return Err("embed needs -p TEXT or -f LINES.txt".into()),
+    };
+    let norm = args.number("--embd-normalize")?.unwrap_or(2);
+    let given = args.get("--pooling").map(str::parse).transpose()?;
+    let room = texts.iter().map(|t| t.tokens.len()).max().unwrap_or(0);
+    let model = source.place(setup, room, None)?.load()?;
+    if ranks {
+        let scores = setup.run(|| model.scores(&texts))?;
+        let mut all: Vec<(f32, &str)> = scores.into_iter().zip(lines()).collect();
+        all.sort_by(|a, b| b.0.total_cmp(&a.0));
+        all.iter().for_each(|(score, line)| println!("{score:.6}\t{line}"));
+        return Ok(());
+    }
+    let pooling = given.or(model.config.pooling).ok_or("the model does not say what the vector of a text is made of: see --pooling")?;
+    for vector in setup.run(|| model.vectors(&texts, pooling))? {
+        let size = vector.shape()[1];
+        for row in vector.to_vec().chunks_mut(size) {
+            normalize(row, norm);
+            println!("{}", serde_json::to_string(row)?);
+        }
+    }
+    Ok(())
 }
 
 /// Feeds a reference continuation, such as llama.cpp's greedy text, token by token and reports
@@ -400,12 +441,13 @@ fn serve(
     if models.is_none() && args.has("--models-autoload") {
         return Err("--models-autoload needs --models-dir DIR".into());
     }
-    let own = ["--alias", "--loops", "--template", "--chat-template", "--lora", "--lora-scaled", "--draft"].into_iter().find(|name| args.has(name));
+    let own = ["--alias", "--pooling", "--loops", "--template", "--chat-template", "--lora", "--lora-scaled", "--draft"].into_iter().find(|name| args.has(name));
     let first = match (args.get("-m"), own) {
         (Some(path), _) => {
             let (name, loras) = (args.get("--alias").map(str::to_string), args.loras()?);
             let draft = args.get("--draft").map(Into::into);
-            Some(Wish { path: path.into(), name, loops, template, loras, draft, ..Wish::default() })
+            let pooling = args.get("--pooling").map(str::parse).transpose()?;
+            Some(Wish { pooling, path: path.into(), name, loops, template, loras, draft, ..Wish::default() })
         }
         (None, _) if models.is_none() => return Err("missing -m MODEL or -hf OWNER/NAME, or --models-dir DIR to choose one later".into()),
         (None, Some(name)) => return Err(format!("{name} is for the model of -m").into()),
@@ -594,6 +636,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    if matches!(command, "embed" | "rerank") {
+        return read(&args, &setup, source);
+    }
     if command == "bench" {
         let options = bench::Options {
             prompt: num("-p", 512.0)? as usize,
@@ -604,6 +649,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         };
         println!("{}", setup.describe());
         let model = source.place(&setup, options.prompt.max(options.tokens), cache)?.load()?;
+        model.writes()?;
         setup.run(|| bench::run(&model, &options));
         return Ok(());
     }
@@ -626,6 +672,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         let source = source.place(&setup, size, cache.filter(|_| command == "perplexity"))?;
         let mut model = source.load()?;
+        model.writes()?;
         let progress = |i: usize, of: usize| {
             eprint!("\r{}/{of}, {:.0} s", i + 1, start.elapsed().as_secs_f64());
         };
@@ -758,6 +805,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let trained = trained.unwrap_or(model.config.context);
         model.config.context = model.config.context.max((trained as f32 * factor) as usize);
     }
+    model.writes()?;
     let model = model;
     if let Some((small, tokens)) = &draft {
         can_draft((&model, &tokenizer), (small, tokens))?;

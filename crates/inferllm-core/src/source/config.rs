@@ -1,12 +1,13 @@
 //! `config.json` of Hugging Face in the keys of GGUF. What this crate would run in another way than
 //! transformers is an error.
 
-use super::{Metadata, ROPE_FACTORS, bad};
+use super::{Metadata, ROPE_FACTORS, bad, read_json};
 use crate::arch::{self, Arch};
 use crate::model::DYNAMIC_FACTOR;
 use forja::Result;
 use forja::io::gguf::Value;
 use serde_json::Value as Json;
+use std::path::Path;
 
 /// The settings of the text of a model that also reads images.
 pub(super) fn text_config(mut config: Json) -> Json {
@@ -41,6 +42,10 @@ const WITHIN: &str = "within_model_type";
 
 /// The architecture of a configuration.
 fn arch_of(config: &Json) -> Option<&'static Arch> {
+    if config["model_type"] == "gemma3_text" && config["use_bidirectional_attention"] == true {
+        // GGUF has another name for it.
+        return arch::named("gemma-embedding");
+    }
     arch::of_hugging_face(config["model_type"].as_str().unwrap_or_default(), config[WITHIN].as_str())
 }
 
@@ -123,7 +128,7 @@ pub(crate) fn usual(arch: &Arch, config: &Json) -> Result<Metadata> {
             return refuse(&format!("activation {}", config[key]));
         }
     }
-    if config["use_bidirectional_attention"] == true || config["is_causal"] == false {
+    if !arch.both_ways && (config["use_bidirectional_attention"] == true || config["is_causal"] == false) {
         return refuse("attention to the tokens after");
     }
     let int = |key: &str| int(config, key);
@@ -156,7 +161,10 @@ pub(crate) fn usual(arch: &Arch, config: &Json) -> Result<Metadata> {
 
     let mut out = Metadata::new();
     out.insert("general.architecture".into(), Value::String(arch.name.into()));
-    let mut put = |key: &str, v: Value| out.insert(format!("{}.{key}", arch.name), v);
+    let mut put = |key: &str, v: Value| {
+        // Few are not of the architecture.
+        out.insert(if key.starts_with("tokenizer.") { key.into() } else { format!("{}.{key}", arch.name) }, v);
+    };
     let inter = int("moe_intermediate_size").or_else(|| int("intermediate_size"));
     let inter = inter.ok_or_else(|| bad("config.json: no intermediate_size"))?;
     for (key, v) in [
@@ -191,6 +199,16 @@ pub(crate) fn usual(arch: &Arch, config: &Json) -> Result<Metadata> {
     let eps = config[theirs].as_f64().unwrap_or(1e-6);
     put(ours, Value::F32(eps as f32));
 
+    if arch.both_ways {
+        put("attention.causal", Value::Bool(false));
+    }
+    if classifies(config) {
+        let labels = config["id2label"].as_object().map(|all| all.iter().map(|(i, v)| (i.parse().unwrap_or(0u32), v)).collect());
+        let mut labels: Vec<(u32, &Json)> = labels.unwrap_or_default();
+        labels.sort_by_key(|(i, _)| *i);
+        let labels = labels.into_iter().filter_map(|(_, v)| value(v)).collect();
+        put("classifier.output_labels", Value::Array(labels));
+    }
     for (key, v) in (arch.extra)(&settings)? {
         put(key, v);
     }
@@ -243,6 +261,40 @@ pub(crate) fn usual(arch: &Arch, config: &Json) -> Result<Metadata> {
             out.insert(ROPE_FACTORS.into(), Value::Array(factors));
         }
         Some(other) => return refuse(&format!("rope scaling {other:?}")),
+    }
+    Ok(out)
+}
+
+/// Whether the model ends in a classifier.
+pub(crate) fn classifies(config: &Json) -> bool {
+    config["architectures"][0].as_str().is_some_and(|a| a.ends_with("ForSequenceClassification"))
+}
+
+/// What the files of Sentence Transformers say of the vector of a text, if they are there.
+pub(super) fn pooling(dir: &Path, arch: &Arch) -> Result<Metadata> {
+    let path = dir.join("modules.json");
+    let modules = if path.is_file() { read_json(&path)? } else { Json::Null };
+    let mut out = Metadata::new();
+    for module in modules.as_array().into_iter().flatten() {
+        let kind = module["type"].as_str().unwrap_or_default().rsplit('.').next().unwrap_or_default();
+        match kind {
+            "Transformer" | "Normalize" => {}
+            "Pooling" => {
+                let how = read_json(&dir.join(module["path"].as_str().unwrap_or_default()).join("config.json"))?;
+                let on = |key: &str| how[key] == true;
+                let all = ["mean_tokens", "cls_token", "lasttoken", "max_tokens", "mean_sqrt_len_tokens", "weightedmean_tokens"];
+                let asked: Vec<usize> = (0..all.len()).filter(|&i| on(&format!("pooling_mode_{}", all[i]))).collect();
+                let pooling = match (&asked[..], how["pooling_mode"].as_str()) {
+                    (&[one @ 0..3], _) => one as u32 + 1,
+                    ([], Some("mean")) => 1,
+                    ([], Some("cls")) => 2,
+                    ([], Some("lasttoken")) => 3,
+                    _ => return Err(bad(format!("{} of modules.json: a pooling other than mean, cls and lasttoken is not supported", module["path"]))),
+                };
+                out.insert(format!("{}.pooling_type", arch.name), Value::U32(pooling));
+            }
+            other => return Err(bad(format!("modules.json: {other} is not supported"))),
+        }
     }
     Ok(out)
 }
@@ -559,6 +611,29 @@ mod tests {
     }
 
     #[test]
+    fn pooling_of_sentence_transformers() {
+        let dir = std::env::temp_dir().join(format!("inferllm-pooling-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("1_Pooling")).unwrap();
+        let arch = crate::arch::named("bert").unwrap();
+        let read = |kind: &str, how: Json| {
+            let modules = json!([{"path": "", "type": "sentence_transformers.models.Transformer"},
+                {"path": "1_Pooling", "type": format!("sentence_transformers.models.{kind}")}]);
+            std::fs::write(dir.join("modules.json"), modules.to_string()).unwrap();
+            std::fs::write(dir.join("1_Pooling/config.json"), how.to_string()).unwrap();
+            pooling(&dir, arch).map(|m| m.get("bert.pooling_type").and_then(Value::as_u64))
+        };
+        let mode = |on: &str| json!({"pooling_mode_mean_tokens": on == "mean", "pooling_mode_cls_token": on == "cls",
+            "pooling_mode_lasttoken": on == "last", "pooling_mode_max_tokens": on == "max"});
+        for (name, want) in [("mean", 1), ("cls", 2), ("last", 3)] {
+            assert_eq!(read("Pooling", mode(name)).unwrap(), Some(want));
+        }
+        assert_eq!(read("Pooling", json!({"pooling_mode": "mean"})).unwrap(), Some(1));
+        assert!(read("Pooling", mode("max")).is_err() && read("Pooling", json!({})).is_err() && read("Dense", json!({})).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(pooling(&dir, arch).unwrap().is_empty());
+    }
+
+    #[test]
     fn gemma_as_its_files_say() {
         // Only what `config.json` of Gemma 3 4B has.
         let config = json!({"model_type": "gemma3", "text_config": {"hidden_size": 2560,
@@ -600,7 +675,7 @@ mod tests {
             ("gemma3_text", "attn_logit_softcapping", json!(50.0)),
             ("gemma3_text", "query_pre_attn_scalar", json!(168)),
             ("gemma3_text", "hidden_activation", json!("gelu")),
-            ("gemma3_text", "use_bidirectional_attention", json!(true)),
+            ("gemma2", "use_bidirectional_attention", json!(true)),
             ("gemma3_text", "sliding_window", Json::Null),
             ("gemma3_text", "layer_types", json!(["full_attention"])),
             ("gemma2", "hidden_activation", json!("silu")),
