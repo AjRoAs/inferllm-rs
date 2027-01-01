@@ -23,6 +23,36 @@ pub(super) const SIGNS: [&str; 17] = [
     "<|tool_call_end|>", "<|tool_call_argument_begin|>", "<tool_call|>", QUOTE,
 ];
 
+/// What starts the answer of gpt-oss: a channel, or the tool that it calls. Its template ends before either of them.
+pub(super) const CHANNELS: [&str; 2] = ["<|channel|>", "to=functions."];
+/// The tokens of control that separate its messages.
+pub(super) const MESSAGES: [&str; 5] = ["<|channel|>", "<|message|>", "<|constrain|>", "<|start|>", "<|end|>"];
+
+/// What a message of gpt-oss is.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Channel {
+    Thinking,
+    Text,
+    /// A call to this tool.
+    Call(String),
+}
+
+/// From the head of a message, which ends before `<|message|>`. The tool can be before the channel or after it.
+pub(super) fn channel(head: &str, defs: &[ToolDef]) -> Channel {
+    let to = head.split_once("to=").map(|(_, to)| to.split(|c: char| c.is_whitespace() || c == '<').next().unwrap_or_default());
+    match to.filter(|&to| to != "assistant") {
+        Some(to) => match to.strip_prefix("functions.").filter(|name| defs.iter().any(|t| t.name == *name)) {
+            Some(name) => Channel::Call(name.into()),
+            // For a tool of its own or that is not there, which the person does not read.
+            None => Channel::Thinking,
+        },
+        None => match head.rsplit_once("<|channel|>").is_some_and(|(_, name)| name.trim_start().starts_with("analysis")) {
+            true => Channel::Thinking,
+            false => Channel::Text,
+        },
+    }
+}
+
 /// Arguments inside others.
 const MAX_DEPTH: usize = 64;
 

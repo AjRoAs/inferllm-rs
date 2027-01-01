@@ -1065,7 +1065,8 @@ impl Server<'_> {
     fn signs(&self, calls: bool) -> Vec<u32> {
         let thinking = formats::THINKING.iter().flat_map(|(open, close)| [open.trim_end(), close]).chain(["<|channel>"]);
         let tools = formats::MARKS.into_iter().chain(formats::SIGNS).filter(|_| calls);
-        one_token(thinking.chain(tools), self.tokenizer)
+        let messages = formats::MESSAGES.into_iter().filter(|_| self.tokenizer.has_channels());
+        one_token(thinking.chain(tools).chain(messages), self.tokenizer)
     }
 
     /// Where each token of `prompt` starts in `echo`. What the text does not have, a token or a space, is at the start.
@@ -1287,7 +1288,8 @@ impl Server<'_> {
                 "prompt_tokens_details": {"cached_tokens": cached}})
         };
 
-        let tools_active = ask.chat && !ask.tools.is_empty() && ask.tool_choice != ToolChoice::None;
+        let channels = self.tokenizer.has_channels();
+        let tools_active = ask.chat && (channels || !ask.tools.is_empty() && ask.tool_choice != ToolChoice::None);
 
         if !ask.stream {
             let mut failed = None;
@@ -1309,8 +1311,8 @@ impl Server<'_> {
                 if ask.chat {
                     let mut mixed = self.mixed_parts(&ask);
                     let pieces = if tools_active { mixed.take(&c.text, true) } else { Vec::new() };
-                    if mixed.called() {
-                        let (mut content, mut tool_calls) = (String::new(), Vec::new());
+                    if mixed.called() || channels {
+                        let (mut content, mut thinking, mut tool_calls) = (String::new(), String::new(), Vec::new());
                         for piece in pieces {
                             match piece {
                                 Piece::Text(text) => content += &text,
@@ -1320,19 +1322,26 @@ impl Server<'_> {
                                         call["function"]["arguments"] = all.into();
                                     }
                                 }
-                                Piece::Thinking(_) | Piece::End => {}
+                                Piece::Thinking(text) => thinking += &text,
+                                Piece::End => {}
                             }
                         }
-                        let msg = json!({
+                        let called = mixed.called();
+                        let mut msg = json!({
                             "role": "assistant",
-                            "content": Some(content.trim()).filter(|t| !t.is_empty()),
-                            "tool_calls": tool_calls,
+                            "content": if called { Some(content.trim()).filter(|t| !t.is_empty()) } else { Some(&content[..]) },
                         });
+                        if called {
+                            msg["tool_calls"] = tool_calls.into();
+                        }
+                        if !thinking.is_empty() {
+                            msg["reasoning_content"] = thinking.into();
+                        }
                         return json!({
                             "index": i,
                             "message": msg,
                             "logprobs": logprobs,
-                            "finish_reason": "tool_calls",
+                            "finish_reason": if called { Some("tool_calls") } else { c.finish },
                         });
                     }
                     json!({
@@ -1436,7 +1445,13 @@ impl Server<'_> {
                             call
                         }
                         Piece::Arguments(new) => json!({"index": *calls - 1, "function": {"arguments": new}}),
-                        Piece::Thinking(_) | Piece::End => continue,
+                        Piece::Thinking(text) => {
+                            let one = json!({"index": index, "delta": {"reasoning_content": text}, "logprobs": left(),
+                                "finish_reason": null});
+                            lines += &line(json!([one]), Json::Null);
+                            continue;
+                        }
+                        Piece::End => continue,
                     };
                     let one = json!({"index": index, "delta": {"tool_calls": [call]}, "logprobs": left(),
                         "finish_reason": null});

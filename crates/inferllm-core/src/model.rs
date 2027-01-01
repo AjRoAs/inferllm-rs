@@ -116,6 +116,8 @@ pub enum Activation {
     Relu,
     /// The square of ReLU.
     Relu2,
+    /// That of gpt-oss, always with a gate: see [`Activation::gated`].
+    Oss,
 }
 
 impl Activation {
@@ -126,6 +128,19 @@ impl Activation {
             Activation::GeluErf => x.gelu_erf(),
             Activation::Relu => x.relu(),
             Activation::Relu2 => x.relu().square(),
+            Activation::Oss => {
+                let x = x.clamp(f32::NEG_INFINITY, 7.0);
+                &x * &(&x * 1.702).sigmoid()
+            }
+        }
+    }
+
+    /// Of the gate, times `up`.
+    fn gated(self, gate: &Tensor, up: &Tensor) -> Tensor {
+        match self {
+            Activation::Silu => gate.swiglu(up),
+            Activation::Oss => &self.of(gate) * &(&up.clamp(-7.0, 7.0) + 1.0),
+            _ => &self.of(gate) * up,
         }
     }
 }
@@ -179,6 +194,8 @@ pub struct Config {
     /// The multi-head latent attention of DeepSeek, whose heads share keys and values. `head_dim` is then the size of a
     /// query.
     pub latent: Option<LatentShape>,
+    /// Each head can also attend to nothing, with a score of its own (gpt-oss).
+    pub sinks: bool,
     /// The layers of Dory 2.0, some of which run several times.
     pub looped: Option<LoopShape>,
     pub context: usize,
@@ -278,6 +295,7 @@ impl Config {
             mamba: None,
             moe: None,
             latent: None,
+            sinks: false,
             looped: None,
             context,
             axes: None,
@@ -324,11 +342,8 @@ impl Config {
             _ => None,
         };
         // Better no text than a wrong one.
-        let exact = k.get("rope.scaling.yarn_truncate").and_then(Value::as_bool);
-        if exact == Some(false) || num("rope.scaling.attn_factor").is_some_and(|f| f != 1.0) {
-            return Err(Error::Format(
-                "rope.scaling.attn_factor and yarn_truncate = false are not supported".into(),
-            ));
+        if num("rope.scaling.attn_factor").is_some_and(|f| f != 1.0) {
+            return Err(Error::Format("rope.scaling.attn_factor is not supported".into()));
         }
         let guessing = num("nextn_predict_layers").map_or(0, |n| n as usize);
         let (embd, heads, layers) = (
@@ -353,6 +368,7 @@ impl Config {
             beta_slow: num("rope.scaling.yarn_beta_slow").unwrap_or(1.0) as f32,
             extrapolation: num("rope.scaling.yarn_ext_factor").unwrap_or(1.0) as f32,
             magnitude: num("rope.scaling.yarn_attn_factor").unwrap_or(1.0) as f32,
+            truncate: k.get("rope.scaling.yarn_truncate").and_then(Value::as_bool) != Some(false),
         };
 
         let growth = num("attention.temperature_scale").filter(|&b| b != 0.0);
@@ -621,6 +637,8 @@ pub(crate) struct Attention {
     pub q_norm: Option<Tensor>,
     pub k_norm: Option<Tensor>,
     pub out: Linear,
+    /// See [`Config::sinks`].
+    pub sinks: Option<Tensor>,
     pub gated: bool,
     /// See [`Config::unrotated`].
     pub rotates: bool,
@@ -742,11 +760,7 @@ impl MoeLayer {
     fn load(w: &Reader, i: usize, c: MoeConfig) -> Result<MoeLayer> {
         let p = |s: &str| format!("blk.{i}.{s}");
         let gate = Linear::load(w, i, "ffn_gate_inp")?;
-        let mk = |name: String, t: Tensor| Linear {
-            name,
-            weight: Weight::Tensor(t),
-            bias: None,
-        };
+        let mk = |name: String, t: Tensor| Linear { name, weight: Weight::Tensor(t), bias: None };
         // As it is stored, and in the file if it is mapped: opened in F32, experts of 4 bits would take 7 times more.
         let part = |t: &Tensor, e: usize| t.narrow_stored(e, 1).squeeze(&[0]);
         let experts = if w.contains(&p("ffn_gate_up_exps.weight")) {
@@ -787,6 +801,19 @@ impl MoeLayer {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
+        let mut experts = experts;
+        // With a row for each expert, as gpt-oss has them.
+        for (name, which) in [("ffn_gate_up_exps", &[0, 1][..]), ("ffn_gate_exps", &[0]), ("ffn_up_exps", &[1]), ("ffn_down_exps", &[2])] {
+            let Some(all) = w.find(&p(&format!("{name}.bias")))? else { continue };
+            let all = all.to_dtype(DType::F32);
+            for (e, expert) in experts.iter_mut().enumerate() {
+                let row = all.narrow(0, e, 1).squeeze(&[0]);
+                let size = row.len() / which.len();
+                for (i, &which) in which.iter().enumerate() {
+                    expert[which].bias = Some(row.narrow(0, i * size, size));
+                }
+            }
+        }
         let shared = if w.contains(&p("ffn_up_shexp.weight")) {
             let down = Linear::load(w, i, "ffn_down_shexp")?;
             let [gate, up] = match w.contains(&p("ffn_gate_shexp.weight")) {
@@ -852,20 +879,18 @@ impl MoeLayer {
         routing
     }
 
-    fn run_expert(ex: &[Linear; 3], h: &Tensor, gelu: bool) -> Tensor {
+    fn run_expert(ex: &[Linear; 3], h: &Tensor, activation: Activation) -> Tensor {
         let [gate, up, down] = ex;
         let both = [gate, up];
-        if !gelu && both.iter().all(|l| l.bias.is_none()) {
+        if activation == Activation::Silu && both.iter().all(|l| l.bias.is_none()) {
             both.iter().for_each(|l| seen(&l.name, h));
             return down.forward(&Weight::swiglu(&gate.weight, &up.weight, h));
         }
         let [g, u] = Linear::products(both, h);
-        let (g, u) = (gate.biased(g), up.biased(u));
-        let f = if gelu { &g.gelu() * &u } else { g.swiglu(&u) };
-        down.forward(&f)
+        down.forward(&activation.gated(&gate.biased(g), &up.biased(u)))
     }
 
-    fn forward(&self, h: &Tensor, gelu: bool) -> Tensor {
+    fn forward(&self, h: &Tensor, activation: Activation) -> Tensor {
         let &[tokens, embd] = h.shape() else {
             panic!("MoE expects [tokens, embd], got {:?}", h.shape());
         };
@@ -907,8 +932,8 @@ impl MoeLayer {
                 let expert = copied[mine[n]].as_deref().unwrap_or(&self.experts[mine[n]]);
                 let x = gathered.narrow(0, ends[n], ends[n + 1] - ends[n]);
                 let y = match expert[0].weight.device() == device {
-                    true => MoeLayer::run_expert(expert, &x, gelu),
-                    false => MoeLayer::run_expert(&expert.each_ref().map(|l| l.to_device(device)), &x, gelu),
+                    true => MoeLayer::run_expert(expert, &x, activation),
+                    false => MoeLayer::run_expert(&expert.each_ref().map(|l| l.to_device(device)), &x, activation),
                 };
                 y.to_dtype(DType::F32)
             };
@@ -958,7 +983,7 @@ impl MoeLayer {
             (a, b) => a.or(b).expect("every token has an expert"),
         };
         if let Some((shared, sgate)) = &self.shared {
-            let mut s = MoeLayer::run_expert(shared, h, gelu).to_dtype(DType::F32);
+            let mut s = MoeLayer::run_expert(shared, h, activation).to_dtype(DType::F32);
             if let Some(sg) = sgate {
                 s = &s * &sg.forward(h).to_dtype(DType::F32).sigmoid();
             }
@@ -1061,6 +1086,7 @@ impl Layer {
                     q_norm: norm("attn_q_norm.weight", heads)?,
                     k_norm: norm("attn_k_norm.weight", kv_heads)?,
                     out: linear("attn_output")?,
+                    sinks: c.sinks.then(|| w.tensor(&p("attn_sinks.weight"))).transpose()?.map(|t| t.to_dtype(DType::F32)),
                     gated: c.delta.is_some(),
                     rotates: !c.unrotated[like],
                 })
@@ -1146,7 +1172,7 @@ impl Layer {
         }
         let there = |t: &mut Tensor| *t = t.to_device(device);
         match &mut all.mixer {
-            Mixer::Attention(a) => [&mut a.q_norm, &mut a.k_norm].into_iter().flatten().for_each(there),
+            Mixer::Attention(a) => [&mut a.q_norm, &mut a.k_norm, &mut a.sinks].into_iter().flatten().for_each(there),
             Mixer::Delta(d) => d.tensors().for_each(there),
             Mixer::Mamba(m) => m.tensors().for_each(there),
             Mixer::Latent(l) => l.tensors().for_each(there),
@@ -1546,8 +1572,9 @@ impl<'a> Shares<'a> {
         }
     }
 
-    /// The attention of queries, keys and values `[1, heads, rows, size]`, with the caches of each sequence.
-    pub fn attention(&mut self, qkv: [&Tensor; 3], options: &AttentionOptions) -> Tensor {
+    /// The attention of queries, keys and values `[1, heads, rows, size]`, with the caches of each sequence, and with
+    /// the scores of attending to nothing if there are.
+    pub fn attention(&mut self, qkv: [&Tensor; 3], sinks: Option<&Tensor>, options: &AttentionOptions) -> Tensor {
         let t = qkv[0].shape()[2];
         // The rows from `at` on, without a copy if they are all.
         let part = |at: usize, rows: usize| qkv.map(|x| if rows == t { x.clone() } else { x.narrow(2, at, rows) });
@@ -1555,11 +1582,17 @@ impl<'a> Shares<'a> {
         if let Some((pool, step, layer)) = &mut self.pool {
             at = step.positions().count();
             let [q, k, v] = part(0, at);
-            all.push(pool.attention(*layer, step, &q, &k, &v, options));
+            all.push(match sinks {
+                Some(sinks) => pool.attention_with_sinks(*layer, step, [&q, &k, &v], sinks, options),
+                None => pool.attention(*layer, step, &q, &k, &v, options),
+            });
         }
         for own in &mut self.own {
             let [q, k, v] = part(at, own.rows);
-            all.push(own.cache.attention_with(&q, &k, &v, options));
+            all.push(match sinks {
+                Some(sinks) => own.cache.attention_with_sinks(&q, &k, &v, sinks, options),
+                None => own.cache.attention_with(&q, &k, &v, options),
+            });
             at += own.rows;
         }
         joined(all, 2)
@@ -1785,7 +1818,7 @@ impl Config {
         if let Some(growth) = &places.growth {
             q = &q * growth;
         }
-        let mut a = shares.attention([&q, &k, &v], &options).permute(&[0, 2, 1, 3]).reshape(&[t, c.heads * hd]);
+        let mut a = shares.attention([&q, &k, &v], layer.sinks.as_ref(), &options).permute(&[0, 2, 1, 3]).reshape(&[t, c.heads * hd]);
         if let Some(gate) = &gate {
             a = &a * gate;
         }
@@ -1803,7 +1836,7 @@ impl Config {
         options: &AttentionOptions,
         shares: &mut Shares,
     ) -> Option<Tensor> {
-        if layer.gated || places.growth.is_some() || self.clamp.is_some() || shares.pool.iter().len() + shares.own.len() != 1 {
+        if layer.gated || layer.sinks.is_some() || places.growth.is_some() || self.clamp.is_some() || shares.pool.iter().len() + shares.own.len() != 1 {
             return None;
         }
         let all = [&layer.q, &layer.k, &layer.v];
@@ -1849,11 +1882,9 @@ impl Config {
                     return down.forward(&Weight::swiglu(&gate.weight, &up.weight, h));
                 }
                 let [g, u] = Linear::products(both, h);
-                let (g, u) = (gate.biased(g), up.biased(u));
-                let f = if silu { g.swiglu(&u) } else { &self.activation.of(&g) * &u };
-                down.forward(&f)
+                down.forward(&self.activation.gated(&gate.biased(g), &up.biased(u)))
             }
-            Feed::Moe(moe) => moe.forward(h, self.activation == Activation::Gelu),
+            Feed::Moe(moe) => moe.forward(h, self.activation),
             Feed::None => h.clone(),
         }
     }
@@ -1894,8 +1925,8 @@ impl Model {
             true => w.tensor_on(TABLE, &Device::cpu())?,
             false => w.tensor(TABLE)?,
         };
-        if config.moe.is_some() && !(config.gated && matches!(config.activation, Activation::Silu | Activation::Gelu)) {
-            return Err(Error::Format("experts without a gate, or with other activation than SiLU and GELU, are not supported".into()));
+        if config.moe.is_some() && !(config.gated && matches!(config.activation, Activation::Silu | Activation::Gelu | Activation::Oss)) {
+            return Err(Error::Format("experts without a gate, or with other activation than SiLU, GELU and that of gpt-oss, are not supported".into()));
         }
         let head = if w.contains(HEAD) { Some(w.weight(HEAD)?) } else { None };
         let norm = Norm::load(w, "output_norm", &config, head.as_ref().map_or(embd.device(), Weight::device))?;
@@ -2536,6 +2567,7 @@ mod tests {
             "llama", "qwen2", "qwen3", "gemma2", "gemma3", "mistral3", "qwen2moe", "qwen3moe", "mixtral", "qwen35", "mamba", "olmo",
             "olmo2", "phi3", "gptneox", "deepseek2", "deepseek3",
             "glm4moe", "dots1", "olmoe", "granitemoe", "granitemoe-shared", "ernie4_5-moe", "cohere2moe", "cohere2moe-sigmoid",
+            "gpt-oss",
         ];
         // All the layers on the CPU, and the first or the last one on the device.
         for (name, there) in names.iter().flat_map(|name| [None, Some(0), Some(usize::MAX)].map(|there| (name, there))) {
@@ -2545,7 +2577,13 @@ mod tests {
             let dir = format!("{}/../../tests/data/small-{name}", env!("CARGO_MANIFEST_DIR"));
             let file = std::path::Path::new(&dir).join("model.gguf");
             let setup = forja::Setup::from_args(&mut vec!["--device=cpu".to_string()]).unwrap();
-            let source = Source::open(if file.is_file() { file } else { dir.into() }, &setup).unwrap();
+            let mut source = Source::open(if file.is_file() { file } else { dir.into() }, &setup).unwrap();
+            // Those of its directory are turned, and only as they are in a file can they be read again and again.
+            let gguf = (*name == "gpt-oss").then(|| std::env::temp_dir().join(format!("inferllm-lent-{}.gguf", std::process::id())));
+            if let Some(gguf) = &gguf {
+                source.save(gguf).unwrap();
+                source = Source::open(gguf, &setup).unwrap();
+            }
             let (mut model, mut lending) = (source.load().unwrap(), source.load().unwrap());
             assert!(model.lender.is_none());
             if let Some(i) = there.map(|i| i.min(model.layers.len() - 1)) {
@@ -2609,6 +2647,8 @@ mod tests {
                     assert!(e <= most * top, "{name} in {cache:?}, {i}: {e} of {top}");
                 }
             }
+            drop((model, lending));
+            gguf.iter().for_each(|gguf| drop(std::fs::remove_file(gguf)));
         }
     }
 
@@ -2621,7 +2661,7 @@ mod tests {
         let device = Device::open(&id).unwrap();
         let more = [
             "deepseek2", "deepseek3", "glm4moe", "dots1", "olmoe", "granitemoe-shared", "ernie4_5-moe", "cohere2moe",
-            "cohere2moe-sigmoid",
+            "cohere2moe-sigmoid", "gpt-oss",
         ];
         for name in ["qwen2moe", "qwen3moe", "mixtral"].into_iter().chain(more) {
             let dir = format!("{}/../../tests/data/small-{name}", env!("CARGO_MANIFEST_DIR"));
@@ -2735,7 +2775,7 @@ mod tests {
         moved.sort();
         let all = [
             "arcee", "cohere2", "cohere2moe", "cohere2moe-sigmoid", "command-r", "dots1", "ernie4_5", "ernie4_5-moe",
-            "exaone4", "gemma", "gemma2", "gemma3", "glm4", "glm4moe", "gptneox", "gptneox-serial", "granite",
+            "exaone4", "gemma", "gemma2", "gemma3", "glm4", "glm4moe", "gpt-oss", "gptneox", "gptneox-serial", "granite",
             "granitemoe", "granitemoe-shared", "llama", "mistral3", "mixtral", "nemotron", "olmo", "olmo2", "olmo3",
             "olmoe", "phi2", "phi3", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "seed_oss", "smollm3", "stablelm",
             "stablelm-parallel", "starcoder2",

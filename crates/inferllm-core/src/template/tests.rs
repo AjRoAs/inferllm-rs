@@ -25,6 +25,16 @@ fn renders_as_jinja2() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The template of gpt-oss fails with both a thought and a text in a call.
+#[test]
+fn calls_of_gpt_oss_keep_the_thought() {
+    let source = "{% set a = '<|channel|>analysis<|message|>' %}{% for m in messages %}{{ m.content }}|{{ m.thinking }};{% endfor %}";
+    let messages = json!([{"role": "assistant", "content": "a", "reasoning_content": "b", "tool_calls": [{}]},
+        {"role": "assistant", "content": "a", "tool_calls": [{}]}]);
+    let text = Template::new(source, Vec::new()).unwrap().render(&messages, &Map::new(), true).unwrap();
+    assert_eq!(text, "|b;a|;");
+}
+
 #[test]
 fn errors_name_the_line() {
     let e = render("a\nb\n{% if true %}\n{{ raise_exception('no system role') }}{% endif %}");

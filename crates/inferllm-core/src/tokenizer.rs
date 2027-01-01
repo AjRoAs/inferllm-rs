@@ -25,7 +25,7 @@ const USER_DEFINED: i32 = 4;
 const BYTE: i32 = 6;
 
 /// Tokens that end a text whatever the file says, as in llama.cpp.
-const ENDS: [&str; 14] = [
+const ENDS: [&str; 16] = [
     "<|eot_id|>",
     "<|im_end|>",
     "<|end|>",
@@ -40,6 +40,8 @@ const ENDS: [&str; 14] = [
     "<|end_of_text|>",
     "<end_of_utterance>",
     "<eos>",
+    "<|return|>",
+    "<|call|>",
 ];
 
 /// What a model that fills gaps reads in their place.
@@ -561,7 +563,9 @@ impl Tokenizer {
             id(&format!("tokenizer.ggml.{key}_token_id")).or_else(known)
         });
         let fim = [prefix, suffix, middle, repository, file, pad];
-        let named: Vec<u32> = ENDS.iter().filter_map(|&t| ids.get(t).copied()).collect();
+        // In gpt-oss this one only ends a message, and others follow.
+        let goes_on = |t: &str| t == "<|end|>" && ["<|return|>", "<|call|>"].iter().all(|&t| ids.contains_key(t));
+        let named: Vec<u32> = ENDS.iter().filter(|t| !goes_on(t)).filter_map(|&t| ids.get(t).copied()).collect();
         for &id in named.iter().chain(fim.iter().flatten()) {
             types[id as usize] = CONTROL;
         }
@@ -617,6 +621,11 @@ impl Tokenizer {
     /// turn, such as `<|im_end|>` or `<end_of_turn>`.
     pub fn is_end(&self, id: u32) -> bool {
         self.ends.contains(&id)
+    }
+
+    /// Whether the model writes several messages in each answer, each one in its channel, as gpt-oss does.
+    pub fn has_channels(&self) -> bool {
+        ["<|channel|>", "<|message|>", "<|return|>", "<|call|>"].iter().all(|&t| self.ids.contains_key(t))
     }
 
     /// The tokens of [`Tokenizer::is_end`].
@@ -1669,6 +1678,21 @@ mod tests {
         for &(pre, text, want) in CASES {
             assert_eq!(cut(text, steps(pre).unwrap()), want, "{pre} {text:?}");
         }
+    }
+
+    /// What ends a message of Phi-4 is the end, and that of gpt-oss is not.
+    #[test]
+    fn messages_that_go_on() {
+        let of = |tokens: &[&str]| {
+            let tokens = tokens.iter().map(|t| Value::String(t.to_string())).collect();
+            let entries = [("model", Value::String("gpt2".into())), ("pre", Value::String("gpt-4o".into())),
+                ("tokens", Value::Array(tokens)), ("merges", Value::Array(Vec::new()))];
+            let t = Tokenizer::from_metadata(&entries.map(|(k, v)| (format!("tokenizer.ggml.{k}"), v)).into()).unwrap();
+            (t.ends().collect::<std::collections::BTreeSet<_>>(), t.has_channels())
+        };
+        assert_eq!(of(&["a", "<|end|>", "<|return|>"]), ([1, 2].into(), false));
+        let all = ["<|end|>", "<|return|>", "<|call|>", "<|channel|>", "<|message|>"];
+        assert_eq!(of(&all), ([1, 2].into(), true));
     }
 
     /// Pieces of short words merge in an order drawn at random.

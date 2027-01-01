@@ -160,6 +160,11 @@ MODELS = {
         **COHERE_MOE, layer_norm_eps=1e-5, rms_norm_eps=None))),
     "cohere2moe-sigmoid": (t.Cohere2MoeForCausalLM, lambda: t.Cohere2MoeConfig(**usual(
         **COHERE_MOE, expert_selection_fn="sigmoid", norm_topk_prob=True))),
+    # The text passes the positions that it was trained with and the window of the first and third layers.
+    "gpt-oss": (t.GptOssForCausalLM, lambda: t.GptOssConfig(**usual(
+        num_hidden_layers=3, head_dim=16, sliding_window=9, num_local_experts=6, num_experts_per_tok=3,
+        rope_parameters=dict(rope_type="yarn", rope_theta=150000.0, factor=32.0, beta_fast=32.0, beta_slow=1.0,
+                             truncate=False, original_max_position_embeddings=16)))),
     "nemotron": (t.NemotronForCausalLM, lambda: t.NemotronConfig(**usual(head_dim=16, attention_bias=True))),
 }
 # Those whose text is a part of a model that also reads images, with the parts that a text does not use.
@@ -228,6 +233,11 @@ def fill(name, key, p):
     elif "gate" in key and name == "mixtral" or key.endswith(("mlp.gate.weight", "router.weight")):
         # Well-separated router weights so top-k never ties between f32 and f64.
         p.normal_(0.0, 0.8)
+    elif key.endswith("sinks"):
+        p.normal_(0.0, 1.0)
+    elif name == "gpt-oss" and ".experts." in key:
+        # So that some values pass the limits of the gate.
+        p.normal_(0.0, 0.6)
     elif key.endswith("e_score_correction_bias"):
         p.normal_(0.0, 0.3)
     else:

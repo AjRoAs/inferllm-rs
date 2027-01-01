@@ -19,6 +19,7 @@ mod gemma2;
 mod gemma3;
 mod glm4;
 mod glm4moe;
+mod gpt_oss;
 mod gptneox;
 mod granite;
 mod granitemoe;
@@ -53,7 +54,7 @@ use forja::io::gguf::Value;
 use forja::{DType, Error, Result, Tensor};
 use serde_json::Value as Json;
 
-static ALL: [&Arch; 37] = [
+static ALL: [&Arch; 38] = [
     &llama::ARCH,
     &mistral3::ARCH,
     &qwen2::ARCH,
@@ -91,6 +92,7 @@ static ALL: [&Arch; 37] = [
     &granitemoe::ARCH,
     &ernie4_5_moe::ARCH,
     &cohere2moe::ARCH,
+    &gpt_oss::ARCH,
 ];
 
 /// Names of Hugging Face and what GGUF calls the same.

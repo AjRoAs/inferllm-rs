@@ -266,6 +266,18 @@ fn interleave(t: Tensor, heads: usize) -> Tensor {
         .reshape(&shape)
 }
 
+/// The two halves of `axis`, as they are stored. In blocks, it cannot be the last axis.
+fn halves(t: &Tensor, axis: usize) -> [Tensor; 2] {
+    let mut shape = t.shape().to_vec();
+    let bytes = t.to_bytes();
+    let half = bytes.len() / shape[..axis].iter().product::<usize>() / 2;
+    shape[axis] /= 2;
+    [0, 1].map(|i| {
+        let part: Vec<u8> = bytes.chunks(half).skip(i).step_by(2).flatten().copied().collect();
+        Tensor::from_bytes(&part, &shape, t.dtype(), &Device::cpu())
+    })
+}
+
 fn bad(why: impl std::fmt::Display) -> Error {
     Error::Format(why.to_string())
 }
@@ -593,6 +605,19 @@ impl Source {
             if let Some(layer) = name.strip_suffix(".attn_kv_b.weight") {
                 let halves = crate::latent::halves(&t, &config)?;
                 tensors.extend(halves.map(|(part, t)| (format!("{layer}.{part}.weight"), t)));
+                continue;
+            }
+            // What llama.cpp has in two: the gate and what it multiplies.
+            let axis = match name.rsplit_once('.').map_or("", |(module, _)| module) {
+                module if module.ends_with(".ffn_gate_up_exps") => Some((1, "ffn_gate_up_exps", "exps")),
+                module if module.ends_with(".ffn_up_shexp") && !weights.contains(&name.replace("_up_", "_gate_")) => {
+                    Some((0, "ffn_up_shexp", "shexp"))
+                }
+                _ => None,
+            };
+            if let Some((axis, both, kind)) = axis {
+                let names = ["gate", "up"].map(|half| name.replace(both, &format!("ffn_{half}_{kind}")));
+                tensors.extend(names.into_iter().zip(halves(&t, axis)));
                 continue;
             }
             tensors.insert(name.to_string(), t);
