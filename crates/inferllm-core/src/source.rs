@@ -63,7 +63,7 @@ fn is_expert(name: &str) -> bool {
 }
 
 /// The memory that computing takes besides the weights and the caches.
-const WORK: usize = 256 << 20;
+pub(crate) const WORK: usize = 256 << 20;
 
 /// The names that GPTQModel 7.15 writes instead of those of Hugging Face, to the latter.
 const GPTQMODEL: [(&str, &str); 4] = [
@@ -456,7 +456,8 @@ impl Source {
     /// Keeps the CPU computing its layers with long inputs too. Otherwise, with layers on a GPU and on the CPU, as in
     /// `cuda:0+cpu`, the GPU also computes those of the CPU when it reads 32 tokens or more: their weights go there
     /// one after another, from the memory or the file, if there is room for three. Experts go one by one, if they get
-    /// as many tokens.
+    /// as many tokens, and with the rest of their layers on a GPU it also keeps copies of those used the most, in the
+    /// memory that the caches leave.
     pub fn keep_layers(&mut self) {
         self.lend = false;
     }
@@ -508,8 +509,21 @@ impl Source {
                 let free = gpu.free_memory()?.free as usize;
                 Some(free.saturating_sub(self.state / layers * there + WORK))
             };
-            if model.lend(room) == Some(false) {
-                eprintln!("the GPU has no room to read long texts for the layers of the CPU, which will do it itself");
+            match model.lend(room) {
+                Some(false) => {
+                    eprintln!("the GPU has no room to read long texts for the layers of the CPU, which will do it itself");
+                }
+                Some(true) => {
+                    if let Some((most, all)) = model.copy_experts(room) {
+                        let gib = |bytes: usize| bytes as f64 / (1u64 << 30) as f64;
+                        eprintln!(
+                            "the GPU has room for {:.1} of the {:.1} GiB of experts of the CPU: it gets copies of those used the most",
+                            gib(most),
+                            gib(all)
+                        );
+                    }
+                }
+                None => {}
             }
         }
         Ok(model)
