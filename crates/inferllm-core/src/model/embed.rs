@@ -135,7 +135,7 @@ impl Model {
     pub(crate) fn states_at(&self, tokens: &[u32], rows: &[u32]) -> Result<Tensor> {
         let x = self.start(&[tokens.to_vec().into()]);
         let mut session = self.session_here(None);
-        let x = self.layers(x, None, &mut [(tokens.len(), &mut session)], 0, None, rows);
+        let x = self.layers((x, tokens), None, &mut [(tokens.len(), &mut session)], 0, None, rows);
         x.map(|x| self.normalized(&x)).ok_or_else(|| Error::Format("no position to read".into()))
     }
 
@@ -250,12 +250,13 @@ impl Model {
                 let rows = BATCH.min(all - at);
                 let here = at as u32..(at + rows) as u32;
                 let wanted: Vec<u32> = wanted.iter().filter(|i| here.contains(i)).map(|i| i - at as u32).collect();
-                self.layers(x.narrow(0, at, rows), None, &mut [(rows, &mut sessions[0])], all, None, &wanted)
+                self.layers((x.narrow(0, at, rows), &texts[0].tokens[at..at + rows]), None, &mut [(rows, &mut sessions[0])], all, None, &wanted)
             });
             joined(parts.collect(), 0)
         } else {
             let mut own: Vec<_> = lengths.iter().copied().zip(&mut sessions).collect();
-            self.layers(x, None, &mut own, 0, None, &wanted).expect("some rows")
+            let tokens: Vec<u32> = texts.iter().flat_map(|t| t.tokens.iter().copied()).collect();
+            self.layers((x, &tokens), None, &mut own, 0, None, &wanted).expect("some rows")
         };
         let x = self.normalized(&x);
         let mut at = 0;

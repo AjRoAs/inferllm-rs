@@ -634,6 +634,26 @@ Las diferencias son menores que las que hay entre dos rondas del mismo programa.
 - **Falcon-H1 Tiny 90M Instruct:** con el directorio original, 0,00001 como mucho contra transformers en `f64`. Con su GGUF en `BF16` tampoco se separa (menos de 0,0001) de transformers con esos mismos pesos; llama.cpp, 0,027 de media y 0,15 como mucho, y hasta 0,22 con su caché en `f16`. De ahí sale la diferencia de hasta 0,83 entre los dos programas que se vio en un texto.
 - **Jamba, RWKV 7 y Granite 4 H:** [en ARQUITECTURAS.md](ARQUITECTURAS.md#lista).
 
+### Gemma 4
+
+1-1-2027, en CPU (4 hilos), con GGUF de Unsloth. **No se ha probado en una GPU de verdad.**
+
+- **Tokenizador:** los mismos tokens que `tokenizers` en 17.683 textos, desde el directorio.
+- **Modelos pequeños al azar** (con capas que comparten caché, denso y con expertos): los logits de transformers, también en varios textos a la vez, por partes, con los expertos en la CPU y pasados por `convert`.
+- **E2B entero, en `Q4_0`,** contra llama.cpp:
+
+| | Aquí | llama.cpp |
+|---|---|---|
+| Perplejidad (4 trozos de 1024 tokens, más largos que la ventana de 512) | 49,03 | 49,23 |
+| Leer 512 tokens | 491 a 504 tokens/s | 276 a 298 tokens/s |
+| Escribir 64 tokens | 12,9 a 13,5 tokens/s | 12,9 a 13,2 tokens/s |
+
+- **Diferencia en las probabilidades:** en `Q4_0`, 0,86 como mucho, en logaritmo. Con los mismos pesos pasados a `f16`, 0,06, y los mismos 10 primeros tokens en 5 textos de 5: es el cálculo en 8 bits.
+- **Las 6 primeras capas de 26B** (con expertos, `UD-Q4_K_M`): 0,01 como mucho, y la misma pérdida media en 1.022 tokens, 35,79 contra 35,81. **Las de 31B** (`Q4_0`): 0,004 como mucho.
+- **Servidor, con E2B:** llama a una herramienta y piensa con `enable_thinking`.
+
+Sin probar: E4B, y 26B y 31B enteros.
+
 ### North Mini Code (`cohere2moe`)
 
 1-1-2027, en CPU. El modelo entero no cabe en esta máquina.

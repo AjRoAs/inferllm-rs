@@ -12,11 +12,13 @@
 //! [`crate::Source::place`].
 
 mod distance;
+mod inputs;
 mod writer;
 mod embed;
 
 pub use distance::Distance;
 pub(crate) use writer::Writer;
+use inputs::{LayerInput, LayerInputs};
 use writer::{Cross, WRITER, Written};
 pub use embed::{Passage, normalize};
 
@@ -210,8 +212,17 @@ pub struct Config {
     pub rope: Rope,
     /// The positions of the layers with a window, where they differ (Gemma 3).
     pub local_rope: Option<Rope>,
+    /// The heads of the keys and the size of a head in the layers with a window, where they differ (Gemma 4).
+    pub local_heads: Option<(usize, usize)>,
     /// How far back each layer sees, if not to the start.
     pub windows: Vec<Option<usize>>,
+    /// How many of the last layers have no keys and values: they read those of the last layer before them of the same kind,
+    /// with a window or without it (Gemma 4).
+    pub sharing: usize,
+    /// The values of each head are normalized, without weights (Gemma 4).
+    pub value_norm: bool,
+    /// The size of what each layer gets of every token apart from its state, 0 if it gets nothing (Gemma 4).
+    pub layer_inputs: usize,
     /// What attention scores are multiplied by; `1 / sqrt(head_dim)` if `None`.
     pub score_scale: Option<f32>,
     /// `cap * tanh(x / cap)` on the attention scores and on the logits (Gemma 2).
@@ -289,25 +300,48 @@ pub struct Config {
 
 pub(crate) const TABLE: &str = "token_embd.weight";
 pub(crate) const HEAD: &str = "output.weight";
+/// The table of [`Config::layer_inputs`].
+pub(crate) const INPUTS: &str = "per_layer_token_embd.weight";
 
 impl Config {
     /// Bytes that each token of a text takes in a cache stored as `cache`, `None` if they do not fit in a
     /// number. The windows of some layers are not discounted.
     pub fn token_bytes(&self, cache: DType) -> Option<usize> {
         let others = |on: &[bool]| on.iter().filter(|&&on| !on).count();
-        let layers = match (&self.looped, &self.delta, &self.recurrent) {
+        let all = match (&self.looped, &self.delta, &self.recurrent) {
             (Some(shape), ..) => shape.caches()[0],
             (None, Some((_, linear)), _) => others(linear),
             (None, None, Some(r)) if r.place != Place::Beside => others(&r.layers),
-            (None, None, _) => self.layers,
+            (None, None, _) => self.caching(),
         };
         // Of whole blocks: what is not is refused by [`Config::check_cache`].
-        let part = |head: usize| {
+        let part = |kv_heads: usize, head: usize, layers: usize| {
             let head = cache.bytes(head.checked_next_multiple_of(cache.block().0)?);
-            self.kv_heads.checked_mul(head)?.checked_mul(layers)
+            kv_heads.checked_mul(head)?.checked_mul(layers)
         };
+        let windows = self.windows[..self.caching()].iter().flatten().count();
+        let (kv_heads, head, local) = self.local_heads.map_or((0, 0, 0), |(kv_heads, head)| (kv_heads, head, windows));
         let [key, value] = self.cached();
-        part(key)?.checked_add(part(value)?)
+        let global = part(self.kv_heads, key, all - local)?.checked_add(part(self.kv_heads, value, all - local)?)?;
+        global.checked_add(part(kv_heads, head, local)?.checked_mul(2)?)
+    }
+
+    /// How many layers have keys and values, or a state, of their own: the first ones.
+    pub(crate) fn caching(&self) -> usize {
+        self.layers - self.sharing
+    }
+
+    /// The layer whose keys and values are those of `layer`.
+    pub(crate) fn source(&self, layer: usize) -> Option<usize> {
+        if layer < self.caching() {
+            return Some(layer);
+        }
+        self.windows[..self.caching()].iter().rposition(|w| w.is_some() == self.windows[layer].is_some())
+    }
+
+    /// The heads of the keys of a layer, and the size of a head.
+    pub(crate) fn heads_of(&self, layer: usize) -> (usize, usize) {
+        self.local_heads.filter(|_| self.windows[layer].is_some()).unwrap_or((self.kv_heads, self.head_dim))
     }
 
     /// The values that a cache has of each position in each of its `kv_heads`: those of a key and those of a value.
@@ -317,7 +351,7 @@ impl Config {
 
     /// Whether keys and values can be stored as `cache`: rows of blocks have to be of whole words.
     pub(crate) fn check_cache(&self, cache: DType) -> Result<()> {
-        for head in self.cached() {
+        for head in self.cached().into_iter().chain(self.local_heads.map(|(_, head)| head)) {
             if cache.is_quantized() && !(head.is_multiple_of(cache.block().0) && cache.bytes(head).is_multiple_of(4)) {
                 return Err(Error::Format(format!("a cache in {cache:?} needs heads of a multiple of 64 values, and these have {head}")));
             }
@@ -352,7 +386,11 @@ impl Config {
             eps: 1e-5,
             rope: Rope::new(0, 10000.0),
             local_rope: None,
+            local_heads: None,
             windows: vec![None; layers],
+            sharing: 0,
+            value_norm: false,
+            layer_inputs: 0,
             score_scale: None,
             score_cap: None,
             logit_cap: None,
@@ -436,7 +474,7 @@ impl Config {
             return Err(Error::Format("rope.scaling.attn_factor is not supported".into()));
         }
         for key in ["attention.head_count", "attention.head_count_kv", "attention.key_length"] {
-            if k.get(key).is_some() && num(key).is_none() && !(k.arch.some_attend && key == "attention.head_count_kv") {
+            if k.get(key).is_some() && num(key).is_none() && !(k.arch.kv_heads_by_layer && key == "attention.head_count_kv") {
                 return Err(Error::Format(format!("{}.{key} is not the same in all the layers", k.arch.name)));
             }
         }
@@ -784,12 +822,18 @@ impl Norm {
 pub(crate) struct Attention {
     /// With `gated`, each head has its query and then what its output is multiplied by.
     pub q: Linear,
-    pub k: Linear,
-    pub v: Linear,
+    /// Without it, the keys and values are those of another layer: see [`Config::sharing`].
+    pub k: Option<Linear>,
+    /// Without it, the values are the keys before their norm.
+    pub v: Option<Linear>,
     /// Of each head, or of all of them together if it is as long (OLMo 2).
     pub q_norm: Option<Norm>,
     pub k_norm: Option<Norm>,
+    /// Of each head, all ones: see [`Config::value_norm`].
+    pub v_norm: Option<Norm>,
     pub out: Linear,
+    pub kv_heads: usize,
+    pub head_dim: usize,
     /// See [`Config::sinks`].
     pub sinks: Option<Tensor>,
     pub gated: bool,
@@ -824,6 +868,7 @@ pub(crate) struct MoeLayer {
     /// One for all the experts.
     pub shift: Option<Tensor>,
     pub shared: Option<([Linear; 3], Option<Linear>)>,
+    pub norms: Option<MoeNorms>,
     pub about: MoeConfig,
     /// What is added to the scores to choose the experts, which does not change their weights.
     pub bias: Option<Tensor>,
@@ -836,6 +881,44 @@ pub(crate) struct MoeLayer {
     /// With experts on the CPU and the rest of the layer on a GPU: those that it has copies of, and the number of the first
     /// one of this layer there.
     pub copies: Option<(Arc<Copies>, usize)>,
+}
+
+/// Of the layers whose experts have norms of their own, apart from those of what every token goes through, and are chosen by
+/// the state without the norm of any of the two (Gemma 4).
+#[derive(Clone)]
+pub(crate) struct MoeNorms {
+    shared: [Norm; 2],
+    experts: [Norm; 2],
+    /// Of what the experts are chosen by.
+    router: Tensor,
+    /// What each expert is multiplied by.
+    each: Tensor,
+    eps: f32,
+}
+
+impl MoeNorms {
+    fn load(w: &Reader, i: usize, c: &Config) -> Result<MoeNorms> {
+        let p = |s: &str| format!("blk.{i}.{s}");
+        let norm = |s: &str| Norm::load(w, &p(s), c, &Device::cpu());
+        let router = w.tensor(&p("ffn_gate_inp.scale"))?.to_dtype(DType::F32);
+        Ok(MoeNorms {
+            shared: [norm("ffn_norm")?, norm("post_ffw_norm_1")?],
+            experts: [norm("pre_ffw_norm_2")?, norm("post_ffw_norm_2")?],
+            router: &router * (1.0 / (c.embd as f32).sqrt()),
+            each: w.tensor(&p("ffn_down_exps.scale"))?.to_dtype(DType::F32).reshape(&[c.moe.as_ref().map_or(0, |m| m.experts), 1]),
+            eps: c.eps,
+        })
+    }
+
+    fn to_device(&self, device: &Device) -> MoeNorms {
+        MoeNorms {
+            shared: self.shared.each_ref().map(|n| n.to_device(device)),
+            experts: self.experts.each_ref().map(|n| n.to_device(device)),
+            router: self.router.to_device(device),
+            each: self.each.to_device(device),
+            eps: self.eps,
+        }
+    }
 }
 
 /// The matrices of an expert: gate, up and down, or the last two without a gate.
@@ -915,7 +998,7 @@ impl Copies {
 const ASKED: usize = 64 << 20;
 
 impl MoeLayer {
-    fn load(w: &Reader, i: usize, c: MoeConfig, gated: bool) -> Result<MoeLayer> {
+    fn load(w: &Reader, i: usize, c: MoeConfig, gated: bool, norms: Option<MoeNorms>) -> Result<MoeLayer> {
         let p = |s: &str| format!("blk.{i}.{s}");
         let gate = Linear::load(w, i, "ffn_gate_inp")?;
         let mk = |name: String, t: Tensor| Linear { name, weight: Weight::Tensor(t), bias: None };
@@ -990,6 +1073,8 @@ impl MoeLayer {
                 None
             };
             Some((ex, sgate))
+        } else if norms.is_some() {
+            Some(([Linear::load(w, i, "ffn_gate")?, Linear::load(w, i, "ffn_up")?, Linear::load(w, i, "ffn_down")?], None))
         } else {
             None
         };
@@ -999,6 +1084,7 @@ impl MoeLayer {
             shift,
             experts,
             shared,
+            norms,
             about: c,
             bias: w.find(&p("exp_probs_b.bias"))?.map(|t| t.to_dtype(DType::F32).reshape(&[c.experts])),
             lend: false,
@@ -1048,19 +1134,32 @@ impl MoeLayer {
         down.forward(&activation.gated(&gate.biased(g), &up.biased(u)))
     }
 
-    fn forward(&self, h: &Tensor, activation: Activation) -> Tensor {
-        let &[tokens, embd] = h.shape() else {
-            panic!("MoE expects [tokens, embd], got {:?}", h.shape());
+    fn forward(&self, state: &Tensor, activation: Activation) -> Tensor {
+        let &[tokens, embd] = state.shape() else {
+            panic!("MoE expects [tokens, embd], got {:?}", state.shape());
         };
+        let norms = self.norms.as_ref();
+        let normed = |x: &Tensor, norm: Option<&Norm>| match (norm, norms) {
+            (Some(norm), Some(all)) => x.rms_norm(&norm.scale, all.eps),
+            _ => x.clone(),
+        };
+        let h = &normed(state, norms.map(|n| &n.experts[0]));
         // Once per pass: the caches take memory as the text grows, and other programs too.
         if let Some((kept, 0)) = &self.kept
             && let Some(memory) = Device::cpu().free_memory()
         {
             kept.resize((memory.free as usize).saturating_sub(self.rest + ASKED));
         }
-        let logits = self.gate.forward(h).to_dtype(DType::F32);
-        let routing = self.route(&logits);
+        let logits = match norms {
+            Some(n) => self.gate.forward(&state.rms_norm(&n.router, n.eps)),
+            None => self.gate.forward(h),
+        };
+        let mut routing = self.route(&logits.to_dtype(DType::F32));
         let assigned = routing.indices.to_vec_i32();
+        if let Some(n) = norms {
+            let chosen: Vec<u32> = assigned.iter().map(|&e| e as u32).collect();
+            routing.weights = &routing.weights * &n.each.select(&chosen).reshape(routing.weights.shape());
+        }
         let k = self.about.top_k;
         // The experts can be on the CPU, with the rest of the layer on a GPU: what goes there and back is one row per token.
         let (from, there) = (h.device(), self.experts[0][0].weight.device());
@@ -1140,8 +1239,11 @@ impl MoeLayer {
             (Some(a), Some(b)) => &a + &b,
             (a, b) => a.or(b).expect("every token has an expert"),
         };
+        out = normed(&out, norms.map(|n| &n.experts[1]));
         if let Some((shared, sgate)) = &self.shared {
-            let mut s = MoeLayer::run_expert(shared, h, activation).to_dtype(DType::F32);
+            let h = &if norms.is_some() { normed(state, norms.map(|n| &n.shared[0])) } else { h.clone() };
+            let s = MoeLayer::run_expert(shared, h, activation).to_dtype(DType::F32);
+            let mut s = normed(&s, norms.map(|n| &n.shared[1]));
             if let Some(sg) = sgate {
                 s = &s * &sg.forward(h).to_dtype(DType::F32).sigmoid();
             }
@@ -1182,6 +1284,10 @@ pub(crate) struct Layer {
     pub ffn_norm: Option<Norm>,
     pub feed: Feed,
     pub ffn_post_norm: Option<Norm>,
+    /// See [`Config::layer_inputs`].
+    pub inputs: Option<LayerInput>,
+    /// What its state is multiplied by at the end.
+    pub scale: Option<f32>,
     /// How far back it sees: see [`Config::windows`].
     pub window: Option<usize>,
 }
@@ -1243,17 +1349,23 @@ impl Layer {
                 Mixer::Delta(DeltaNet::load(w, i, shape)?)
             }
             _ => {
-                let (heads, kv_heads) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
-                let [q, k, v] = match w.contains(&p("attn_qkv.weight")) {
-                    true => {
-                        let parts = [("attn_q", heads), ("attn_k", kv_heads), ("attn_v", kv_heads)];
-                        Linear::split(w, i, "attn_qkv", parts)?
-                    }
-                    false => [linear("attn_q")?, linear("attn_k")?, linear("attn_v")?],
+                let (each_kv, head_dim) = c.heads_of(like);
+                let (heads, kv_heads) = (c.heads * head_dim, each_kv * head_dim);
+                let (q, k, v) = if like >= c.caching() {
+                    // Files have them all the same.
+                    ["attn_k", "attn_v", "attn_k_norm"].iter().for_each(|name| w.skip(&p(&format!("{name}.weight"))));
+                    (linear("attn_q")?, None, None)
+                } else if w.contains(&p("attn_qkv.weight")) {
+                    let parts = [("attn_q", heads), ("attn_k", kv_heads), ("attn_v", kv_heads)];
+                    let [q, k, v] = Linear::split(w, i, "attn_qkv", parts)?;
+                    (q, Some(k), Some(v))
+                } else {
+                    let same = c.value_norm && !w.contains(&p("attn_v.weight"));
+                    (linear("attn_q")?, Some(linear("attn_k")?), if same { None } else { Some(linear("attn_v")?) })
                 };
                 let norm = |s: &str, all: usize| -> Result<Option<Norm>> {
                     let found = Norm::find(w, &p(s), c)?;
-                    let each = if c.norm == NormKind::Rms { c.head_dim } else { all };
+                    let each = if c.norm == NormKind::Rms { head_dim } else { all };
                     match found {
                         Some(n) if ![[each], [all]].iter().any(|len| n.scale.shape() == len) => {
                             Err(Error::Format(format!("{} of {:?} is not supported", p(s), n.scale.shape())))
@@ -1261,13 +1373,17 @@ impl Layer {
                         found => Ok(found),
                     }
                 };
+                let out = linear("attn_output")?;
                 Mixer::Attention(Attention {
                     q,
+                    q_norm: norm("attn_q_norm", heads)?,
+                    k_norm: if k.is_some() { norm("attn_k_norm", kv_heads)? } else { None },
+                    v_norm: (c.value_norm && k.is_some()).then(|| Norm { scale: Tensor::ones(&[head_dim], out.weight.device()), shift: None }),
                     k,
                     v,
-                    q_norm: norm("attn_q_norm", heads)?,
-                    k_norm: norm("attn_k_norm", kv_heads)?,
-                    out: linear("attn_output")?,
+                    out,
+                    kv_heads: each_kv,
+                    head_dim,
                     sinks: c.sinks.then(|| w.tensor(&p("attn_sinks.weight"))).transpose()?.map(|t| t.to_dtype(DType::F32)),
                     gated: c.delta.is_some(),
                     rotates: !c.unrotated[like],
@@ -1291,6 +1407,8 @@ impl Layer {
                 ffn_norm: None,
                 feed: Feed::None,
                 ffn_post_norm: None,
+                inputs: None,
+                scale: None,
                 window: None,
             });
         }
@@ -1299,14 +1417,17 @@ impl Layer {
             (false, true) => None,
             (false, false) => find("post_attention_norm")?,
         };
+        // Then the layer of the experts has the norm before it.
+        let norms = w.contains(&p("ffn_gate_inp.scale")).then(|| MoeNorms::load(w, i, c)).transpose()?;
         let before = match (c.flow, c.norm_before, c.named_by_place) {
             (Flow::Parallel, ..) | (_, false, _) => None,
+            _ if norms.is_some() => None,
             (_, true, true) => norm("post_attention_norm")?,
             (_, true, false) => norm("ffn_norm")?,
         };
         // Jamba has experts only in some layers. In the others a file without them has no `ffn_down` either.
         let feed = if let Some(moe) = c.moe.filter(|m| m.has(like) && w.contains(&p("ffn_gate_inp.weight"))) {
-            Feed::Moe(Box::new(MoeLayer::load(w, i, moe, c.gated)?))
+            Feed::Moe(Box::new(MoeLayer::load(w, i, moe, c.gated, norms.map(|n| n.to_device(&device)))?))
         } else {
             let down = linear("ffn_down")?;
             let (gate, up) = if !c.gated {
@@ -1332,6 +1453,8 @@ impl Layer {
             ffn_norm: before,
             feed,
             ffn_post_norm: if c.norm_after { norm("layer_output_norm")? } else { find("post_ffw_norm")? },
+            inputs: if c.layer_inputs > 0 { Some(LayerInput::load(w, i, c)?) } else { None },
+            scale: w.find(&p("layer_output_scale.weight"))?.map(|t| t.to_dtype(DType::F32).to_vec()[0]),
             window: c.windows[like],
         })
     }
@@ -1365,11 +1488,12 @@ impl Layer {
             m.experts = experts;
             m.bias = m.bias.take().map(|t| t.to_device(device));
             m.shift = m.shift.take().map(|t| t.to_device(device));
+            m.norms = m.norms.take().map(|n| n.to_device(device));
         }
         let there = |t: &mut Tensor| *t = t.to_device(device);
         match &mut all.mixer {
             Mixer::Attention(a) => {
-                [&mut a.q_norm, &mut a.k_norm].into_iter().flatten().for_each(|n| *n = n.to_device(device));
+                [&mut a.q_norm, &mut a.k_norm, &mut a.v_norm].into_iter().flatten().for_each(|n| *n = n.to_device(device));
                 a.sinks.iter_mut().for_each(there);
             }
             Mixer::Delta(d) => d.tensors().for_each(there),
@@ -1378,17 +1502,18 @@ impl Layer {
         }
         all.beside.iter_mut().flat_map(|m| m.tensors()).for_each(there);
         let norms = [&mut all.attn_norm, &mut all.attn_post_norm, &mut all.again, &mut all.ffn_norm, &mut all.ffn_post_norm];
-        norms.into_iter().flatten().for_each(|n| *n = n.to_device(device));
+        norms.into_iter().flatten().chain(all.inputs.iter_mut().map(|i| &mut i.norm)).for_each(|n| *n = n.to_device(device));
         all
     }
     pub fn linears(&self) -> Vec<&Linear> {
         let mut all = match &self.mixer {
-            Mixer::Attention(a) => vec![&a.q, &a.k, &a.v, &a.out],
+            Mixer::Attention(a) => [Some(&a.q), a.k.as_ref(), a.v.as_ref(), Some(&a.out)].into_iter().flatten().collect(),
             Mixer::Delta(d) => vec![&d.qkv, &d.gate, &d.alpha, &d.beta, &d.out],
             Mixer::Recurrent(m) => m.linears(),
             Mixer::Latent(l) => l.linears(),
         };
         all.extend(self.beside.iter().flat_map(|m| m.linears()));
+        all.extend(self.inputs.iter().flat_map(|i| [&i.gate, &i.out]));
         match &self.feed {
             Feed::Dense { gate, up, down } => all.extend(gate.iter().chain([up, down])),
             Feed::Moe(m) => {
@@ -1409,7 +1534,7 @@ impl Layer {
     }
     pub fn linears_mut(&mut self) -> Vec<&mut Linear> {
         let mut all = match &mut self.mixer {
-            Mixer::Attention(a) => vec![&mut a.q, &mut a.k, &mut a.v, &mut a.out],
+            Mixer::Attention(a) => [Some(&mut a.q), a.k.as_mut(), a.v.as_mut(), Some(&mut a.out)].into_iter().flatten().collect(),
             Mixer::Delta(d) => {
                 vec![&mut d.qkv, &mut d.gate, &mut d.alpha, &mut d.beta, &mut d.out]
             }
@@ -1417,6 +1542,7 @@ impl Layer {
             Mixer::Latent(l) => l.linears_mut(),
         };
         all.extend(self.beside.iter_mut().flat_map(|m| m.linears_mut()));
+        all.extend(self.inputs.iter_mut().flat_map(|i| [&mut i.gate, &mut i.out]));
         match &mut self.feed {
             Feed::Dense { gate, up, down } => all.extend(gate.iter_mut().chain([up, down])),
             Feed::Moe(m) => {
@@ -1448,6 +1574,8 @@ pub struct Model {
     norm: Norm,
     output: Linear,
     first: First,
+    /// See [`Config::layer_inputs`].
+    inputs: Option<LayerInputs>,
     after: After,
     /// None if they are in `looped`.
     pub(crate) layers: Vec<Layer>,
@@ -1762,6 +1890,17 @@ pub(crate) struct Shares<'a> {
     /// The pool, its step and the number of the layer.
     pool: Option<(&'a mut KvPool, &'a mut PoolStep, usize)>,
     own: Vec<Own<'a>>,
+    /// What the layer gets of each row: see [`Config::layer_inputs`].
+    pub inputs: Option<Tensor>,
+    /// Where the caches are, for the layers that only read them.
+    device: Option<&'a Device>,
+}
+
+/// Rows that follow each other of one sequence, and how many positions it has up to the last one.
+struct Run {
+    sequence: usize,
+    end: usize,
+    rows: usize,
 }
 
 /// What a sequence has in a layer of the CPU, on the GPU that computes it: see [`Model::lend`].
@@ -1805,7 +1944,26 @@ impl<'a> Shares<'a> {
                 mamba,
                 crossed: None,
             }],
+            inputs: None,
+            device: None,
         }
+    }
+
+    /// [`Shares::attention`] for the layers that read the keys and values of another one.
+    fn over(&mut self, q: &Tensor, options: &AttentionOptions) -> Tensor {
+        // The queries go there: a few rows, and not all that the text has.
+        let (from, there) = (q.device(), self.device.unwrap_or(q.device()));
+        let q = q.to_device(there);
+        let (mut at, mut all) = (0, Vec::new());
+        if let Some((pool, step, layer)) = &mut self.pool {
+            at = step.positions().count();
+            all.push(pool.attention_over(*layer, step, &q.narrow(2, 0, at), options));
+        }
+        for own in &self.own {
+            all.push(own.cache.attention_over(&q.narrow(2, at, own.rows), options));
+            at += own.rows;
+        }
+        joined(all, 2).to_device(from)
     }
 
     /// The attention of queries, keys and values `[1, heads, rows, size]`, with the caches of each sequence, and with
@@ -2053,7 +2211,16 @@ impl Config {
             Flow::Parallel => pick(&h),
             Flow::ParallelTwoNorms => normed(&before, &layer.ffn_norm),
         };
-        Some(sum(&x, self.feed(layer, &h), &layer.ffn_post_norm))
+        let mut x = sum(&x, self.feed(layer, &h), &layer.ffn_post_norm);
+        if let Some(input) = &layer.inputs {
+            let of = pick(shares.inputs.as_ref().expect("what the layer gets of each token"));
+            let y = input.out.forward(&(&self.activation.of(&input.gate.forward(&x)) * &of));
+            x = &x + &self.norm(&y, &input.norm);
+        }
+        Some(match layer.scale {
+            Some(scale) => &x * scale,
+            None => x,
+        })
     }
 
     /// What the heads of attention give, `[rows, heads * head_dim]`, before the last product.
@@ -2066,9 +2233,9 @@ impl Config {
         shares: &mut Shares,
     ) -> Tensor {
         let c = self;
-        let (t, hd) = (h.shape()[0], c.head_dim);
-        let local = places.local.as_ref().filter(|_| window.is_some());
-        let tables = local.unwrap_or(&places.global);
+        let (t, hd) = (h.shape()[0], layer.head_dim);
+        let local = places.local.as_ref().zip(c.local_rope.as_ref()).filter(|_| window.is_some());
+        let (tables, rope) = local.unwrap_or((&places.global, &c.rope));
         let options = AttentionOptions {
             scale: c.score_scale,
             softcap: c.score_cap,
@@ -2076,7 +2243,7 @@ impl Config {
             causal: self.causal,
             ..AttentionOptions::causal()
         };
-        if let Some(a) = self.attention_in_one(layer, h, places, tables, &options, shares) {
+        if let Some(a) = self.attention_in_one(layer, h, places, (tables, rope), &options, shares) {
             return a;
         }
         let (cos, sin) = &**tables;
@@ -2096,28 +2263,40 @@ impl Config {
             q = both.narrow(2, 0, hd);
             both.narrow(2, hd, hd).reshape(&[t, c.heads * hd]).sigmoid()
         });
-        let (q, k, v) = (
-            split(whole(q, &layer.q_norm), c.heads),
-            split(whole(clamped(layer.k.forward(h)), &layer.k_norm), c.kv_heads),
-            split(clamped(layer.v.forward(h)), c.kv_heads),
-        );
         let ready = |x: Tensor, norm: &Option<Norm>| {
-            let rotate = |x: &Tensor| if layer.rotates { c.rope.rotate(x, cos, sin) } else { x.clone() };
+            let rotate = |x: &Tensor| if layer.rotates { rope.rotate(x, cos, sin) } else { x.clone() };
             match norm.as_ref().filter(|n| n.scale.len() == hd) {
                 Some(n) if c.rotate_first => c.norm(&rotate(&x), n),
                 Some(n) => rotate(&c.norm(&x, n)),
                 None => rotate(&x),
             }
         };
-        let (mut q, k) = (ready(q, &layer.q_norm), ready(k, &layer.k_norm));
+        let mut q = ready(split(whole(q, &layer.q_norm), c.heads), &layer.q_norm);
         if let Some(growth) = &places.growth {
             q = &q * growth;
         }
-        let mut a = shares.attention([&q, &k, &v], layer.sinks.as_ref(), places.apart.as_ref(), &options).permute(&[0, 2, 1, 3]).reshape(&[t, c.heads * hd]);
+        let a = match &layer.k {
+            None => shares.over(&q, &options),
+            Some(k) => {
+                let k = clamped(k.forward(h));
+                let v = layer.v.as_ref().map_or_else(|| k.clone(), |v| clamped(v.forward(h)));
+                let v = split(c.values(layer, v), layer.kv_heads);
+                let k = ready(split(whole(k, &layer.k_norm), layer.kv_heads), &layer.k_norm);
+                shares.attention([&q, &k, &v], layer.sinks.as_ref(), places.apart.as_ref(), &options)
+            }
+        };
+        let mut a = a.permute(&[0, 2, 1, 3]).reshape(&[t, c.heads * hd]);
         if let Some(gate) = &gate {
             a = &a * gate;
         }
         a
+    }
+
+    /// The values after their norm, if they have it.
+    fn values(&self, layer: &Attention, v: Tensor) -> Tensor {
+        let Some(norm) = &layer.v_norm else { return v };
+        let t = v.shape()[0];
+        self.norm(&v.reshape(&[t, layer.kv_heads, layer.head_dim]), norm).reshape(&[t, layer.kv_heads * layer.head_dim])
     }
 
     /// The usual attention, before its last product, when all the rows are of a pool or of one
@@ -2127,27 +2306,36 @@ impl Config {
         layer: &Attention,
         h: &Tensor,
         places: &Places,
-        tables: &Tables,
+        (tables, rope): (&Tables, &Rope),
         options: &AttentionOptions,
         shares: &mut Shares,
     ) -> Option<Tensor> {
         if !self.causal || places.apart.is_some() || layer.gated || layer.sinks.is_some() || places.growth.is_some() || self.clamp.is_some() || shares.pool.iter().len() + shares.own.len() != 1 {
             return None;
         }
-        let all = [&layer.q, &layer.k, &layer.v];
+        let key = layer.k.as_ref()?;
+        let all = [&layer.q, key, layer.v.as_ref().unwrap_or(key)];
         let biases = match all.map(|l| l.bias.as_ref()) {
+            [Some(_), ..] if layer.v_norm.is_some() => return None,
             [Some(q), Some(k), Some(v)] => Some([q, k, v]),
             [None, None, None] => None,
             _ => return None,
         };
         let norms = match (&layer.q_norm, &layer.k_norm) {
-            (Some(q), Some(k)) if self.norm == NormKind::Rms && [q, k].iter().all(|n| n.scale.len() == self.head_dim) => {
+            (Some(q), Some(k)) if self.norm == NormKind::Rms && [q, k].iter().all(|n| n.scale.len() == layer.head_dim) => {
                 Some(([&q.scale, &k.scale], self.eps))
             }
             (None, None) => None,
             _ => return None,
         };
-        let [q, k, v] = Linear::products(all, h);
+        let [q, k, v] = match &layer.v {
+            Some(_) => Linear::products(all, h),
+            None => {
+                let [q, k] = Linear::products([&layer.q, key], h);
+                [q, k.clone(), k]
+            }
+        };
+        let v = self.values(layer, v);
         // Only now: the products are on their way.
         let (cos, sin) = &**tables;
         let projected = Projected {
@@ -2155,10 +2343,10 @@ impl Config {
             k: &k,
             v: &v,
             heads: self.heads,
-            kv_heads: self.kv_heads,
+            kv_heads: layer.kv_heads,
             biases,
             norms,
-            rope: layer.rotates.then_some((&self.rope, cos, sin)),
+            rope: layer.rotates.then_some((rope, cos, sin)),
             rotate_first: self.rotate_first,
         };
         Some(match (&mut shares.pool, &mut shares.own[..]) {
@@ -2253,6 +2441,7 @@ impl Model {
             false => Norm { scale: Tensor::ones(&[1], device), shift: None },
         };
         let first = First::load(w, &config)?;
+        let inputs = if config.layer_inputs > 0 { Some(LayerInputs::load(w, &config)?) } else { None };
         let after = After::load(w)?;
         after.name(&mut config.labels)?;
         // Tied embeddings when there is no separate output matrix.
@@ -2270,6 +2459,7 @@ impl Model {
                 norm: Norm::load(&w.within(config.within), "output_norm", &config, norm.scale.device())?,
                 output: output.clone(),
                 first: First::default(),
+                inputs: None,
                 after: After::default(),
                 layers,
                 looped: None,
@@ -2287,6 +2477,7 @@ impl Model {
             norm,
             output,
             first,
+            inputs,
             after,
             layers,
             looped,
@@ -2563,10 +2754,15 @@ impl Model {
             return Err(Error::Format("the adapters of a model that reads a text whole and then writes do not change".into()));
         }
         let (mut layers, mut output) = (self.layers.clone(), self.output.clone());
-        let end = layers.len();
+        let own = self.config.caching();
         for (i, layer) in layers.iter_mut().enumerate() {
-            // As in `Config::step_for`: after the queries, the keys and the values.
-            layer.linears_mut().into_iter().enumerate().try_for_each(|(j, l)| change(l, i + 1 == end && j > 2))?;
+            // As in `Config::step_for`: after the queries, the keys and the values. Those that read the cache of others get
+            // no more rows.
+            let first = |l: &Linear| ["attn_q.", "attn_k.", "attn_v."].iter().any(|name| l.name.contains(name));
+            layer.linears_mut().into_iter().try_for_each(|l| {
+                let late = i >= own || i + 1 == own && !first(l);
+                change(l, late)
+            })?;
         }
         change(&mut output, true)?;
         Ok(Model {
@@ -2575,6 +2771,7 @@ impl Model {
             norm: self.norm.clone(),
             output,
             first: self.first.clone(),
+            inputs: self.inputs.clone(),
             after: self.after.clone(),
             layers,
             looped: None,
@@ -2653,7 +2850,7 @@ impl Model {
             return Session { deltas, ..Session::of(vec![c; attentions]) };
         }
         Session {
-            caches: vec![c; self.layers.len()],
+            caches: vec![c; self.config.caching()],
             places: HashMap::new(),
             deltas: self
                 .config
@@ -2683,7 +2880,7 @@ impl Model {
         }
         let parts = tokens.chunks(BATCH).enumerate();
         let (count, end) = (tokens.len().div_ceil(BATCH), s.len() + tokens.len());
-        let last = parts.map(|(i, part)| self.last(self.embed(part), None, s, end, i + 1 == count)).last();
+        let last = parts.map(|(i, part)| self.last(self.embed(part), part, None, s, end, i + 1 == count)).last();
         let last = last.flatten().expect("no tokens to run");
         self.head(&last).reshape(&[self.vocabulary()])
     }
@@ -2709,7 +2906,7 @@ impl Model {
             last.extend((end - part.logits) as u32..end as u32);
         }
         let mut own: Vec<_> = parts.iter_mut().map(|p| (p.tokens.len(), &mut *p.session)).collect();
-        let x = self.layers(self.embed(&tokens), next.map(|n| (n.pool, n.ids)), &mut own, 0, None, &last);
+        let x = self.layers((self.embed(&tokens), &tokens), next.map(|n| (n.pool, n.ids)), &mut own, 0, None, &last);
         x.map(|x| self.head(&x))
     }
 
@@ -2724,10 +2921,10 @@ impl Model {
         if let Err(why) = self.continues() {
             panic!("{why}");
         }
-        if self.looped.is_some() || cache.is_some() {
+        if self.looped.is_some() || cache.is_some() || self.config.sharing > 0 || self.inputs.is_some() {
             let wanted = Vec::from_iter(first as u32..(first + count) as u32);
             let own = &mut [(tokens.len(), &mut self.session(cache))];
-            let x = self.layers(self.embed(tokens), None, own, 0, None, &wanted);
+            let x = self.layers((self.embed(tokens), tokens), None, own, 0, None, &wanted);
             return self.head(&x.expect("wanted rows"));
         }
         let layers = self.layers.iter();
@@ -2741,18 +2938,20 @@ impl Model {
         assert_eq!(x.shape()[0], positions.len(), "a position for each state");
         let parts = positions.chunks(BATCH).enumerate();
         let end = positions.len().div_ceil(BATCH);
-        let run = |(i, at): (usize, &[_])| self.last(x.narrow(0, i * BATCH, at.len()), Some(at), s, 0, i + 1 == end);
+        let run = |(i, at): (usize, &[_])| self.last(x.narrow(0, i * BATCH, at.len()), &[], Some(at), s, 0, i + 1 == end);
         self.normalized(&parts.map(run).last().flatten().expect("no states to run"))
     }
 
     /// [`Model::forward`] of states `[positions, embd]` in place of tokens, for networks that add
     /// something else to the embeddings, such as those of speech. Returns the last state after the
     /// final normalization, `[1, embd]`: [`Model::output`] gives its logits.
+    ///
+    /// Panics if the layers also need the tokens: see [`Config::layer_inputs`].
     pub fn advance(&self, x: &Tensor, s: &mut Session) -> Tensor {
         let len = x.shape()[0];
         let part = |at: usize| x.narrow(0, at, BATCH.min(len - at));
         let end = s.len() + len;
-        let last = (0..len).step_by(BATCH).map(|at| self.last(part(at), None, s, end, at + BATCH >= len)).last();
+        let last = (0..len).step_by(BATCH).map(|at| self.last(part(at), &[], None, s, end, at + BATCH >= len)).last();
         self.normalized(&last.flatten().expect("no states to run"))
     }
 
@@ -2827,18 +3026,19 @@ impl Model {
 
     /// The last of the states `x` of a sequence after every layer, at the next positions or at others; `None` if it is
     /// not `wanted`. The sequence will have `end` positions once it has read all that it was given.
-    fn last(&self, x: Tensor, at: Option<&[[usize; 3]]>, s: &mut Session, end: usize, wanted: bool) -> Option<Tensor> {
+    fn last(&self, x: Tensor, tokens: &[u32], at: Option<&[[usize; 3]]>, s: &mut Session, end: usize, wanted: bool) -> Option<Tensor> {
         let t = x.shape()[0];
         let rows = [t as u32 - 1];
-        self.layers(x, None, &mut [(t, s)], end, at, if wanted { &rows } else { &[] })
+        self.layers((x, tokens), None, &mut [(t, s)], end, at, if wanted { &rows } else { &[] })
     }
 
     /// The rows `wanted` of the states `x` after every layer, or `None` without any. The first rows of `x` are the next
     /// position of each of these sequences of a pool, and then come as many as it says of each sequence of `own`.
-    /// These are going to have at least `end` positions. `at` gives other positions.
+    /// These are going to have at least `end` positions. `at` gives other positions. `tokens` are those of `x`, which only the
+    /// models with [`Config::layer_inputs`] need.
     fn layers(
         &self,
-        mut x: Tensor,
+        (mut x, tokens): (Tensor, &[u32]),
         next: Option<(&mut KvPool, &[usize])>,
         own: &mut [(usize, &mut Session)],
         end: usize,
@@ -2853,6 +3053,7 @@ impl Model {
             return x;
         }
         self.copies.iter().for_each(|c| c.change());
+        let inputs = self.inputs.as_ref().map(|inputs| inputs.of(tokens, &x));
         let mut positions = Vec::new();
         let mut pool = next.map(|(pool, ids)| {
             let step = pool.step(ids);
@@ -2896,7 +3097,8 @@ impl Model {
                 s.mambas.get_mut(i).into_iter().for_each(|m| *m = mamba.to_device(&host));
             }
         };
-        for (i, layer) in self.layers.iter().enumerate() {
+        let (caching, mut state) = (self.config.caching(), None);
+        for (i, layer) in self.layers[..caching].iter().enumerate() {
             let lender = lender.filter(|_| *layer.device() == Device::cpu());
             let lent = lender.map(|gpu| layer.lent(gpu));
             let (host, layer) = (layer, lent.as_ref().unwrap_or(layer));
@@ -2942,9 +3144,16 @@ impl Model {
                     crossed: s.crossed.get(i),
                 },
             });
-            let mut shares = Shares { pool: pool.take_if(|_| aside.is_none()), own: own_shares.collect() };
+            let from = if aside.is_some() { writing } else { 0 };
+            let input = |from: usize, rows: usize, device: &Device| inputs.as_ref().map(|all| LayerInputs::one(all, i, from, rows).to_device(device));
+            let mut shares = Shares {
+                pool: pool.take_if(|_| aside.is_none()),
+                own: own_shares.collect(),
+                inputs: input(from, x.shape()[0], device),
+                device: None,
+            };
             let places = places.as_ref().expect("just made");
-            let last = i + 1 == self.layers.len();
+            let last = i + 1 == caching;
             let y = match last {
                 true => self.config.step_for(layer, &x, places, &mut shares, if aside.is_some() { &ours } else { wanted }),
                 false => Some(self.config.step(layer, &x, places, &mut shares)),
@@ -2953,7 +3162,7 @@ impl Model {
             if let Some((rows, at)) = &mut aside {
                 // At the same time: what the GPU has to do must be on its way.
                 device.flush().unwrap_or_else(|e| panic!("{e}"));
-                let mut shares = Shares { pool, own: Vec::new() };
+                let mut shares = Shares { pool, own: Vec::new(), inputs: input(0, writing, host.device()), device: None };
                 let all = Vec::from_iter(0..writing as u32);
                 let after = self.config.step_for(host, rows, at, &mut shares, if last { &theirs } else { &all });
                 match after {
@@ -2972,14 +3181,60 @@ impl Model {
                 for (rows, s) in own.iter_mut() {
                     s.pos += *rows;
                 }
-                return match (aside, y) {
+                state = match (aside, y) {
                     (Some((some, _)), Some(y)) => Some(Tensor::cat(&[&some.to_device(y.device()), &y], 0)),
                     (some, y) => some.map(|(some, _)| some).or(y),
                 };
+                break;
             }
             x = y.expect("all the rows");
         }
-        unreachable!("a model has layers")
+        if caching == self.layers.len() {
+            return state;
+        }
+        // The others read what these have left, and only the rows that somebody reads go through them.
+        let mut x = state?;
+        assert!(theirs.len() == writing, "all the rows of a pool or none");
+        let mut runs: Vec<Run> = Vec::new();
+        let mut starts = own.iter().scan(0, |at, (rows, _)| Some((std::mem::replace(at, *at + rows), *rows))).enumerate().peekable();
+        for &row in &ours {
+            let row = row as usize;
+            while starts.next_if(|(_, (at, rows))| row >= at + rows).is_some() {}
+            let &(sequence, (at, rows)) = starts.peek().expect("a row of a sequence");
+            let end = own[sequence].1.len() - (rows - 1 - (row - at));
+            match runs.last_mut().filter(|r| r.sequence == sequence && r.end + 1 == end) {
+                Some(run) => (run.end, run.rows) = (end, run.rows + 1),
+                None => runs.push(Run { sequence, end, rows: 1 }),
+            }
+        }
+        let positions: Vec<[usize; 3]> = wanted.iter().map(|&row| positions[row as usize]).collect();
+        let lengths: Vec<_> = lengths[..writing].iter().copied().chain(runs.iter().map(|r| (r.rows, end.max(r.end)))).collect();
+        let inputs = inputs.map(|all| all.index_select(1, wanted));
+        let mut places = None;
+        for (i, layer) in self.layers.iter().enumerate().skip(caching) {
+            if let Some(pager) = &self.pager {
+                pager.enter(i);
+            }
+            let device = layer.device();
+            if places.is_none() || x.device() != device {
+                x = x.to_device(device);
+                places = Some(self.config.places_in(&positions, &lengths, device));
+            }
+            let source = self.config.source(i).expect("checked when it was read");
+            let mut caches: Vec<KvCache> = runs.iter().map(|run| {
+                let cache = &own[run.sequence].1.caches[source];
+                if run.end == cache.len() { cache.clone() } else { cache.narrow(0, run.end) }
+            }).collect();
+            let each = caches.iter_mut().zip(&runs).map(|(cache, run)| Own { rows: run.rows, cache, delta: None, mamba: None, crossed: None });
+            let mut shares = Shares {
+                own: each.collect(),
+                pool: pool.as_mut().map(|(pool, step)| (&mut **pool, step, source)),
+                inputs: inputs.as_ref().map(|all| LayerInputs::one(all, i, 0, wanted.len()).to_device(device)),
+                device: Some(self.layers[source].device()),
+            };
+            x = self.config.step(layer, &x, places.as_ref().expect("just made"), &mut shares);
+        }
+        Some(x)
     }
 }
 
@@ -3012,9 +3267,9 @@ mod tests {
         let tensors = all.iter().chain(&both).chain(&gates).cloned().collect();
         forja::io::gguf::save(&file, &Default::default(), &tensors).unwrap();
         let weights = forja::io::Weights::open(&file).unwrap();
-        let load = |i| MoeLayer::load(&Reader::new(&weights), i, MoeConfig::new(5, 2, true), true).unwrap();
+        let load = |i| MoeLayer::load(&Reader::new(&weights), i, MoeConfig::new(5, 2, true), true, None).unwrap();
         // A model without gates takes two of its three.
-        let ungated = MoeLayer::load(&Reader::new(&weights), 0, MoeConfig::new(5, 2, true), false).unwrap();
+        let ungated = MoeLayer::load(&Reader::new(&weights), 0, MoeConfig::new(5, 2, true), false, None).unwrap();
         assert!(ungated.experts.iter().all(|e| e.len() == 2 && e[0].name.contains("ffn_up")));
         let halves = [0, 32].map(|at| (String::new(), both[0].1.to_dtype(DType::F32).narrow(1, at, 32)));
         for (i, want) in [&all, &[halves[0].clone(), halves[1].clone(), both[1].clone()]].into_iter().enumerate() {
@@ -3318,8 +3573,9 @@ mod tests {
             }
             let text: Vec<u32> = (0..70).map(|t| ((t * t * 7 + t) % model.vocabulary()) as u32).collect();
             let left = [&text[..9], &text[20..40], &text[45..]].concat();
-            for i in 0..model.layers.len() {
+            for i in 0..model.config.caching() {
                 model.layers.swap(0, i);
+                model.config.windows.swap(0, i);
                 let read = |text: &[u32]| {
                     let mut session = model.session(None);
                     forja::no_grad(|| model.forward(text, &mut session));
@@ -3339,13 +3595,14 @@ mod tests {
                     assert!(error < 1.5e-5, "{name}, layer {i}: {error}");
                 }
                 model.layers.swap(0, i);
+                model.config.windows.swap(0, i);
             }
             moved.push(name);
         }
         moved.sort();
         let all = [
             "arcee", "cohere2", "cohere2moe", "cohere2moe-sigmoid", "command-r", "dots1", "ernie4_5", "ernie4_5-moe",
-            "exaone4", "gemma", "gemma2", "gemma3", "glm4", "glm4moe", "gpt-oss", "gptneox", "gptneox-serial", "granite",
+            "exaone4", "gemma", "gemma2", "gemma3", "gemma4", "gemma4-dense", "gemma4-moe", "glm4", "glm4moe", "gpt-oss", "gptneox", "gptneox-serial", "granite",
             "granitemoe", "granitemoe-shared", "llama", "mistral3", "mixtral", "nemotron", "olmo", "olmo2", "olmo3",
             "olmoe", "phi2", "phi3", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "seed_oss", "smollm3", "stablelm",
             "stablelm-parallel", "starcoder2",

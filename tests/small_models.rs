@@ -11,7 +11,7 @@ use inferllm_rs::{Lora, Passage, Pooling, Sampler, Source, gguf_names};
 use std::path::PathBuf;
 
 /// One of each architecture at least, and Dory 2.0 apart.
-const MODELS: [&str; 50] = [
+const MODELS: [&str; 53] = [
     "small-llama",
     "small-mixtral",
     "small-mistral3",
@@ -23,6 +23,9 @@ const MODELS: [&str; 50] = [
     "small-gemma",
     "small-gemma2",
     "small-gemma3",
+    "small-gemma4",
+    "small-gemma4-dense",
+    "small-gemma4-moe",
     "small-hunyuan",
     "small-mamba",
     "small-mamba2",
@@ -88,7 +91,7 @@ const ENCODERS: [&str; 16] = [
 const DIFFUSION: [&str; 4] = ["small-dream", "small-llada", "small-llada-moe", "small-rnd1"];
 
 /// Those with experts.
-const EXPERTS: [&str; 14] = [
+const EXPERTS: [&str; 15] = [
     "small-qwen2moe",
     "small-qwen3moe",
     "small-mixtral",
@@ -103,6 +106,7 @@ const EXPERTS: [&str; 14] = [
     "small-cohere2moe",
     "small-cohere2moe-sigmoid",
     "small-gpt-oss",
+    "small-gemma4-moe",
 ];
 
 fn setup() -> Setup {

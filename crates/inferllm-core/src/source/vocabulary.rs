@@ -279,6 +279,9 @@ fn is_byte(piece: &str, token: &str) -> bool {
     crate::tokenizer::byte_of(piece).is_some_and(|b| token.as_bytes() == [b])
 }
 
+/// Those of Gemma 4 that its converter shows, for who reads the answer to tell its parts.
+const SHOWN: [&str; 7] = ["<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<|tool_response>", "<tool_response|>", "<|\"|>"];
+
 /// Tokens that llama.cpp's converter takes as special although some files do not say so.
 fn looks_special(token: &str) -> bool {
     let between = |a: &str, b: &str| token.starts_with(a) && token.ends_with(b);
@@ -344,6 +347,8 @@ pub(super) fn tokenizer_metadata(
     }
     let extra_ids: HashSet<u64> = extra.iter().map(|t| t.0).collect();
 
+    // In Gemma 4 only the order of the merges joins the pieces right. llama.cpp has no name for the others like it.
+    let mut marked = false;
     type Score<'a> = Box<dyn Fn(u64, &str) -> f32 + 'a>;
     let mut score_of: Score = Box::new(|_, _| 0.0);
     let mut pieces = pieces;
@@ -359,9 +364,20 @@ pub(super) fn tokenizer_metadata(
         }
         score_of = if pieces.is_empty() {
             let (texts, merges) = (extra.iter().map(|t| t.1).collect(), merges()?);
-            let scores = scores_of_merges(vocabulary, &texts, &merges)?;
-            let least = -(merges.len() as f32);
-            Box::new(move |_, token| scores.get(token).copied().unwrap_or(least))
+            match scores_of_merges(vocabulary, &texts, &merges) {
+                Ok(scores) => {
+                    let least = -(merges.len() as f32);
+                    Box::new(move |_, token| scores.get(token).copied().unwrap_or(least))
+                }
+                Err(why) => {
+                    let gemma = extra.iter().any(|t| t.1 == "<|tool_response>");
+                    if !gemma || space_prefix(file, about, config)?.0 || model["ignore_merges"] == true {
+                        return Err(why);
+                    }
+                    marked = true;
+                    score_of
+                }
+            }
         } else {
             Box::new(|id, _| pieces[id as usize].score)
         };
@@ -406,7 +422,7 @@ pub(super) fn tokenizer_metadata(
             Some(p) if matches!(p.kind, PieceKind::Unknown | PieceKind::Control) => {
                 (text.into(), p.kind as i32, p.score)
             }
-            _ if special => (text.into(), CONTROL, -1000.0),
+            _ if special && !(marked && SHOWN.contains(&text)) => (text.into(), CONTROL, -1000.0),
             _ => (text.replace(SPACE, " "), USER_DEFINED, -1000.0),
         };
         ids.insert(text, id);
@@ -451,7 +467,13 @@ pub(super) fn tokenizer_metadata(
     if end.is_some() || closing.is_some() && closing == named("eos_token").or(number("eos_token_id")) {
         put("add_eos_token", Value::Bool(true));
     }
-    if sentencepiece {
+    if marked {
+        // llama.cpp always puts the first token before the texts of these.
+        first = first.or(named("bos_token"));
+        put("model", Value::String("gemma4".into()));
+        put("add_space_prefix", Value::Bool(false));
+        put("merges", Value::Array(merges()?.into_iter().map(|(a, b)| Value::String(format!("{a} {b}"))).collect()));
+    } else if sentencepiece {
         let (prefix, scheme) = space_prefix(file, about, config)?;
         put("model", Value::String("llama".into()));
         put("pre", Value::String("default".into()));
@@ -1014,6 +1036,23 @@ pub(super) mod tests {
         other[10].text = "x".into();
         let t = tokenizer_metadata(&file, &Json::Null, &config, &other).unwrap();
         assert_eq!(Tokenizer::from_metadata(&t).unwrap().encode_raw("bab", true), [11, 6]);
+    }
+
+    #[test]
+    fn merges_that_are_no_scores() {
+        // `▁ab` comes from two merges that are not together, so no score of its own gives their order.
+        let mut file = sentencepiece();
+        file["model"]["merges"] = json!(["▁ a", "▁a b", "b a", "a b", "▁ ab"]);
+        file["model"]["vocab"]["<|tool_response>"] = json!(15);
+        file["added_tokens"].as_array_mut().unwrap().push(json!({"id": 15, "content": "<|tool_response>", "special": true}));
+        file["post_processor"] = Json::Null;
+        let g = tokenizer_metadata(&file, &json!({"bos_token": "<s>"}), &json!({"vocab_size": 16}), &[]).unwrap();
+        assert_eq!(g["tokenizer.ggml.model"].as_str(), Some("gemma4"));
+        let t = Tokenizer::from_metadata(&g).unwrap();
+        assert_eq!(t.encode("bab ab\né   a", true), [1, 12, 11, 8, 3, 4, 5, 13, 10]);
+        assert_eq!(t.decode(&[12, 11, 8, 3, 4, 5, 13, 10], false), "bab ab\né   a");
+        // There `</s>` is text, and a call of a tool ends the answer.
+        assert!(t.is_end(15) && !t.is_end(2));
     }
 
     #[test]

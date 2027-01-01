@@ -26,7 +26,7 @@ const USER_DEFINED: i32 = 4;
 const BYTE: i32 = 6;
 
 /// Tokens that end a text whatever the file says, as in llama.cpp.
-const ENDS: [&str; 16] = [
+const ENDS: [&str; 18] = [
     "<|eot_id|>",
     "<|im_end|>",
     "<|end|>",
@@ -43,6 +43,8 @@ const ENDS: [&str; 16] = [
     "<eos>",
     "<|return|>",
     "<|call|>",
+    "<turn|>",
+    "<|tool_response>",
 ];
 
 /// What a model that fills gaps reads in their place.
@@ -301,6 +303,8 @@ enum Kind {
         whole: bool,
         /// The merges are of characters and not of bytes, and the words have no spaces.
         bare: Option<Bare>,
+        /// The same with a mark for each space, and a token for each byte of what has none: Gemma 4.
+        marked: bool,
         /// None for the bytes without a token: they are left out before merging, as in `tokenizers`.
         byte_char: Box<[Option<char>; 256]>,
         char_byte: HashMap<char, u8>,
@@ -398,7 +402,7 @@ fn byte_chars() -> [char; 256] {
 
 fn unknown_model(model: &str) -> forja::Error {
     err(format!(
-        "model {model:?} is not supported, only gpt2 (byte-level BPE), whitespace (BPE of words), llama (SentencePiece), t5 (Unigram), bert (WordPiece) and rwkv"
+        "model {model:?} is not supported, only gpt2 (byte-level BPE), whitespace (BPE of words), gemma4 (BPE of characters), llama (SentencePiece), t5 (Unigram), bert (WordPiece) and rwkv"
     ))
 }
 
@@ -408,7 +412,7 @@ pub fn refused(first: &Metadata) -> Option<forja::Error> {
     let text = |key: &str| first.get(key).and_then(Value::as_str);
     match text("tokenizer.ggml.model")? {
         "gpt2" => steps(text("tokenizer.ggml.pre")?).err(),
-        "llama" | "t5" | "bert" | "whitespace" | "rwkv" => None,
+        "llama" | "t5" | "bert" | "whitespace" | "rwkv" | "gemma4" => None,
         other => Some(unknown_model(other)),
     }
 }
@@ -469,15 +473,16 @@ impl Tokenizer {
         };
         let mut last = None;
         let (kind, default_bos, default_eos, add_bos) = match model {
-            "gpt2" | "whitespace" => {
+            "gpt2" | "whitespace" | "gemma4" => {
                 let bare = (model == "whitespace").then(|| Bare {
                     lowercase: flag("tokenizer.ggml.normalizer.lowercase").unwrap_or(false),
                     unknown: id("tokenizer.ggml.unknown_token_id"),
                 });
                 // llama.cpp takes `default` for the old files that do not say it, and warns that their texts will be bad.
                 let pre = g.get("tokenizer.ggml.pre").and_then(Value::as_str);
-                let pre = pre.ok_or_else(|| err("the file does not say its pre-tokenizer, tokenizer.ggml.pre"))?;
-                let steps = if bare.is_some() { &[][..] } else { steps(pre)? };
+                let marked = model == "gemma4";
+                let pre = pre.or(marked.then_some("gemma4")).ok_or_else(|| err("the file does not say its pre-tokenizer, tokenizer.ggml.pre"))?;
+                let steps = if marked || bare.is_some() { &[][..] } else { steps(pre)? };
                 let mut ranks = HashMap::new();
                 for (rank, m) in strings("tokenizer.ggml.merges")?.into_iter().enumerate() {
                     let (a, b) = m
@@ -493,6 +498,7 @@ impl Tokenizer {
                     ranks,
                     steps,
                     bare,
+                    marked,
                     form: match flag("tokenizer.ggml.normalizer.nfc") {
                         _ if flag("tokenizer.ggml.normalizer.nfkc") == Some(true) => Form::Nfkc,
                         Some(true) => Form::Nfc,
@@ -507,7 +513,7 @@ impl Tokenizer {
                 if flag("tokenizer.ggml.add_sep_token").unwrap_or(matches!(pre, "jina-v2-code" | "roberta-bpe" | "whitespace")) {
                     last = id("tokenizer.ggml.seperator_token_id");
                 }
-                (kind, None, None, like_llama3(pre))
+                (kind, None, None, marked || like_llama3(pre))
             }
             "llama" => {
                 let scores = all_scores()?;
@@ -598,7 +604,12 @@ impl Tokenizer {
         let twice = matches!(kind, Kind::Unigram(_) | Kind::Bpe { bare: Some(_), .. })
             || g.get("tokenizer.ggml.pre").and_then(Value::as_str) == Some("roberta-bpe");
         // In gpt-oss this one only ends a message, and others follow.
-        let goes_on = |t: &str| t == "<|end|>" && ["<|return|>", "<|call|>"].iter().all(|&t| ids.contains_key(t));
+        let goes_on = |t: &str| match t {
+            "<|end|>" => ["<|return|>", "<|call|>"].iter().all(|&t| ids.contains_key(t)),
+            // In Gemma 4 it is text.
+            "</s>" => ids.contains_key("<|tool_response>"),
+            _ => false,
+        };
         let named: Vec<u32> = ENDS.iter().filter(|t| !goes_on(t)).filter_map(|&t| ids.get(t).copied()).collect();
         for &id in named.iter().chain(fim.iter().flatten()) {
             types[id as usize] = CONTROL;
@@ -734,6 +745,7 @@ impl Tokenizer {
                     let text = if bare.lowercase { text.chars().flat_map(char::to_lowercase).collect() } else { text };
                     text.split_whitespace().for_each(|word| self.bpe(word, &mut out));
                 }
+                (Piece::Text(text), Kind::Bpe { marked: true, .. }) => self.bpe(&text.replace(' ', spm::SPACE), &mut out),
                 (Piece::Text(text), Kind::Bpe { steps, form, space, .. }) => {
                     let mut text = match form {
                         Form::AsIs => text.into(),
@@ -759,11 +771,7 @@ impl Tokenizer {
                     if add {
                         spaced.insert_str(0, spm::SPACE);
                     }
-                    let byte = |b: u8| {
-                        let id = self.ids.get(&format!("<0x{b:02X}>"));
-                        id.or_else(|| self.ids.get("<unk>")).copied()
-                    };
-                    spm::encode(&spaced, &self.ids, scores, byte, &mut out);
+                    spm::encode(&spaced, &self.ids, scores, |b| self.byte(b), &mut out);
                 }
                 (Piece::Text(text), Kind::Unigram(spm)) => out.extend(spm.encode_ids(text)),
                 (Piece::Text(text), Kind::WordPiece(w)) => w.encode(text, &self.ids, &mut out),
@@ -1136,6 +1144,11 @@ fn tekken_word(chars: &[(usize, char)], i: usize) -> Option<usize> {
 }
 
 impl Tokenizer {
+    /// The token of a byte that is in no other one.
+    fn byte(&self, b: u8) -> Option<u32> {
+        self.ids.get(&format!("<0x{b:02X}>")).or_else(|| self.ids.get("<unk>")).copied()
+    }
+
     /// Merges one word and appends its ids.
     fn bpe(&self, word: &str, out: &mut Vec<u32>) {
         let Kind::Bpe {
@@ -1143,12 +1156,14 @@ impl Tokenizer {
             whole,
             byte_char,
             bare,
+            marked,
             ..
         } = &self.kind
         else {
             unreachable!("only BPE merges words")
         };
         let mapped: String = match bare {
+            _ if *marked => word.into(),
             Some(_) => word.into(),
             None => word.bytes().filter_map(|b| byte_char[b as usize]).collect(),
         };
@@ -1199,6 +1214,7 @@ impl Tokenizer {
             next = ends[next];
             match self.ids.get(p) {
                 Some(&id) => out.push(id),
+                None if *marked => out.extend(p.bytes().filter_map(|b| self.byte(b))),
                 // A piece outside the vocabulary falls back to one token per byte.
                 None => out.extend(
                     p.chars()
@@ -1228,11 +1244,11 @@ impl Tokenizer {
             BYTE => spm::byte_of(text).into_iter().collect(),
             _ => match &self.kind {
                 Kind::Bpe { bare: Some(_), .. } => text.as_bytes().to_vec(),
-                Kind::Bpe { char_byte, .. } => {
+                Kind::Bpe { marked: false, char_byte, .. } => {
                     let bytes = text.chars().filter_map(|c| char_byte.get(&c).copied());
                     bytes.collect()
                 }
-                Kind::Spm { .. } | Kind::Unigram(_) | Kind::WordPiece(_) => text.replace(spm::SPACE, " ").into_bytes(),
+                Kind::Bpe { .. } | Kind::Spm { .. } | Kind::Unigram(_) | Kind::WordPiece(_) => text.replace(spm::SPACE, " ").into_bytes(),
                 Kind::Rwkv(_) => rwkv::unescape(text).unwrap_or_default(),
             },
         }

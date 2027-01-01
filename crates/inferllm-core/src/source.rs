@@ -10,7 +10,7 @@ mod vocabulary;
 use crate::arch::{self, Arch, Plan, whole};
 use crate::delta::DeltaState;
 use crate::mamba::MambaState;
-use crate::model::{Attached, HEAD, Layer, Reader, Shares, TABLE};
+use crate::model::{Attached, HEAD, INPUTS, Layer, Reader, Shares, TABLE};
 use crate::{Config, Model, Template, Tokenizer};
 use forja::io::gguf::{self, Value};
 use forja::io::{Adapter, Remap, Storage, Weight, Weights};
@@ -292,6 +292,7 @@ fn check(weights: &Weights, config: &Json, arch: &str) -> Result<()> {
     for name in weights.names() {
         let known = (name.ends_with(".weight")
             || name.ends_with(".bias")
+            || name.ends_with(".scale")
             || name.ends_with(".ssm_a")
             || name.ends_with(".ssm_d")
             || name.ends_with(".ffn_norm"))
@@ -558,8 +559,12 @@ impl Source {
         setup.check_parts(&[])?;
         let config = self.config()?;
         config.check_cache(cache.unwrap_or(DType::F32))?;
-        let each = config.cached().map(|head| cache.unwrap_or(DType::F32).bytes(config.kv_heads * head * context.max(64)));
-        self.state = each.iter().sum::<usize>() * config.layers;
+        let (kind, positions) = (cache.unwrap_or(DType::F32), context.max(64));
+        let global = config.cached().map(|head| kind.bytes(config.kv_heads * head * positions));
+        // shortcut: all the layers count as the largest ones, with a cache of their own, when forja takes a state for each one.
+        let local = config.local_heads.map_or([0; 2], |(kv_heads, head)| [kind.bytes(kv_heads * head * positions); 2]);
+        let each = [0, 1].map(|i| global[i].max(local[i]));
+        self.state = each.iter().sum::<usize>() * config.caching();
         // As in llama.cpp, asking for the experts of a model without them changes nothing.
         if !setup.devices.is_split() && (self.experts.is_none() || config.moe.is_none()) {
             return Ok(self);
@@ -570,9 +575,13 @@ impl Source {
         let mut blocks = Blocks::new("blk.")
             .output(["output.", "output_norm."])
             .state(each);
-        if !self.weights.contains(HEAD) {
-            blocks = blocks.tied(TABLE);
+        // The CPU reads the rows of these tables.
+        let mut host = vec![INPUTS];
+        match self.weights.contains(HEAD) {
+            true => host.push(TABLE),
+            false => blocks = blocks.tied(TABLE),
         }
+        blocks = blocks.host(host);
         if config.moe.is_some() {
             blocks = blocks.apart(is_expert, self.experts);
         }
@@ -587,12 +596,9 @@ impl Source {
             Ok(Box::new(move |x| {
                 let at = cache.len();
                 let places = config.places(&[at], x.device());
-                config.step(
-                    &layer,
-                    x,
-                    &places,
-                    &mut Shares::one(1, &mut cache, Some(&mut delta), Some(&mut mamba)),
-                )
+                let mut shares = Shares::one(1, &mut cache, Some(&mut delta), Some(&mut mamba));
+                shares.inputs = (config.layer_inputs > 0).then(|| Tensor::zeros(&[1, config.layer_inputs], x.device()));
+                config.step(&layer, x, &places, &mut shares)
             }))
         })?;
         for m in placement.measured() {

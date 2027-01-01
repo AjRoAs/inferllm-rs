@@ -15,7 +15,7 @@ A 1 de enero de 2027. La columna de llama.cpp sale de leer sus fuentes (las de l
 | LLaMA y derivados (Falcon 3, SmolLM 2, DeepSeek Coder) | ✅ `llama` | LLaMA 4 |
 | Mistral | ✅ Mistral, Ministral 3 · 🟡 Mixtral | Mistral 4, Mistral Large 4 |
 | Qwen | ✅ Qwen 2.5, Qwen 3 · 🟡 Qwen3-MoE (uno de 0,6B funciona, sin comparar su texto), Qwen2-MoE, Qwen 3.5 | Qwen3-Next, Qwen 3.5 MoE, los de imagen |
-| Gemma | ✅ 1, 2 y 3 | 3n, 4 |
+| Gemma | ✅ 1, 2, 3 y 4 (E2B) · 🟡 Gemma 4 E4B, 26B (con expertos) y 31B | 3n |
 | DeepSeek | ✅ V2 · 🟡 V3, R1 | V1, V3.2, V4 |
 | OpenAI | 🟡 gpt-oss | GPT-2 |
 | GLM | 🟡 GLM 4; GLM 4.5 a 4.7 (`glm4moe`) | GLM 5, ChatGLM |
@@ -123,7 +123,7 @@ Proporción frente a llama.cpp: más de 1, gana inferllm-rs. Son medidas de fech
 
 | | inferllm-rs | llama.cpp |
 |---|---|---|
-| BPE, con sus pre-tokenizadores | 🟡 79, faltan unos 22 | ✅ |
+| BPE, con sus pre-tokenizadores | 🟡 79 y el de Gemma 4, faltan unos 21 | ✅ |
 | SentencePiece | ✅ | ✅ |
 | Unigram, WordPiece, RWKV | 🟡 ningún modelo los usa todavía | ✅ |
 | PLaMo 2 y 3 | ❌ | ✅ |

@@ -393,8 +393,11 @@ impl Looped {
                 Kind::Attention => Mixer::Attention(Box::new(Attention {
                     rotates: true,
                     q: linear("attn_q")?,
-                    k: linear("attn_k")?,
-                    v: linear("attn_v")?,
+                    k: Some(linear("attn_k")?),
+                    v: Some(linear("attn_v")?),
+                    v_norm: None,
+                    kv_heads: c.kv_heads,
+                    head_dim: c.head_dim,
                     q_norm: None,
                     k_norm: None,
                     out: linear("attn_output")?,
@@ -536,7 +539,7 @@ impl Looped {
             }
             Mixer::Attention(a) => {
                 at[0] += 1;
-                let [q, k, v] = [&a.q, &a.k, &a.v].map(|l| l.forward(&h));
+                let [q, k, v] = [Some(&a.q), a.k.as_ref(), a.v.as_ref()].map(|l| l.expect("it has its own").forward(&h));
                 let y = each(&mut |from, rows, s| {
                     let [q, k, v] = [&q, &k, &v].map(|x| x.narrow(0, from, rows));
                     let projected = Projected {

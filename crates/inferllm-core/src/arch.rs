@@ -24,6 +24,7 @@ mod rnd1;
 mod gemma;
 mod gemma2;
 mod gemma3;
+mod gemma4;
 mod gemma_embedding;
 mod glm4;
 mod glm4moe;
@@ -76,7 +77,7 @@ use forja::io::gguf::Value;
 use forja::{DType, Error, Result, Tensor};
 use serde_json::Value as Json;
 
-static ALL: [&Arch; 58] = [
+static ALL: [&Arch; 59] = [
     &llama::ARCH,
     &mistral3::ARCH,
     &qwen2::ARCH,
@@ -87,6 +88,7 @@ static ALL: [&Arch; 58] = [
     &gemma::ARCH,
     &gemma2::ARCH,
     &gemma3::ARCH,
+    &gemma4::ARCH,
     &hunyuan_dense::ARCH,
     &mamba::ARCH,
     &mamba2::ARCH,
@@ -192,8 +194,8 @@ pub(crate) struct Arch {
     pub norm_offset: f32,
     /// Each token also sees those after it, so the model does not write, or does it by [diffusion](crate::diffusion).
     pub both_ways: bool,
-    /// Some layers have no attention, and say so with 0 heads for the keys: see `Recurrent::instead`.
-    pub some_attend: bool,
+    /// The heads of the keys may depend on the layer: those without attention have 0. See `Recurrent::instead`.
+    pub kv_heads_by_layer: bool,
     /// Changes of the names of Hugging Face that go before all the others.
     pub first: fn(Remap) -> Result<Remap>,
     /// What else GGUF stores in another way, with `config.json`.
@@ -212,7 +214,7 @@ impl Arch {
         interleaved: false,
         same_rows: false,
         by_head: false,
-        some_attend: false,
+        kv_heads_by_layer: false,
         both_ways: false,
         first: Ok,
         defaults: |_| {},

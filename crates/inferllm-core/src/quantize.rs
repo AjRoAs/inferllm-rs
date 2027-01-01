@@ -50,6 +50,9 @@ pub fn quantize(
         let why = "GPTQ and AWQ of a model with linear or latent attention, Mamba or MoE are not supported";
         return Err(Error::Format(why.into()));
     }
+    if c.value_norm || c.sharing > 0 || c.layer_inputs > 0 {
+        return Err(Error::Format("GPTQ and AWQ of a model whose layers share caches, normalize the values or get more than the state are not supported".into()));
+    }
     let like_llama = c.flow == Flow::Serial && c.norm == NormKind::Rms && c.norm_before && !c.named_by_place;
     if !like_llama || !c.gated || c.clamp.is_some() {
         let why = "GPTQ and AWQ need RMSNorm before attention and before a feed-forward layer with a gate";
@@ -218,7 +221,7 @@ fn awq_layer(
         model.attend(attention(&mut l.clone()), l.window, h)
     })?;
     // Values repeated for several heads cannot take a factor per input of the output matrix.
-    let square = whole.v.weight.shape() == whole.out.weight.shape();
+    let square = whole.v.as_ref().expect("refused before").weight.shape() == whole.out.weight.shape();
     let output = match square {
         true => Some(search(&["attn_output"], &inputs[1], &|l, x| {
             attention(&mut l.clone()).out.forward(x)
@@ -244,11 +247,11 @@ fn awq_layer(
         norm.scale = &norm.scale / s;
     }
     let mixer = attention(layer);
-    for l in [&mut mixer.q, &mut mixer.k, &mut mixer.v] {
+    for l in [Some(&mut mixer.q), mixer.k.as_mut(), mixer.v.as_mut()].into_iter().flatten() {
         into(l, &query);
     }
     if let Some(s) = &output {
-        out_of(&mut mixer.v, s);
+        out_of(mixer.v.as_mut().expect("refused before"), s);
         into(&mut mixer.out, s);
     }
     let Feed::Dense { gate: Some(gate), up, down: ffn_down } = &mut layer.feed else {

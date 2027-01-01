@@ -181,7 +181,7 @@ pub(crate) fn usual(arch: &Arch, config: &Json) -> Result<Metadata> {
     out.insert("general.architecture".into(), Value::String(arch.name.into()));
     let mut put = |key: &str, v: Value| {
         // Few are not of the architecture.
-        out.insert(if key.starts_with("tokenizer.") || key.starts_with("diffusion.") { key.into() } else { format!("{}.{key}", arch.name) }, v);
+        out.insert(if key == ROPE_FACTORS || key.starts_with("tokenizer.") || key.starts_with("diffusion.") { key.into() } else { format!("{}.{key}", arch.name) }, v);
     };
     let inter = int("moe_intermediate_size").or_else(|| int("intermediate_size"));
     let inter = inter.ok_or_else(|| bad("config.json: no intermediate_size"))?;

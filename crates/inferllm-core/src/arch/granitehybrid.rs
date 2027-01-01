@@ -12,7 +12,7 @@ use serde_json::json;
 pub(super) const ARCH: Arch = Arch {
     name: "granitehybrid",
     hugging_face: &["granitemoehybrid"],
-    some_attend: true,
+    kv_heads_by_layer: true,
     build: |k| {
         let mut c = granite::with_scales(k)?;
         let (recurrent, kv_heads) = Recurrent::instead(k, mamba2::shape(k)?)?;

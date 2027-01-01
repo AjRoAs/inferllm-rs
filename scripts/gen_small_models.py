@@ -122,7 +122,7 @@ MODELS = {
     "qwen35": (t.Qwen3_5ForCausalLM, lambda: t.Qwen3_5TextConfig(**QWEN35)),
     "gemma": (t.GemmaForCausalLM, lambda: t.GemmaConfig(**usual(head_dim=16, tie_word_embeddings=True))),
     "gemma2": (t.Gemma2ForCausalLM, lambda: t.Gemma2Config(**usual(
-        **GEMMA, num_hidden_layers=3, attn_logit_softcapping=5.0, final_logit_softcapping=3.0))),
+        **GEMMA, num_hidden_layers=3, attn_logit_softcapping=5.0, final_logit_softcapping=20.0))),
     "gemma3": (t.Gemma3ForCausalLM, lambda: t.Gemma3TextConfig(**usual(
         **GEMMA, num_hidden_layers=7, rope_parameters=dict(
             full_attention=dict(rope_type="linear", rope_theta=1000000.0, factor=2.0),
@@ -196,6 +196,22 @@ MODELS = {
         rope_parameters=dict(rope_type="yarn", rope_theta=150000.0, factor=32.0, beta_fast=32.0, beta_slow=1.0,
                              truncate=False, original_max_position_embeddings=16)))),
     "nemotron": (t.NemotronForCausalLM, lambda: t.NemotronConfig(**usual(head_dim=16, attention_bias=True))),
+}
+# The text passes the window. In the first one the last three layers read the keys and values of the first three, and each
+# layer gets something of its own of every token. In the others the keys are also the values of the layers without a window.
+GEMMA4 = dict(
+    vocab_size=VOCABULARY, vocab_size_per_layer_input=VOCABULARY, hidden_size=48, intermediate_size=64, num_attention_heads=4,
+    head_dim=16, global_head_dim=32, max_position_embeddings=512, sliding_window=9, final_logit_softcapping=20.0, eos_token_id=300,
+    bos_token_id=301, pad_token_id=302,
+)
+SEES_ALL = dict(num_hidden_layers=3, num_key_value_heads=4, num_global_key_value_heads=2, attention_k_eq_v=True, hidden_size_per_layer_input=0,
+                layer_types=["sliding_attention", "full_attention", "full_attention"])
+MODELS |= {
+    "gemma4": (t.Gemma4ForCausalLM, lambda: t.Gemma4TextConfig(**GEMMA4, num_hidden_layers=6, num_key_value_heads=1, num_kv_shared_layers=3,
+        hidden_size_per_layer_input=8, use_double_wide_mlp=True, layer_types=["sliding_attention", "sliding_attention", "full_attention"] * 2)),
+    "gemma4-dense": (t.Gemma4ForCausalLM, lambda: t.Gemma4TextConfig(**GEMMA4, **SEES_ALL)),
+    "gemma4-moe": (t.Gemma4ForCausalLM, lambda: t.Gemma4TextConfig(**GEMMA4, **SEES_ALL, enable_moe_block=True, num_experts=6, top_k_experts=3,
+        moe_intermediate_size=32)),
 }
 # Those that read a whole text at once, and what gives its states. Their case has the states of a pair of texts and, if they
 # have a classifier, its score.
@@ -411,7 +427,7 @@ ENCODERS = {
     "qwen3-score": (t.Qwen3ForSequenceClassification, lambda: t.Qwen3Config(**encoder(num_key_value_heads=2, head_dim=16))),
 }
 # Those whose text is a part of a model that also reads images, with the parts that a text does not use.
-OUTER = {"qwen35": "qwen3_5", "gemma3": "gemma3", "mistral3": "mistral3"}
+OUTER = {"qwen35": "qwen3_5", "gemma3": "gemma3", "mistral3": "mistral3", "gemma4": "gemma4", "gemma4-moe": "gemma4"}
 # Those whose published files have each expert apart.
 EACH = ["qwen2moe", "qwen3moe", "jamba", "deepseek2", "deepseek3", "glm4moe", "dots1", "olmoe", "ernie4_5-moe", "cohere2moe",
         "cohere2moe-sigmoid"]
@@ -475,10 +491,14 @@ def fill(name, key, p):
     elif key.endswith(".D"):
         p.copy_(1.0 + 0.2 * torch.randn_like(p))
     elif "norm" in key or "LayerNorm" in key:
-        zero = name.startswith(("gemma", "nemotron")) or name == "qwen35" and "linear_attn.norm" not in key
+        zero = name.startswith(("gemma", "nemotron")) and not name.startswith("gemma4") or name == "qwen35" and "linear_attn.norm" not in key
         p.copy_((0.0 if zero else 1.0) + (0.3 if first else 0.2) * torch.randn_like(p))
     elif "gate" in key and name == "mixtral" or key.endswith(("mlp.gate.weight", "router.weight", "router.layer.weight")):
         # Well-separated router weights so top-k never ties between f32 and f64.
+        p.normal_(0.0, 0.8)
+    elif key.endswith(("router.scale", "per_expert_scale")):
+        p.copy_((48**0.5 if key.endswith("router.scale") else 1.0) * (1.0 + 0.2 * torch.randn_like(p)))
+    elif key.endswith("router.proj.weight"):
         p.normal_(0.0, 0.8)
     elif key.endswith("sinks"):
         p.normal_(0.0, 1.0)
@@ -541,6 +561,8 @@ def write(name, out):
         for key, p in model.named_buffers():
             if key.endswith("e_score_correction_bias"):
                 p.normal_(0.0, 0.3)
+            elif key.endswith("layer_scalar"):
+                p.uniform_(0.5, 1.5)
         tensors = {
             k: v.clone().contiguous()
             for k, v in model.state_dict().items()
@@ -566,6 +588,12 @@ def write(name, out):
         tensors["model.visual.patch_embed.proj.weight"] = torch.zeros(2, 2)
         tensors["mtp.norm.weight"] = torch.zeros(2)
         tied = config.tie_word_embeddings
+        if name.startswith("gemma4"):
+            tensors["model.embed_vision.embedding_projection.weight"] = torch.zeros(2, 2)
+            tensors["model.audio_tower.output_proj.bias"] = torch.zeros(2)
+            # As the published files, which are older than transformers 5.27.
+            del written["per_layer_config"]
+            written |= {key: GEMMA4.get(key, SEES_ALL.get(key)) for key in ["global_head_dim", "num_global_key_value_heads"]}
         written = dict(model_type=OUTER[name], text_config=written, tie_word_embeddings=tied, vision_config={})
     if name == "hunyuan":
         written |= dict(rope_scaling=dict(type="dynamic", alpha=1000.0, factor=1.0), rope_theta=10000.0)

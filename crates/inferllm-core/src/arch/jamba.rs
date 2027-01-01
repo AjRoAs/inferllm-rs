@@ -12,7 +12,7 @@ use serde_json::json;
 pub(super) const ARCH: Arch = Arch {
     name: "jamba",
     hugging_face: &["jamba"],
-    some_attend: true,
+    kv_heads_by_layer: true,
     build: |k| {
         let mut c = Config::usual(k)?;
         let eps = k.num(RMS_EPS).unwrap_or(1e-6) as f32;

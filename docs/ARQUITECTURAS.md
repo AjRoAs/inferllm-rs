@@ -1,6 +1,6 @@
 # Arquitecturas: un archivo cada una
 
-Es la fase 1 del [plan](PLAN.md). **Hecho:** el registro, un archivo para cada una de las 58 de hoy, el error por tensores que nadie lee y el archivo externo (fase 1b). **Sin hacer:** las piezas que ninguna de esas 58 usa.
+Es la fase 1 del [plan](PLAN.md). **Hecho:** el registro, un archivo para cada una de las 59 de hoy, el error por tensores que nadie lee y el archivo externo (fase 1b). **Sin hacer:** las piezas que ninguna de esas 58 usa.
 
 ## ¿Se puede?
 
@@ -180,7 +180,7 @@ En **negrita**, las que ya funcionan.
 | 4 | Sin máscara causal, atención cruzada, difusión de texto | 16 | **`bert`**, **`dream`**, **`eurobert`**, **`gemma-embedding`**, **`jina-bert-v2`**, **`jina-bert-v3`**, `llama-embed`, **`llada`**, **`llada-moe`**, **`modern-bert`**, **`neo-bert`**, **`nomic-bert`**, **`nomic-bert-moe`**, **`rnd1`**, **`t5`**, **`t5encoder`** |
 | 5 | MLA | 5 | **`deepseek2`** (con V3), `deepseek2-ocr`, `minicpm3`, `mistral4`, `plm` |
 | 6 | Estados recurrentes: Mamba 2, RWKV, delta, KDA, convolución corta | 28 | **`mamba`**, **`mamba2`**, **`rwkv7`**, **`granitehybrid`**, **`falcon-h1`**, **`jamba`**, **`qwen35`**, `arwkv7`, `bailingmoe3`, `clef`, `clover_moe`, `inkling2`, `inkling2_loop`, `kimi-linear`, `lfm2`, `lfm2moe`, `lfm3`, `metis16`, `minimax-01`, `nemotron_h`, `nemotron_h_moe`, `plamo2`, `quark`, `qwen35moe`, `qwen3next`, `rwkv6`, `rwkv6qwen2`, `zaya1` |
-| 7 | Embeddings por capa, capas en bucle | 4 | `gemma-embedding2`, `gemma3n`, `gemma4`, `nanbeige` |
+| 7 | Embeddings por capa, capas en bucle | 4 | `gemma-embedding2`, `gemma3n`, **`gemma4`**, `nanbeige` |
 | 8 | Atención dispersa, hiperconexiones, engram | 18 | `clef2`, `deepseek32`, `deepseek4`, `deepseek41`, `dots3note`, `glm-dsa`, `glm-loop`, `glm5-next`, `hy_v4`, `hy_v4_flash`, `kimi-k3`, `kimi-k31`, `limite`, `mistral-large4`, `nemochonk`, `qwen4exp`, `raon1`, `xing4_0` |
 | Draft | Fase 8 del plan | 3 | `dflash`, `eagle3`, `gemma4-assistant` |
 | Voz | Fase 9 del plan | 8 | `cohere_asr_v2`, `kokoro`, `moshi`, `pockettts`, `qwen3tts`, `tiny-voca`, `wavtokenizer-dec`, `zonos3` |
@@ -200,6 +200,10 @@ También están en nivel `pequeño`, comprobadas del mismo modo (el GGUF de llam
 - **YaRN de DeepSeek** necesita `yarn_log_multiplier` en el GGUF, y `mscale` igual a `mscale_all_dim` en `config.json`, como en los publicados. Con otros valores es un error.
 - **Son un error:** los grupos de expertos con softmax; un GGUF `deepseek2` sin MLA; un V2 con `norm_topk_prob`; `olmoe` con `clip_qkv`; `dots1` con ventanas; `ernie4_5-moe` si los expertos acaban antes de la última capa; y `cohere2moe` con las capas densas en otro sitio que al principio, o un GGUF suyo sin la lista de ventanas.
 - **`cohere2moe`** abre los publicados (North Mini Code), pero no se ha probado uno entero, que tiene 30 mil millones de parámetros: solo [su tokenizador y sus primeras capas](RESULTADOS.md#north-mini-code-cohere2moe). El servidor separa lo que piensa y lee sus llamadas a herramientas, comprobado contra su plantilla.
+- **`gemma4`** tiene dos clases de capas: las de ventana y las que miran todo el texto, con otras cabezas y otras posiciones.
+  - **E2B y E4B:** las últimas capas leen las claves y valores de otras, así que solo guardan caché las primeras. De un prompt, esas últimas calculan solo la última posición. Su tabla de embeddings por capa se queda siempre en la CPU.
+  - **Son un error:** la atención en los dos sentidos, un GGUF sin la lista de ventanas, y GPTQ y AWQ.
+  - **Medido:** [E2B entero, y las primeras capas de 26B y 31B](RESULTADOS.md#gemma-4).
 - **Las capas que adivinan varios tokens** (`nextn`, MTP) de DeepSeek V3 y GLM no se usan.
 - **`gpt-oss`** tiene en cada cabeza una puntuación fija que no mira a ningún token (`self_attn.sinks`). Sus pesos MXFP4 se leen del GGUF. El directorio de Hugging Face que los trae empaquetados (`gate_up_proj_blocks` y `_scales`, como los publicados) es un error: usa el GGUF. Uno en `bf16` o `f32` sí se abre. El servidor separa sus [canales](API.md#conversación); `chat` los enseña con sus marcas.
 - **`deepseek`** (V1) no está: transformers 5.27 no tiene su clase.
