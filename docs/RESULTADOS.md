@@ -490,6 +490,26 @@ Tokens por segundo al escribir. El texto es el mismo que con memoria de sobra. C
 - **`f16`** iba antes a unos 10,5 en Qwen3: abría 8 números cada vez, no 16.
 - **Sin medir:** GPU, y procesadores sin AVX-512.
 
+### Caché en 4 bits: descartada
+
+1 de enero de 2027, prototipo en CPU que no está en el código. Perplejidad con 6 trozos de 512 tokens del mismo texto:
+
+| Claves | Valores | Bytes frente a `q8_0` | Qwen3-0.6B | Falcon3-1B | SmolLM2-135M |
+|---|---|---:|---:|---:|---:|
+| `f32` | `f32` | | 24,78 | 15,77 | 25,82 |
+| `q8_0` | `q8_0` | 1 | 24,81 | 15,78 | |
+| `q8_0` | `q4_0` | 0,76 | 24,97 | 15,79 | 25,96 |
+| `q5_0` | `q5_0` | 0,65 | 30,22 | 15,74 | |
+| `q4_1` | `q4_1` | 0,59 | **373,54** | 15,90 | |
+| `q4_0` | `q4_0` | 0,53 | **122,40** | 15,78 | |
+| `q4_0`, giradas | `q4_0` | 0,53 | **104,53** | 16,05 | 26,39 |
+
+- **Fallan las claves, no los valores.** En Qwen3, con solo las claves en `q4_0` sale 120,68, y con solo los valores, 24,96.
+- **Giradas:** claves por una matriz de Hadamard, que no cambia los productos con las consultas giradas igual y reparte los valores grandes. No basta.
+- **SmolLM2 con 15 trozos:** `f32` 26,03, `q8_0` 26,04, `q5_0` 26,52, `q4_1` 27,18, `iq4_nl` 27,42 y `q4_0` 28,90.
+- **Claves en `q8_0` y valores en `q4_0`** es lo único que aguanta en los tres. Ahorra un 24 % sobre `q8_0`, y pide dos tipos en la misma caché en todos los kernels de atención.
+- **Sin contrastar** con llama.cpp.
+
 ### Salida con formato: máscara por estado
 
 30 de diciembre de 2026, RTX 5070 Laptop, Dory 2.0 `q8_0`, `--loops 1`, vocabulario de 131.072 tokens, temperatura 0. Una petición cada vez, sin repetir rondas.
