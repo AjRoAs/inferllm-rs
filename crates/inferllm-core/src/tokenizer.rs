@@ -94,6 +94,8 @@ enum Step {
     Hunyuan,
     /// `[0-9][0-9][0-9]`.
     Threes,
+    /// `\d{1,3}(?=(?:\d{3})*\b)`: [`thousands`].
+    Thousands,
 }
 
 /// What changes from one relative of `qwen2` to another.
@@ -122,7 +124,8 @@ const PORO: Step =
 
 /// How text is cut into words before merging, by the names of llama.cpp (`tokenizer.ggml.pre`): each
 /// step cuts what the ones before left. Compared with the original `tokenizer.json`, and with the regular expression
-/// of llama.cpp alone `default`, `command-r`, `dbrx`, `chatglm-bpe`, `llama4`, `jina-v5-nano`, `jina-es` and `jina-de`.
+/// of llama.cpp alone `default`, `command-r`, `dbrx`, `chatglm-bpe`, `llama4`, `jina-v5-nano`, `jina-es`,
+/// `jina-de` and `tiny_aya`, which is that of `cohere2moe`.
 fn steps(pre: &str) -> forja::Result<&'static [Step]> {
     Ok(match pre {
         "qwen2" | "deepseek-r1-qwen" | "megrez" | "f2llmv2" | "kormo" | "hunyuan" | "grok-2" | "solar-open"
@@ -133,6 +136,7 @@ fn steps(pre: &str) -> forja::Result<&'static [Step]> {
         // `gigachat` is as `gpt-2` in llama.cpp, unlike in its `tokenizer.json`.
         "gpt-4o" | "llama4" | "kanana2" | "talkie" | "inkling2" | "minimax-m2" | "granite-embed-multi-97m"
         | "gigachat" => &[Step::Words(GPT_4O)],
+        "cohere2moe" | "tiny_aya" => &[Step::Thousands, Step::Words(GPT_4O)],
         "qwen35" => &[Step::Words(Words { marks: true, ..QWEN2 })],
         "seed-coder" => &[Step::Words(Words { breaks: false, ..QWEN2 })],
         "ufakzeka" => &[Step::Words(Words { contractions: false, ..QWEN2 })],
@@ -839,6 +843,7 @@ fn cut<'a>(text: &'a str, steps: &[Step]) -> Vec<&'a str> {
             Step::Words(how) => words(part, how),
             Step::Hunyuan => hunyuan_words(part),
             Step::Threes => threes(part),
+            Step::Thousands => thousands(part),
         }).collect();
     }
     parts
@@ -856,6 +861,33 @@ fn threes(text: &str) -> Vec<&str> {
         }
     }
     out.extend(Some(&text[start..]).filter(|t| !t.is_empty()));
+    out
+}
+
+/// The matches of [`Step::Thousands`] and what is between them: digits by threes from the last one, as in `1 234 567`, if
+/// the number is not stuck to what follows. llama.cpp also cuts those that are.
+fn thousands(text: &str) -> Vec<&str> {
+    let digit = |c: char| c.general_category() == GeneralCategory::DecimalNumber;
+    // What has no limit of a word before it for `tokenizers`.
+    let stuck = |c: char| "²³¹¼½¾".contains(c) || (is_word(c) && !matches!(c, '\u{200c}' | '\u{200d}'));
+    let (mut out, mut rest) = (Vec::new(), text);
+    let mut start = 0;
+    while let Some(at) = rest[start..].find(digit).map(|i| start + i) {
+        let end = rest[at..].find(|c| !digit(c)).map_or(rest.len(), |i| at + i);
+        if rest[end..].starts_with(stuck) {
+            start = end;
+            continue;
+        }
+        let digits: Vec<usize> = rest[at..end].char_indices().map(|(i, _)| at + i).collect();
+        let cuts = (0..digits.len()).filter(|i| (digits.len() - i).is_multiple_of(3) || *i == 0).map(|i| digits[i]);
+        let mut from = 0;
+        for cut in cuts.chain([end]).filter(|&cut| cut > 0) {
+            out.push(&rest[from..cut]);
+            from = cut;
+        }
+        (rest, start) = (&rest[end..], 0);
+    }
+    out.extend(Some(rest).filter(|t| !t.is_empty()));
     out
 }
 
@@ -1714,6 +1746,13 @@ mod tests {
         ("falcon-h1", "AB日C 日AB ʰAB ABʰ ǅx", &["AB日", "C", " 日", "AB", " ʰ", "AB", " ABʰ", " ǅx"]),
         ("falcon-h1", "été ́A ́́b ÁB", &["été", " ́", "A", " ́́b", " Á", "B"]),
         ("falcon-h1", "https://a.b/c//d\n/e //\r\n/", &["https", "://", "a", ".", "b", "/", "c", "//", "d", "\n", "/", "e", " ", "//", "\r\n", "/"]),
+        ("cohere2moe", "1234567 numbers 3.14159 and 2026-12-22", &["1", "234", "567", " numbers", " ", "3", ".", "14", "159", " and", " ", "2", "026", "-", "12", "-", "22"]),
+        ("cohere2moe", "12345abc 1234_5 1234é x1234 123456", &["123", "45", "abc", " ", "123", "4", "_", "5", " ", "123", "4", "é", " x", "1", "234", " ", "123", "456"]),
+        ("cohere2moe", "1234½ 1234Ⅻ ١٢٣٤٥ 12٣٤ ½⅓¼⅕", &["123", "4½", " ", "123", "4Ⅻ", " ", "١٢", "٣٤٥", " ", "1", "2٣٤", " ", "½⅓¼", "⅕"]),
+        ("cohere2moe", "$1,234,567.8901\n\n12", &["$", "1", ",", "234", ",", "567", ".", "8", "901", "\n\n", "12"]),
+        ("cohere2moe", "getHTTPResponse2024's HelloWorld I'LL see", &["get", "HTTPResponse", "2", "024", "'s", " Hello", "World", " I'LL", " see"]),
+        ("cohere2moe", "    if x1000 == 0xFF: // ok\r\n\r\n", &["   ", " if", " x", "1", "000", " ==", " ", "0", "x", "FF", ":", " //", " ok", "\r\n\r\n"]),
+        ("cohere2moe", "1234\u{301} 1234\u{200d} 12345日本", &["123", "4", "\u{301}", " ", "1", "234", "\u{200d}", " ", "123", "45", "日本"]),
         ("gpt-4o", "Hello world's end, I'M here; they'LL see", &["Hello", " world's", " end", ",", " I'M", " here", ";", " they'LL", " see"]),
         ("gpt-4o", "1234567 numbers 3.14159 and 2026-12-22", &["123", "456", "7", " numbers", " ", "3", ".", "141", "59", " and", " ", "202", "6", "-", "12", "-", "22"]),
         ("gpt-4o", "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n", " ", " and", "  ", " inner", "  ", " gaps", "  "]),

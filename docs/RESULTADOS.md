@@ -634,6 +634,14 @@ Las diferencias son menores que las que hay entre dos rondas del mismo programa.
 - **Falcon-H1 Tiny 90M Instruct:** con el directorio original, 0,00001 como mucho contra transformers en `f64`. Con su GGUF en `BF16` tampoco se separa (menos de 0,0001) de transformers con esos mismos pesos; llama.cpp, 0,027 de media y 0,15 como mucho, y hasta 0,22 con su caché en `f16`. De ahí sale la diferencia de hasta 0,83 entre los dos programas que se vio en un texto.
 - **Jamba, RWKV 7 y Granite 4 H:** [en ARQUITECTURAS.md](ARQUITECTURAS.md#lista).
 
+### North Mini Code (`cohere2moe`)
+
+1-1-2027, en CPU. El modelo entero no cabe en esta máquina.
+
+- **Tokenizador:** los mismos tokens que `tokenizers` en 17.683 textos, desde el directorio y desde el GGUF que escribe `convert`.
+- **llama.cpp corta mal los números pegados a una palabra,** como `1000ms`: da `1`, `000`, y el original `100`, `0`. Le pasa en 1.216 de 8.006 textos.
+- **Capas de un GGUF publicado** (`UD-Q4_K_M` de Unsloth): con las dos primeras pasadas a `f32`, las probabilidades son las de llama.cpp a 6e-6, en logaritmo. Con las cinco primeras como vienen, 0,36 como mucho y el mismo token en 5 textos de 5.
+
 Sin probar: un modelo publicado de las otras arquitecturas (V3, R1 y gpt-oss entre ellas), y textos largos.
 
 ## Embeddings y rerank

@@ -123,7 +123,7 @@ Proporción frente a llama.cpp: más de 1, gana inferllm-rs. Son medidas de fech
 
 | | inferllm-rs | llama.cpp |
 |---|---|---|
-| BPE, con sus pre-tokenizadores | 🟡 77, faltan unos 24 | ✅ |
+| BPE, con sus pre-tokenizadores | 🟡 79, faltan unos 22 | ✅ |
 | SentencePiece | ✅ | ✅ |
 | Unigram, WordPiece, RWKV | 🟡 ningún modelo los usa todavía | ✅ |
 | PLaMo 2 y 3 | ❌ | ✅ |
