@@ -440,6 +440,7 @@ fn serve(
         cache,
         experts: args.experts()?,
         keep_layers: args.has("--no-op-offload"),
+        copy_experts: args.has("--moe-copies"),
         key: args
             .text("--api-key", "--api-key-file")?
             .map(|key| key.trim().to_string())
@@ -565,6 +566,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.has("--no-op-offload") {
         source.keep_layers();
+    }
+    if args.has("--moe-copies") {
+        source.copy_experts();
     }
     let template = |source: &Source| match &own {
         Some(text) => source.template_of(text),

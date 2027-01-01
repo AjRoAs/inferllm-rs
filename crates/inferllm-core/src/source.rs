@@ -53,6 +53,8 @@ pub struct Source {
     experts: Option<usize>,
     /// Whether a GPU computes the layers of the CPU for long inputs.
     lend: bool,
+    /// Whether a GPU keeps copies of experts of the CPU.
+    copies: bool,
 }
 
 /// Whether a weight, without the number of its layer, is of one of the experts: all together, or one by one as in the first
@@ -337,6 +339,7 @@ impl Source {
                 state: 0,
                 experts: None,
                 lend: true,
+                copies: false,
             });
         }
         let dir = if path.is_dir() {
@@ -378,6 +381,7 @@ impl Source {
             state: 0,
             experts: None,
             lend: true,
+            copies: false,
         })
     }
 
@@ -456,10 +460,17 @@ impl Source {
     /// Keeps the CPU computing its layers with long inputs too. Otherwise, with layers on a GPU and on the CPU, as in
     /// `cuda:0+cpu`, the GPU also computes those of the CPU when it reads 32 tokens or more: their weights go there
     /// one after another, from the memory or the file, if there is room for three. Experts go one by one, if they get
-    /// as many tokens, and with the rest of their layers on a GPU it also keeps copies of those used the most, in the
-    /// memory that the caches leave.
+    /// as many tokens.
     pub fn keep_layers(&mut self) {
         self.lend = false;
+    }
+
+    /// Has the GPU that computes the rest of their layers keep copies of the experts of the CPU that are used the most, in
+    /// the memory that the caches leave. Not with [`Source::keep_layers`].
+    ///
+    /// Which ones depends on what the model read before, and the two devices may not round the same: so may the text.
+    pub fn copy_experts(&mut self) {
+        self.copies = true;
     }
 
     /// Changes how many times the middle of the model runs for each token, if it is one that does.
@@ -513,7 +524,7 @@ impl Source {
                 Some(false) => {
                     eprintln!("the GPU has no room to read long texts for the layers of the CPU, which will do it itself");
                 }
-                Some(true) => {
+                Some(true) if self.copies => {
                     if let Some((most, all)) = model.copy_experts(room) {
                         let gib = |bytes: usize| bytes as f64 / (1u64 << 30) as f64;
                         eprintln!(
@@ -523,7 +534,7 @@ impl Source {
                         );
                     }
                 }
-                None => {}
+                _ => {}
             }
         }
         Ok(model)

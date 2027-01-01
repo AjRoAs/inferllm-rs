@@ -165,6 +165,9 @@ impl Options {
         if self.keep_layers {
             source.keep_layers();
         }
+        if self.copy_experts {
+            source.copy_experts();
+        }
         let (tokenizer, whole) = (source.tokenizer()?, source.config()?.context);
         let template = match &wish.template {
             Some(text) => Some(source.template_of(text)?),
