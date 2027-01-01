@@ -34,7 +34,7 @@ A 1 de enero de 2027. La columna de llama.cpp sale de leer sus fuentes (las de l
 | Híbridas | ✅ Falcon-H1, Jamba | Plamo 2, Zaya |
 | Encoders y embeddings | ✅ BERT, RoBERTa, XLM-R, ModernBERT, NeoBERT, Nomic Embed v1.5 y v2, EuroBERT, Jina v2 y v3, Sentence-T5, EmbeddingGemma, Qwen3-Embedding | |
 | Lee un texto y escribe otro | ✅ T5 (FLAN-T5) | mT5 y MADLAD, sin probar |
-| Difusión de texto | | Dream, LLaDA |
+| Difusión de texto | ✅ Dream, LLaDA, LLaDA-MoE, RND1, también en el servidor; en llama.cpp, solo un programa de ejemplo | Ver cada paso en pantalla (`--diffusion-visual`) |
 | **Una que el programa no trae** | ✅ `--arch ARCHIVO.json`, sin recompilar; llama.cpp no lo tiene | |
 
 ## Archivos y cuantización

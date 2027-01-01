@@ -20,6 +20,7 @@ pub(crate) use writer::Writer;
 use writer::{Cross, WRITER, Written};
 pub use embed::{Passage, normalize};
 
+use crate::diffusion::Masked;
 use crate::arch::{self, Keys};
 use crate::delta::{DeltaNet, DeltaShape, DeltaState};
 use crate::dory::{LoopShape, Looped};
@@ -277,6 +278,8 @@ pub struct Config {
     pub axes: Option<[usize; 3]>,
     /// Layers that the file has after these and that are not used: they guess several tokens at once.
     pub(crate) guessing: usize,
+    /// What it needs to write by [diffusion](crate::diffusion), if it does.
+    pub diffusion: Option<Masked>,
     /// The factor of [`RopeScaling::Dynamic`].
     pub(crate) dynamic: Option<f32>,
     /// The file's YaRN settings and the weight that corrects their magnitude, if any.
@@ -386,6 +389,7 @@ impl Config {
             context,
             axes: None,
             guessing: 0,
+            diffusion: None,
             dynamic: None,
             yarn: Yarn::new(context, 1.0),
             yarn_weight: 0.0,
@@ -2761,7 +2765,7 @@ impl Model {
 
     /// The logits of some states after the last layer.
     fn head(&self, x: &Tensor) -> Tensor {
-        if let Err(why) = self.writes() {
+        if let Err(why) = self.writes().and_then(|()| self.in_order()) {
             panic!("{why}");
         }
         self.output(&self.normalized(x))
@@ -3309,7 +3313,7 @@ mod tests {
             let path = if file.is_file() { file } else { entry.path() };
             let setup = forja::Setup::from_args(&mut vec!["--device=cpu".to_string()]).unwrap();
             let mut model = Source::open(path, &setup).unwrap().load().unwrap();
-            if !model.can_pick() || model.writes().is_err() {
+            if !model.can_pick() || model.writes().and_then(|()| model.in_order()).is_err() {
                 continue;
             }
             let text: Vec<u32> = (0..70).map(|t| ((t * t * 7 + t) % model.vocabulary()) as u32).collect();

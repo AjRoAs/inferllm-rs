@@ -390,6 +390,7 @@ impl Server<'_> {
         settings["grammar_lazy"] = flag(given("grammar_lazy"), "grammar_lazy")?.into();
         settings["grammar_triggers"] = given("grammar_triggers").cloned().unwrap_or_else(|| json!([]));
         settings["preserved_tokens"] = json!(shown);
+        self.suits(&prompts, &sampler, grammar.is_some())?;
         Ok(Native {
             ask: Ask {
                 mark: None,

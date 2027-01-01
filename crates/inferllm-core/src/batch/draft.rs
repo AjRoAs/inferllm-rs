@@ -52,6 +52,7 @@ pub fn can_draft(target: (&Model, &Tokenizer), draft: (&Model, &Tokenizer)) -> R
 
 /// An error if the state of `model` cannot forget the last tokens, which guesses that are wrong need.
 pub fn goes_back(model: &Model) -> Result<()> {
+    model.in_order()?;
     match model.session(None).can_rewind() {
         true => Ok(()),
         // shortcut: it could go back to a copy of the state and read again the guesses that were right, which is one more

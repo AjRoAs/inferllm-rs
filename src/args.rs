@@ -122,6 +122,13 @@ const OPTIONS: &[Opt] = &[
     with(&["--template", "--chat-template-file"], &["chat", "serve", "template"]),
     with(&["--messages"], &["template"]),
     flag(&["--no-generation-prompt"], &["template"]),
+    // Of a model that writes by diffusion.
+    with(&["--diffusion-steps"], TALK),
+    with(&["--diffusion-block-length"], TALK),
+    with(&["--diffusion-algorithm"], TALK),
+    with(&["--diffusion-eps"], TALK),
+    with(&["--diffusion-alg-temp"], TALK),
+    with(&["--diffusion-cfg-scale"], TALK),
     // The server.
     with(&["--host"], &["serve"]),
     with(&["--port"], &["serve"]),

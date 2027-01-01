@@ -4,8 +4,10 @@
 use forja::io::{Adapter, Recipe, gguf};
 use forja::{Device, Setup, Tensor};
 use forja::nn::KvPool;
+use inferllm_rs::batch::{Batch, Event, Request};
+use inferllm_rs::diffusion::{Canvas, Options, Order, diffuse};
 use inferllm_rs::model::{Next, Part};
-use inferllm_rs::{Lora, Passage, Pooling, Source, gguf_names};
+use inferllm_rs::{Lora, Passage, Pooling, Sampler, Source, gguf_names};
 use std::path::PathBuf;
 
 /// One of each architecture at least, and Dory 2.0 apart.
@@ -82,6 +84,9 @@ const ENCODERS: [&str; 16] = [
     "small-qwen3-score",
 ];
 
+/// Those that write by diffusion.
+const DIFFUSION: [&str; 4] = ["small-dream", "small-llada", "small-llada-moe", "small-rnd1"];
+
 /// Those with experts.
 const EXPERTS: [&str; 14] = [
     "small-qwen2moe",
@@ -148,10 +153,104 @@ fn every_architecture_has_a_small_model() {
         source.metadata["general.architecture"].as_str().unwrap().to_string()
     };
     let mut have: Vec<String> = MODELS.iter().map(|name| of(dir(name))).collect();
-    have.extend(ENCODERS.iter().map(|name| of(dir(name))));
+    have.extend(ENCODERS.iter().chain(&DIFFUSION).map(|name| of(dir(name))));
     have.extend(["small-dory", "small-rwkv7"].map(|name| of(dir(name).join("model.gguf"))));
     for arch in inferllm_rs::architectures() {
         assert!(have.iter().any(|a| a == arch), "{arch} has no small model: see scripts/gen_small_models.py");
+    }
+}
+
+/// The logits of a text with blanks, and what the code of LLaDA and of Dream writes from it.
+#[test]
+fn diffusion_is_that_of_its_authors() {
+    for name in DIFFUSION {
+        let (ids, want) = case(name);
+        let text = std::fs::read_to_string(dir(name).join("logits.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let prompt: Vec<u32> = serde_json::from_value(v["prompt"].clone()).unwrap();
+        let path = std::env::temp_dir().join(format!("inferllm-{name}-{}.gguf", std::process::id()));
+        Source::open(dir(name), &Setup::default()).unwrap().save(&path).unwrap();
+        for from in [dir(name), path.clone()] {
+            let source = Source::open(&from, &setup()).unwrap();
+            let tokenizer = source.tokenizer().unwrap();
+            let model = source.load().unwrap();
+            assert!(model.writes().is_ok() && model.continues().is_err(), "{name}");
+            let states = model.vectors(&[ids.clone().into()], Pooling::None).unwrap();
+            close(&model.output(&states[0]).to_vec(), &want.concat(), name);
+            for text in v["texts"].as_array().unwrap() {
+                let (max, want): (_, Vec<u32>) = (text["length"].as_u64().unwrap() as usize, serde_json::from_value(text["tokens"].clone()).unwrap());
+                let options = Options {
+                    steps: text["steps"].as_u64().map(|n| n as usize),
+                    block: text["block"].as_u64().map(|n| n as usize),
+                    eps: text["eps"].as_f64().map(|n| n as f32),
+                    guidance: text["guidance"].as_f64().unwrap_or(0.0) as f32,
+                    order: match text["order"].as_str() {
+                        Some("entropy") => Order::Entropy,
+                        Some("margin") => Order::Margin,
+                        _ => Order::Confidence,
+                    },
+                    ..Options::default()
+                };
+                // The best of one candidate goes the other way, and has to be the same.
+                for sampler in [Sampler::greedy(), Sampler::new(1e-6, 0, 1.0, 0.0, 1)] {
+                    let same = sampler.temperature == 0.0;
+                    if !same && options.steps != Some(max) {
+                        continue;
+                    }
+                    let mut canvas = Canvas::new(&model, &sampler, &prompt, max, &options).unwrap();
+                    let (mut out, mut steps) = (Vec::new(), 0);
+                    while !canvas.is_over() {
+                        out.extend(canvas.step(&model).unwrap());
+                        steps += 1;
+                    }
+                    assert!(steps <= options.steps.unwrap(), "{name}");
+                    if same {
+                        assert_eq!(out, want, "{name}, {text}");
+                    } else {
+                        // All are as sure then, so they go in order.
+                        assert!(out.len() == max && !out.contains(&299), "{name}");
+                    }
+                }
+                let end = want.iter().position(|&t| tokenizer.is_end(t)).unwrap_or(max);
+                let alone = diffuse(&model, &tokenizer, &Sampler::greedy(), &prompt, max, &options, |_| true).unwrap();
+                assert_eq!(alone, want[..end], "{name}");
+                // Three at once in two places, and one with less to write.
+                let mut batch = Batch::new(&model, &tokenizer, 2, 512, None).diffusion(options).unwrap();
+                let mut all = std::collections::HashMap::new();
+                for _ in 0..3 {
+                    let request = Request { prompt: prompt.clone(), max, sampler: Sampler::greedy(), ignore_end: true, grammar: None, strengths: None, mark: None };
+                    all.insert(batch.submit(request).unwrap(), Vec::new());
+                }
+                assert_eq!((batch.waiting(), batch.working().len()), (1, 2));
+                while !batch.is_idle() {
+                    for (id, event) in batch.step() {
+                        match event {
+                            Event::Token(t) => all.get_mut(&id).unwrap().push(t),
+                            Event::Start { cached: 0 } | Event::Length => {}
+                            other => panic!("{other:?}"),
+                        }
+                    }
+                }
+                assert!(all.values().all(|out| *out == want), "{name}");
+            }
+            // What it cannot do is an error, and not another text.
+            let greedy = Sampler::greedy;
+            let mut penal = greedy();
+            penal.repeat_penalty = 1.1;
+            let options = Options::default();
+            assert!(Canvas::new(&model, &penal, &prompt, 4, &options).is_err());
+            assert!(Canvas::new(&model, &greedy(), &ids, 4, &options).is_err(), "blanks in the prompt");
+            assert!(Canvas::new(&model, &greedy(), &prompt, 4, &Options { steps: Some(0), ..options.clone() }).is_err());
+            assert!(inferllm_rs::batch::goes_back(&model).is_err());
+            // Any order and any token, the same with the same seed.
+            for order in [Order::Random, Order::Independent, Order::Entropy, Order::Margin] {
+                let options = Options { order, steps: Some(5), order_temperature: 0.5, ..options.clone() };
+                let run = || diffuse(&model, &tokenizer, &Sampler::new(0.9, 20, 0.9, 0.0, 3), &prompt, 20, &options, |_| true).unwrap();
+                let out = run();
+                assert!(out == run() && out.len() <= 20 && !out.contains(&299), "{name}");
+            }
+        }
+        std::fs::remove_file(path).unwrap();
     }
 }
 

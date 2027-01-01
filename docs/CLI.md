@@ -177,6 +177,21 @@ Solo en `generate` y `chat`:
 | `--grammar`, `--grammar-file` | Gramática GBNF |
 | `--json-schema` (`-j`), `--json-schema-file` (`-jf`) | Esquema JSON. `{}` es cualquier objeto |
 
+### Difusión de texto
+
+Para los modelos que [escriben así](ARQUITECTURAS.md#difusión-de-texto), en `generate`, `chat` y `serve`. En `serve` valen para todas las peticiones. Con otro modelo, en `generate` y `chat`, son un error.
+
+| Opción | Qué hace |
+|---|---|
+| `--diffusion-steps` | Pasadas del modelo como mucho. Por defecto, tantas como tokens |
+| `--diffusion-block-length` | Tokens de cada bloque: uno se rellena entero antes de empezar el siguiente. Por defecto, todo es un bloque |
+| `--diffusion-algorithm` | Qué se rellena antes: `confidence` (4, por defecto), `entropy` (1), `margin` (2), `random` (3) o `independent` (0, el `origin` de Dream). Los números son los de llama.cpp |
+| `--diffusion-eps` | Reparte los tokens entre los pasos como Dream, hasta este tiempo (suele ser 0.001). Por defecto, los mismos en cada paso, como LLaDA |
+| `--diffusion-alg-temp` | Sortea las posiciones en vez de tomar las mejores. 0 lo apaga |
+| `--diffusion-cfg-scale` | Aleja el texto del que saldría sin el prompt. Cada paso cuesta el doble. 0 lo apaga |
+
+Valen también `--temp`, `--top-k`, `--top-p`, `--min-p`, `--seed` y `--logit-bias`. De llama.cpp no están `--diffusion-visual` ni `--diffusion-add-gumbel-noise`: sortear con `--temp` da la misma distribución que ese ruido.
+
 ### Conversación
 
 | Opción | Órdenes | Qué hace |

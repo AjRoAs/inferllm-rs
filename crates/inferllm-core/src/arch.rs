@@ -17,6 +17,10 @@ mod eurobert;
 mod exaone4;
 mod external;
 mod falcon_h1;
+mod dream;
+mod llada;
+mod llada_moe;
+mod rnd1;
 mod gemma;
 mod gemma2;
 mod gemma3;
@@ -63,6 +67,7 @@ pub use external::load_architecture;
 pub(crate) use external::Plan;
 pub(crate) use t5::reads_only;
 
+use crate::diffusion::Masked;
 use crate::model::{Config, NormKind};
 use crate::source::Metadata;
 use crate::source::config::{self, Pairs, Settings, Windows};
@@ -71,7 +76,7 @@ use forja::io::gguf::Value;
 use forja::{DType, Error, Result, Tensor};
 use serde_json::Value as Json;
 
-static ALL: [&Arch; 54] = [
+static ALL: [&Arch; 58] = [
     &llama::ARCH,
     &mistral3::ARCH,
     &qwen2::ARCH,
@@ -126,6 +131,10 @@ static ALL: [&Arch; 54] = [
     &t5encoder::ARCH,
     &neo_bert::ARCH,
     &nomic_bert_moe::ARCH,
+    &dream::ARCH,
+    &llada::ARCH,
+    &llada_moe::ARCH,
+    &rnd1::ARCH,
 ];
 
 /// Names of Hugging Face and what GGUF calls the same.
@@ -181,7 +190,7 @@ pub(crate) struct Arch {
     pub outside: Names,
     /// What GGUF adds to the weights of the norms.
     pub norm_offset: f32,
-    /// Each token also sees those after it, so the model does not write.
+    /// Each token also sees those after it, so the model does not write, or does it by [diffusion](crate::diffusion).
     pub both_ways: bool,
     /// Some layers have no attention, and say so with 0 heads for the keys: see `Recurrent::instead`.
     pub some_attend: bool,
@@ -314,6 +323,23 @@ const LAYER_EPS: &str = "attention.layer_norm_epsilon";
 /// [`Config::usual`] with LayerNorm.
 fn layer_norm(k: &Keys) -> Result<Config> {
     Ok(Config { norm: NormKind::Layer, ..Config::usual(k)? })
+}
+
+/// [`Config::usual`] of a model that writes by diffusion.
+fn masked(k: &Keys) -> Result<Config> {
+    let mask = k.all.get(MASK).and_then(Value::as_u64);
+    let mask = mask.ok_or_else(|| Error::Format(format!("missing {MASK}, which {} needs to write", k.arch.name)))?;
+    let shift = k.all.get(SHIFT).and_then(Value::as_bool) != Some(false);
+    Ok(Config { diffusion: Some(Masked { mask: mask as u32, shift }), ..Config::usual(k)? })
+}
+
+const MASK: &str = "tokenizer.ggml.mask_token_id";
+const SHIFT: &str = "diffusion.shift_logits";
+
+/// What [`masked`] reads, with the token of the published models if `config.json` does not say it.
+fn masks(s: &Settings, mask: u32, shift: bool) -> Result<Pairs> {
+    let mask = config::int(s.config, "mask_token_id").unwrap_or(mask);
+    Ok(vec![(MASK, Value::U32(mask)), (SHIFT, Value::Bool(shift))])
 }
 
 /// Puts a window in all the layers but the last of each group of `every`, or in those that the file says.

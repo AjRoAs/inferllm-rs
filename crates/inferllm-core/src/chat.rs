@@ -3,6 +3,7 @@
 
 use crate::batch::{common, mark};
 use crate::model::{BATCH, Part};
+use crate::diffusion::{Options, diffuse};
 use crate::{Grammar, Model, Sampler, Session, Template, TextStream, Tokenizer, generate_until};
 use forja::{Error, Result};
 use serde_json::{Map, Value as Json, json};
@@ -19,6 +20,8 @@ pub struct Chat<'a> {
     pub vars: Map<String, Json>,
     /// What every answer has to follow.
     pub grammar: Option<Grammar>,
+    /// For a model that writes by [diffusion](crate::diffusion).
+    pub diffusion: Options,
     /// An answer ends before any of these texts.
     pub stops: Vec<String>,
 }
@@ -51,6 +54,7 @@ impl<'a> Chat<'a> {
             messages: Vec::new(),
             vars: Map::new(),
             grammar: None,
+            diffusion: Options::default(),
             stops: Vec::new(),
         }
     }
@@ -99,7 +103,9 @@ impl<'a> Chat<'a> {
     }
 
     fn answer(&mut self, sampler: &mut Sampler, max: usize, mut each: impl FnMut(u32)) -> Result<Turn> {
-        self.model.continues()?;
+        if self.model.config.diffusion.is_none() {
+            self.model.continues()?;
+        }
         let messages = Json::Array(self.messages.clone());
         let text = self.template.render(&messages, &self.vars, true)?;
         let ids = self.tokenizer.encode_chat(&text);
@@ -121,6 +127,18 @@ impl<'a> Chat<'a> {
         let read = self.session.len();
         let (mut stream, mut text) = (TextStream::new(self.stops.clone()), String::new());
         let channels = self.tokenizer.has_channels();
+        let max = max.min(context - ids.len());
+        let each = |id| {
+            each(id);
+            text += &stream.push(&self.tokenizer.bytes(id, channels));
+            !stream.stopped()
+        };
+        if let Some(how) = self.model.config.diffusion {
+            how.check(sampler, self.grammar.is_some(), &ids)?;
+            let out = diffuse(self.model, self.tokenizer, sampler, &ids, max, &self.diffusion, each)?;
+            text += &stream.finish();
+            return Ok(Turn { text, prompt: ids.len(), read: ids.len(), tokens: out.len() });
+        }
         let out = generate_until(
             self.model,
             &mut self.session,
@@ -129,12 +147,8 @@ impl<'a> Chat<'a> {
             self.grammar.as_ref(),
             &ids,
             read,
-            max.min(context - ids.len()),
-            |id| {
-                each(id);
-                text += &stream.push(&self.tokenizer.bytes(id, channels));
-                !stream.stopped()
-            },
+            max,
+            each,
         )?;
         text += &stream.finish();
         // The last message is the answer: the template does not take the others.

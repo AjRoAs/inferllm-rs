@@ -1,0 +1,21 @@
+{
+ "model_type": "llada",
+ "d_model": 48,
+ "n_layers": 2,
+ "n_heads": 4,
+ "n_kv_heads": 2,
+ "mlp_hidden_size": 64,
+ "max_sequence_length": 512,
+ "activation_type": "silu",
+ "block_type": "llama",
+ "block_group_size": 1,
+ "layer_norm_type": "rms",
+ "rope": true,
+ "rope_theta": 10000.0,
+ "rms_norm_eps": 1e-05,
+ "alibi": false,
+ "weight_tying": false,
+ "vocab_size": 320,
+ "mask_token_id": 299,
+ "eos_token_id": 300
+}

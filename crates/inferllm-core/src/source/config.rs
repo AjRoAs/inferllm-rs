@@ -58,6 +58,9 @@ fn arch_of(config: &Json) -> Option<&'static Arch> {
     if kind == "nomic_bert" && int(config, "moe_every_n_layers").is_some_and(|n| n > 0) {
         return arch::named("nomic-bert-moe");
     }
+    if kind == "llada" && int(config, "num_experts").is_some_and(|n| n > 0) {
+        return arch::named("llada-moe");
+    }
     if kind == "t5" && arch::reads_only(config) {
         return arch::named("t5encoder");
     }
@@ -178,7 +181,7 @@ pub(crate) fn usual(arch: &Arch, config: &Json) -> Result<Metadata> {
     out.insert("general.architecture".into(), Value::String(arch.name.into()));
     let mut put = |key: &str, v: Value| {
         // Few are not of the architecture.
-        out.insert(if key.starts_with("tokenizer.") { key.into() } else { format!("{}.{key}", arch.name) }, v);
+        out.insert(if key.starts_with("tokenizer.") || key.starts_with("diffusion.") { key.into() } else { format!("{}.{key}", arch.name) }, v);
     };
     let inter = int("moe_intermediate_size").or_else(|| int("intermediate_size"));
     let inter = inter.ok_or_else(|| bad("config.json: no intermediate_size"))?;

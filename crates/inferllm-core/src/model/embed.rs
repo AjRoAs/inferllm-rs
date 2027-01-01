@@ -116,11 +116,27 @@ impl Model {
     /// An error that says why if it cannot write: each token sees those after it, or the file has a classifier and not the
     /// matrix of the output.
     pub fn writes(&self) -> Result<()> {
-        if (self.config.causal || self.config.writer.is_some()) && self.after.scores.is_none() {
+        if (self.config.causal || self.config.writer.is_some() || self.config.diffusion.is_some()) && self.after.scores.is_none() {
             return Ok(());
         }
         let what = self.scorer().unwrap_or("it only reads, and gives the vector of a text");
         bad(format!("this model ({}) does not write: {what}", self.config.arch))
+    }
+
+    /// An error if it writes by [diffusion](crate::diffusion): no token says anything of the next one.
+    pub(crate) fn in_order(&self) -> Result<()> {
+        match self.config.diffusion {
+            None => Ok(()),
+            Some(_) => bad(format!("this model ({}) writes by diffusion, and not a token after another", self.config.arch)),
+        }
+    }
+
+    /// The states of some positions of a text read whole, for [`Model::output`].
+    pub(crate) fn states_at(&self, tokens: &[u32], rows: &[u32]) -> Result<Tensor> {
+        let x = self.start(&[tokens.to_vec().into()]);
+        let mut session = self.session_here(None);
+        let x = self.layers(x, None, &mut [(tokens.len(), &mut session)], 0, None, rows);
+        x.map(|x| self.normalized(&x)).ok_or_else(|| Error::Format("no position to read".into()))
     }
 
     /// Whether it can tell how well a text answers another: [`Model::scores`].

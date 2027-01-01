@@ -1994,7 +1994,7 @@ fn reader(name: &'static str, pooling: Option<Pooling>) -> SocketAddr {
     std::thread::spawn(move || {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
         let options = Options { setup: device(), parallel: 2, ..Options::default() };
-        let first = options.load(&Wish { path, pooling, ..Wish::default() }).unwrap();
+        let first = options.load(&Wish { path, pooling, template: Some(TEMPLATE.into()), ..Wish::default() }).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         address.send(listener.local_addr().unwrap()).unwrap();
         serve(&listener, &options, Some(first)).unwrap();
@@ -2074,6 +2074,31 @@ fn a_model_that_answers() {
     }
     let vector = post(address, "/v1/embeddings", json!({"input": "hello"})).json();
     assert_eq!(numbers(&vector["data"][0]["embedding"]).len(), 48);
+}
+
+/// One that fills its answer in any order, and gives it in that of the text.
+#[test]
+fn a_model_that_writes_by_diffusion() {
+    let address = reader("small-llada", None);
+    let ask = |more: Json| {
+        let mut body = json!({"prompt": "hello", "max_tokens": 9, "temperature": 0, "ignore_eos": true});
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        post(address, "/v1/completions", body)
+    };
+    let one = ask(json!({})).json();
+    assert_eq!((&one["usage"]["completion_tokens"], &one["choices"][0]["finish_reason"]), (&json!(9), &json!("length")), "{one}");
+    let text = one["choices"][0]["text"].clone();
+    let pieces = ask(json!({"stream": true})).events();
+    assert_eq!(text, pieces.iter().filter_map(|e| e["choices"][0]["text"].as_str()).collect::<String>());
+    // More than those that go at once.
+    let many = ask(json!({"prompt": ["bye", "hello", "a", "hello"]})).json();
+    assert_eq!((&many["choices"][1]["text"], &many["choices"][3]["text"]), (&text, &text));
+    let messages = json!([{"role": "user", "content": "hello"}]);
+    let chat = post(address, "/v1/chat/completions", json!({"messages": messages, "temperature": 0.7, "ignore_eos": true})).json();
+    assert_eq!(chat["usage"]["completion_tokens"], 128, "without a limit, {chat}");
+    for wrong in [json!({"grammar": "root ::= \"a\""}), json!({"repeat_penalty": 1.1}), json!({"logprobs": 2}), json!({"prompt": [5, 299]})] {
+        assert_eq!(ask(wrong.clone()).status, 400, "{wrong}");
+    }
 }
 
 #[test]

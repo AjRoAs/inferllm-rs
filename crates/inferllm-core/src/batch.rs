@@ -13,11 +13,13 @@
 
 mod disk;
 mod draft;
+mod paint;
 mod pace;
 
 pub use disk::{directory, fingerprint};
 pub use draft::{can_draft, goes_back};
 
+use crate::diffusion::{Canvas, LENGTH, Options};
 use crate::grammar::{Grammar, GrammarState};
 use crate::model::{BATCH, Next, Part, Piece};
 use crate::sample::compute_logprob;
@@ -28,6 +30,7 @@ use forja::{DType, Device, Error, Result};
 use disk::Disk;
 use draft::{Drafter, Guess};
 use pace::Pace;
+use paint::Painting;
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
@@ -305,6 +308,9 @@ pub struct Batch<'a> {
     /// Tokens of prompts in a step where other texts write, at most: see [`chunk`].
     reading: usize,
     waiting: VecDeque<Job>,
+    /// The texts of a model that writes by diffusion. The first ones have the slots, and the others wait.
+    paintings: Vec<Painting>,
+    diffusion: Options,
     parked: Vec<Parked>,
     /// Bytes that `parked` may take.
     shelf: usize,
@@ -347,6 +353,8 @@ impl<'a> Batch<'a> {
             rows: BATCH,
             reading: BATCH,
             waiting: VecDeque::new(),
+            paintings: Vec::new(),
+            diffusion: Options::default(),
             parked: Vec::new(),
             shelf: 0,
             disk: None,
@@ -358,6 +366,13 @@ impl<'a> Batch<'a> {
             clock: 0,
             last: Pass::default(),
         }
+    }
+
+    /// How a model that writes by [diffusion](crate::diffusion) does it. An error if the options say nothing that can be.
+    pub fn diffusion(mut self, options: Options) -> Result<Batch<'a>> {
+        options.check()?;
+        self.diffusion = options;
+        Ok(self)
     }
 
     /// The model that it runs.
@@ -376,7 +391,7 @@ impl<'a> Batch<'a> {
     /// have no room on the host, up to `most` bytes of all the models. `model` says which files are its own: see
     /// [`fingerprint`].
     pub fn disk(mut self, dir: &Path, most: u64, model: u64) -> Result<Batch<'a>> {
-        if self.model.config.writer.is_some() {
+        if self.model.config.writer.is_some() || self.model.config.diffusion.is_some() {
             // What it read of a text is of no use for another that starts the same.
             return Ok(self);
         }
@@ -487,12 +502,13 @@ impl<'a> Batch<'a> {
             generated: j.tokens.len() - j.prompt_len,
             left: j.limit - j.tokens.len(),
         };
-        self.slots.iter().map(|s| s.job.as_ref().map(one)).collect()
+        let painting = |i: usize| self.paintings.get(i).map(Painting::working);
+        self.slots.iter().enumerate().map(|(i, s)| s.job.as_ref().map(one).or_else(|| painting(i))).collect()
     }
 
     /// How many texts wait for a slot.
     pub fn waiting(&self) -> usize {
-        self.waiting.len()
+        self.waiting.len() + self.paintings.len().saturating_sub(self.slots.len())
     }
 
     /// What the last step ran, nothing if it failed.
@@ -502,7 +518,7 @@ impl<'a> Batch<'a> {
 
     /// Whether there is nothing to do.
     pub fn is_idle(&self) -> bool {
-        self.waiting.is_empty() && self.slots.iter().all(|s| s.job.is_none())
+        self.waiting.is_empty() && self.paintings.is_empty() && self.slots.iter().all(|s| s.job.is_none())
     }
 
     /// Puts a text in the queue and returns its number, which comes with its events.
@@ -540,6 +556,15 @@ impl<'a> Batch<'a> {
             None if strengths == loaded => None,
             None => Some(Arc::new(self.whole().with_strengths(&self.padded(&strengths))?)),
         };
+        if let Some(how) = self.model.config.diffusion {
+            how.check(&r.sampler, r.grammar.is_some(), &prompt)?;
+            // All of an answer is there from the start: without a limit it is not as long as the context.
+            let max = if r.max == usize::MAX { LENGTH } else { r.max.min(self.context - prompt.len()) };
+            let canvas = Canvas::new(self.model, &r.sampler, &prompt, max, &self.diffusion)?;
+            self.clock += 1;
+            self.paintings.push(Painting { id: self.clock, canvas, ignore_end: r.ignore_end, model, started: false });
+            return Ok(self.clock);
+        }
         let start = extra.start.filter(|&at| at >= WORTH);
         let mut marks: Vec<usize> = start.into_iter().chain(r.mark).collect();
         marks.sort_unstable();
@@ -577,6 +602,7 @@ impl<'a> Batch<'a> {
     /// Stops a text. What was read stays in the cache.
     pub fn cancel(&mut self, id: u64) {
         self.waiting.retain(|j| j.id != id);
+        self.paintings.retain(|p| p.id != id);
         for slot in &mut self.slots {
             slot.job.take_if(|j| j.id == id);
         }
@@ -851,6 +877,9 @@ impl<'a> Batch<'a> {
     /// Runs the model once and returns what came out, by the number of each text. Call it inside
     /// [`forja::no_grad`].
     pub fn step(&mut self) -> Vec<(u64, Event)> {
+        if !self.paintings.is_empty() {
+            return self.paint();
+        }
         let mut events = Vec::new();
         self.last = Pass::default();
         self.admit(&mut events);

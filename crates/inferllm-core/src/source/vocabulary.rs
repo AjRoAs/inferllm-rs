@@ -40,7 +40,8 @@ fn tokenizer_json(dir: &Path, about: &Json) -> Result<Json> {
         return read_json(&path);
     }
     let class = about["tokenizer_class"].as_str().unwrap_or("of an unknown class");
-    if !class.starts_with("Qwen2Tokenizer") {
+    // That of Dream is a copy of it.
+    if !class.starts_with("Qwen2Tokenizer") && class != "DreamTokenizer" {
         return Err(bad(format!("a tokenizer {class} without tokenizer.json is not supported")));
     }
     let path = dir.join("merges.txt");
@@ -54,6 +55,7 @@ fn tokenizer_json(dir: &Path, about: &Json) -> Result<Json> {
     });
     Ok(json!({
         "added_tokens": added.collect::<Result<Vec<_>>>()?,
+        "normalizer": {"type": "NFC"},
         "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
             {"type": "Split", "pattern": {"Regex": SPLITS[0].0}}, {"type": "ByteLevel", "use_regex": false}]},
         "model": {"type": "BPE", "vocab": read_json(&dir.join("vocab.json"))?,
@@ -750,11 +752,16 @@ pub(super) mod tests {
         let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
         let about = json!({"tokenizer_class": "Qwen2Tokenizer", "eos_token": "<|end|>",
             "added_tokens_decoder": {"8": {"content": "<|end|>", "special": true}}});
-        write("vocab.json", &small_tokenizer()["model"]["vocab"].to_string());
-        write("merges.txt", "#version: 0.2\na b\nĠ ab\n");
+        let mut vocabulary = small_tokenizer()["model"]["vocab"].clone();
+        for (token, id) in [("Ã©", 6), ("Ã", 9), ("©", 10)] {
+            vocabulary[token] = json!(id);
+        }
+        write("vocab.json", &vocabulary.to_string());
+        write("merges.txt", "#version: 0.2\na b\nĠ ab\nÃ ©\n");
         write("tokenizer_config.json", &about.to_string());
         let t = Tokenizer::from_hugging_face(&dir).unwrap();
         assert_eq!(t.encode("ab ab<|end|>", true), [3, 4, 8]);
+        assert_eq!(t.encode("e\u{301}", true), [6], "a letter and its accent are one");
         assert_eq!((t.eos, t.add_bos), (Some(8), false));
         // Another class would cut words in another way.
         write("tokenizer_config.json", &json!({"tokenizer_class": "GPT2Tokenizer"}).to_string());

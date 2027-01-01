@@ -90,6 +90,8 @@ pub struct Options {
     /// Tokens that [`Wish::draft`] guesses at each step at most, and how likely each one has to be.
     pub draft_tokens: usize,
     pub draft_least: f32,
+    /// How the models that write by diffusion do it.
+    pub diffusion: inferllm_core::diffusion::Options,
     /// The sizes of [`Batch::repeat`], for the texts of all the models without a small one.
     pub ngram: Option<(usize, usize)>,
     /// Tokens of a text, prompt included. Without it, all that the model takes.
@@ -651,6 +653,7 @@ impl Host<'_> {
                     }),
                     _ => batch,
                 };
+                let batch = batch.diffusion(self.options.diffusion.clone()).expect("checked when they were read");
                 match (&draft, self.options.ngram) {
                     (Some(draft), _) => batch.draft(draft, self.options.draft_tokens.max(1), self.options.draft_least),
                     (None, Some((n, most))) => batch.repeat(n, most),
@@ -1114,6 +1117,7 @@ impl Server<'_> {
             return bad("post_sampling_probs is only supported on /completion");
         }
         let called = tool_choice != ToolChoice::None;
+        self.suits(&prompts, &sampler, grammar.is_some())?;
         Ok(Ask {
             chat,
             prompts,
@@ -1223,6 +1227,13 @@ impl Server<'_> {
             Some((_, start)) if prompt.contains(&start) => bad(format!("token {start}, which starts what the model writes, cannot be in the prompt")),
             _ => self.fits(prompt.len()),
         }
+    }
+
+    /// Whether the model can write after all of `prompts` as it is asked to.
+    fn suits(&self, prompts: &[Vec<u32>], sampler: &Sampler, grammar: bool) -> Result<(), Refusal> {
+        let Some(how) = self.face.diffusion else { return Ok(()) };
+        let checked = prompts.iter().try_for_each(|prompt| how.check(sampler, grammar, prompt));
+        checked.map_err(|e| Refusal(400, e.to_string(), None))
     }
 
     fn fits(&self, tokens: usize) -> Result<(), Refusal> {

@@ -578,6 +578,95 @@ def write(name, out):
     print(name, tuple(logits.shape), float(logits.std()), sum(f.stat().st_size for f in target.iterdir()))
 
 
+QWEN3_MOE = (t.Qwen3MoeForCausalLM, t.Qwen3MoeConfig)
+# The class of transformers that, without its mask, is each one that writes by diffusion, what its `config.json` says of its own, and whether a
+# position gives the token after it.
+DIFFUSION = {
+    "dream": (t.Qwen2ForCausalLM, t.Qwen2Config, usual(), dict(model_type="Dream", mask_token_id=299), True),
+    "llada": (t.LlamaForCausalLM, t.LlamaConfig, usual(rms_norm_eps=1e-5), dict(
+        model_type="llada", d_model=48, n_layers=2, n_heads=4, n_kv_heads=2, mlp_hidden_size=64, max_sequence_length=512,
+        activation_type="silu", block_type="llama", block_group_size=1, layer_norm_type="rms", rope=True, rope_theta=10000.0,
+        rms_norm_eps=1e-5, alibi=False, weight_tying=False, vocab_size=VOCABULARY, mask_token_id=299, eos_token_id=300), False),
+    "llada-moe": (*QWEN3_MOE, QWEN_MOE | dict(head_dim=12, norm_topk_prob=False), dict(
+        model_type="llada", mask_token_id=299, num_experts=6, expert_intermediate_size=32, moe_layer_freq=[1, 1], norm_topk_prob=None), False),
+    "rnd1": (*QWEN3_MOE, QWEN_MOE | dict(head_dim=16, norm_topk_prob=True), dict(
+        model_type="rnd1", mask_token_id=299, is_causal=False, rope_scaling=False, sliding_window=False), True),
+}
+LLADA = {
+    "model.embed_tokens": "wte", "model.norm": "ln_f", "lm_head": "ff_out", "model.layers": "blocks", "self_attn.": "",
+    "o_proj": "attn_out", "post_attention_layernorm": "ff_norm", "input_layernorm": "attn_norm", "mlp.gate_proj": "ff_proj",
+    "mlp.up_proj": "up_proj", "mlp.down_proj": "ff_out",
+}
+
+
+def diffuse(logits, prompt, shift, length, steps, block=None, order="confidence", eps=None, guidance=0.0):
+    """What LLaDA's `generate.py` writes without sampling, and Dream's `_sample` if there is `eps`: neither takes the other's."""
+    mask, block = 299, block or length
+    x = torch.tensor(prompt + [mask] * length)
+    blocks = length // block
+    assert length % block == 0 and steps % blocks == 0
+    steps //= blocks
+    times = torch.linspace(1, eps or 1, steps + 1)
+    for b in range(blocks):
+        end = len(prompt) + (b + 1) * block
+        for i in range(steps):
+            blank = (x == mask) & (torch.arange(len(x)) < end)
+            seen = logits(x.tolist())
+            if guidance:
+                blind = logits([mask] * len(prompt) + x.tolist()[len(prompt):])
+                seen = blind + (guidance + 1) * (seen - blind)
+            if shift:
+                seen = torch.cat([seen[:1], seen[:-1]])
+            seen[:, mask] = -torch.inf
+            p = seen.softmax(-1)
+            best = p.sort(-1, descending=True)
+            sure = dict(confidence=best.values[:, 0], margin=best.values[:, 0] - best.values[:, 1],
+                        entropy=(p * torch.log(p + 1e-10)).sum(-1))[order].masked_fill(~blank, -torch.inf)
+            left = int(blank.sum())
+            count = block // steps + (i < block % steps)
+            if eps:
+                count = int(left * (1 - times[i + 1] / times[i])) if i < steps - 1 else left
+            picked = sure.topk(count).indices
+            x[picked] = best.indices[picked, 0]
+    return x.tolist()[len(prompt):]
+
+
+def write_diffusion(name, out):
+    cls, kind, settings, own, shift = DIFFUSION[name]
+    config = kind(**settings)
+    config._attn_implementation = config._experts_implementation = "eager"
+    torch.manual_seed(7)
+    model = cls(config).to(torch.float32).eval()
+    with torch.no_grad():
+        for key, p in model.named_parameters():
+            fill(name, key, p)
+        tensors = {k: v.clone().contiguous() for k, v in model.state_dict().items()}
+        model = model.double()
+        all_see = lambda n: torch.zeros(1, 1, n, n, dtype=torch.float64)
+        logits = lambda ids: widely(lambda: model(torch.tensor([ids]), attention_mask=all_see(len(ids))).logits[0])
+        ids = [(7 * i * i + 3 * i + 5) % 256 for i in range(20)]
+        cases = [dict(length=12, steps=12), dict(length=12, steps=5, order="entropy"), dict(length=16, steps=6, block=8),
+                 dict(length=14, steps=6, order="margin", eps=1e-3), dict(length=10, steps=4, eps=0.01, guidance=1.5)]
+        texts = [case | dict(tokens=diffuse(logits, ids, shift, **case)) for case in cases]
+        canvas = ids + [299] * 12
+        rows = [[round(x, 5) for x in row] for row in logits(canvas).tolist()]
+    if "moe" in name or name == "rnd1":
+        tensors = by_expert(tensors)
+    written = config.to_dict()
+    if name == "llada":
+        written = {}
+        for theirs, ours in LLADA.items():
+            tensors = {k.replace(theirs, ours): v for k, v in tensors.items()}
+        tensors = {f"model.transformer.{k}": v for k, v in tensors.items()}
+    target = out / f"small-{name}"
+    target.mkdir(parents=True, exist_ok=True)
+    save_file(tensors, target / "model.safetensors", metadata={"format": "pt"})
+    (target / "config.json").write_text(json.dumps(written | own, indent=1) + "\n")
+    write_tokenizer(name, target)
+    (target / "logits.json").write_text(json.dumps(dict(ids=canvas, prompt=ids, logits=rows, texts=texts)))
+    print(name, [len(set(text["tokens"])) for text in texts], sum(f.stat().st_size for f in target.iterdir()))
+
+
 def write_encoder(name, out):
     cls, config = ENCODERS[name][0], ENCODERS[name][1]()
     config._attn_implementation = "eager"
@@ -642,5 +731,5 @@ if __name__ == "__main__":
     args.add_argument("--out", type=pathlib.Path, default=pathlib.Path(__file__).parent.parent / "tests/data")
     args.add_argument("names", nargs="*", metavar="NAME")
     args = args.parse_args()
-    for name in args.names or [*MODELS, *ENCODERS]:
-        (write if name in MODELS else write_encoder)(name, args.out)
+    for name in args.names or [*MODELS, *ENCODERS, *DIFFUSION]:
+        (write if name in MODELS else write_diffusion if name in DIFFUSION else write_encoder)(name, args.out)

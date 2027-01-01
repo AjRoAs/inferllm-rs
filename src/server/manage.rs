@@ -84,6 +84,8 @@ pub(super) struct Face {
     pub unable: Option<String>,
     /// See [`Model::answers`].
     pub answers: Option<(usize, u32)>,
+    /// What it needs to write by diffusion, if it does.
+    pub diffusion: Option<inferllm_core::diffusion::Masked>,
     /// What the vector of a text is made of, and whether it gives scores to pairs of them.
     pub pooling: Option<Pooling>,
     pub ranks: bool,
@@ -250,6 +252,7 @@ impl Options {
             context,
             unable: model.writes().err().map(|why| why.to_string()),
             answers: model.answers(),
+            diffusion: model.config.diffusion,
             pooling: model.config.pooling,
             ranks: model.ranks(),
             classes: model.classes().to_vec(),

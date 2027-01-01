@@ -708,6 +708,20 @@ FLAN-T5 small, 1-1-2027, en CPU y `f32`, greedy:
 - **El GGUF que escribe `convert`** abre en llama.cpp, que escribe lo mismo.
 - **Sin medir:** la velocidad frente a llama.cpp y una GPU de verdad.
 
+### Difusión de texto
+
+1-1-2027, en CPU, contra llama.cpp y con GGUF publicados. Los logits son los de un texto de 23 tokens con seis huecos en medio:
+
+| Modelo | Coseno por posición, el peor | Mismo token más probable |
+|---|---:|---:|
+| LLaDA-8B-Instruct `Q2_K` | 0,996 | 22 de 23 |
+| Dream-v0-Instruct-7B `Q2_K` | 0,998 | 22 de 23 |
+| LLaDA-MoE-7B-A1B-Instruct `IQ3_XXS` | 0,949 | 19 de 23 |
+
+- **La diferencia es el cálculo en 8 bits,** que con tan pocos bits cambia mucho. Las dos primeras capas de LLaDA-MoE, con los mismos pesos pasados a `f32`, dan los mismos logits (menos de 1e-5). Cuantizadas, los dos programas se alejan lo mismo de esos: 0,41 de media.
+- **Texto greedy:** «The capital of France is Paris, and the capital of Japan is» sigue con «Tokyo» en los dos programas y en los tres modelos. Una lista con los días de la semana sale bien en los dos, pero no igual.
+- **Sin medir:** la velocidad frente a llama.cpp y una GPU de verdad.
+
 ## Dory 2.0 (`dory2`)
 
 30 de diciembre de 2026. NVIDIA-Nemotron-Labs-Dory2.0-4B en BF16, contra el pull request 32766 de llama.cpp (commit 9873889, CPU), que es la única referencia que lee este archivo.

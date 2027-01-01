@@ -85,6 +85,7 @@ use forja::calibrate::{Gptq, Groups, Order};
 use forja::io::Recipe;
 use forja::{DType, Setup};
 use inferllm_rs::batch::{Batch, Event, Request, can_draft, goes_back};
+use inferllm_rs::diffusion::{self, diffuse};
 use inferllm_rs::quantize::{Method, quantize};
 use inferllm_rs::server::Wish;
 use inferllm_rs::{
@@ -294,6 +295,30 @@ fn breakers(args: &Args) -> Option<Vec<String>> {
     (!given.is_empty()).then(|| given.into_iter().filter(|b| *b != "none").map(unescape).collect())
 }
 
+/// How a model that writes by diffusion does it, and nothing if no option says anything of it.
+fn diffusion(args: &Args) -> Result<Option<diffusion::Options>, Box<dyn std::error::Error>> {
+    use diffusion::Order;
+    let options = diffusion::Options {
+        steps: args.number("--diffusion-steps")?,
+        // llama.cpp writes "without it" as 0.
+        block: args.number("--diffusion-block-length")?.filter(|&n| n > 0),
+        eps: args.number("--diffusion-eps")?.filter(|&eps| eps != 0.0),
+        order_temperature: args.number("--diffusion-alg-temp")?.unwrap_or(0.0),
+        guidance: args.number("--diffusion-cfg-scale")?.unwrap_or(0.0),
+        // The numbers are llama.cpp's.
+        order: match args.get("--diffusion-algorithm") {
+            None | Some("confidence" | "4") => Order::Confidence,
+            Some("entropy" | "1") => Order::Entropy,
+            Some("margin" | "2") => Order::Margin,
+            Some("random" | "3") => Order::Random,
+            Some("independent" | "0") => Order::Independent,
+            Some(other) => return Err(format!("--diffusion-algorithm {other}: confidence, entropy, margin, random or independent").into()),
+        },
+    };
+    options.check()?;
+    Ok(Some(options).filter(|o| *o != diffusion::Options::default()))
+}
+
 /// The sampler that the options ask for. Greedy without them, and as llama.cpp's for its commands.
 fn sampler(args: &Args, tokenizer: &Tokenizer) -> Result<Sampler, Box<dyn std::error::Error>> {
     let seed = match args.number::<i64>("--seed")? {
@@ -478,6 +503,7 @@ fn serve(
         // llama.cpp writes "choose for me" as -1.
         parallel: args.number::<i64>("--parallel")?.filter(|&n| n != -1).unwrap_or(4).max(1) as usize,
         draft_tokens: args.number("--draft-tokens")?.unwrap_or(4),
+        diffusion: diffusion(args)?.unwrap_or_default(),
         draft_least: args.number("--draft-p-min")?.unwrap_or(0.0),
         ngram: args.ngram()?,
         // In MiB, and -1 is without limit.
@@ -767,6 +793,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         None if command == "chat" => 1024,
         None => 64,
     };
+    let paints = source.config()?.diffusion.is_some();
+    let painted = diffusion(&args)?;
+    if painted.is_some() && !paints {
+        return Err("the options of --diffusion are for a model that writes by diffusion".into());
+    }
+    // All of its answer is there from the start.
+    let wanted = if paints && (wanted < 0 || !args.has("-n")) { diffusion::LENGTH as i64 } else { wanted };
     let room = limit.saturating_sub(ids.len());
     // Without a number, until the context is full. For llama.cpp, never more than that.
     let n = usize::try_from(wanted).map_or(room, |n| if args.llama { n.min(room) } else { n });
@@ -839,6 +872,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut talk = Chat::new(&model, &tokenizer, &template, session);
         talk.vars = vars;
         talk.grammar = grammar;
+        talk.diffusion = painted.unwrap_or_default();
         talk.stops = stops;
         if let Some(system) = args.text("--system", "--system-file")? {
             talk.push("system", &if escape { unescape(&system) } else { system });
@@ -896,14 +930,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         stats = Some((steps, drafted, accepted));
         out
     } else {
-        session.reserve(reserved);
-        setup.run(|| {
-            generate_until(&model, &mut session, &tokenizer, &mut sampler, grammar.as_ref(), &ids, 0, n, |id| {
-                first.get_or_insert_with(|| t1.elapsed());
-                printer.push(&tokenizer.bytes(id, false));
-                !printer.0.stopped() && !ends.contains(&id)
-            })
-        })?
+        let each = |id| {
+            first.get_or_insert_with(|| t1.elapsed());
+            printer.push(&tokenizer.bytes(id, false));
+            !printer.0.stopped() && !ends.contains(&id)
+        };
+        if let Some(how) = model.config.diffusion {
+            how.check(&sampler, grammar.is_some(), &ids)?;
+            setup.run(|| diffuse(&model, &tokenizer, &sampler, &ids, n, &painted.unwrap_or_default(), each))?
+        } else {
+            session.reserve(reserved);
+            setup.run(|| generate_until(&model, &mut session, &tokenizer, &mut sampler, grammar.as_ref(), &ids, 0, n, each))?
+        }
     };
     // As llama.cpp, which writes it.
     print!("{}", printer.0.word().unwrap_or_default());

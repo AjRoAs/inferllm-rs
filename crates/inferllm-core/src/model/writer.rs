@@ -118,9 +118,10 @@ impl Model {
     }
 
     /// [`Model::writes`], and an error too if it is an answer to a text read whole: then no token of a text says anything of
-    /// the next one.
+    /// the next one. Nor does it if it writes by [diffusion](crate::diffusion).
     pub fn continues(&self) -> Result<()> {
         self.writes()?;
+        self.in_order()?;
         match &self.config.writer {
             None => Ok(()),
             Some(_) => Err(Error::Format(format!("this model ({}) reads a text whole and answers it: it does not go on with one", self.config.arch))),

@@ -1,6 +1,6 @@
 # Arquitecturas: un archivo cada una
 
-Es la fase 1 del [plan](PLAN.md). **Hecho:** el registro, un archivo para cada una de las 54 de hoy, el error por tensores que nadie lee y el archivo externo (fase 1b). **Sin hacer:** las piezas que ninguna de esas 54 usa.
+Es la fase 1 del [plan](PLAN.md). **Hecho:** el registro, un archivo para cada una de las 58 de hoy, el error por tensores que nadie lee y el archivo externo (fase 1b). **Sin hacer:** las piezas que ninguna de esas 58 usa.
 
 ## ¿Se puede?
 
@@ -177,7 +177,7 @@ En **negrita**, las que ya funcionan.
 | 1 | Ninguna o pequeñas: escalas, FFN sin compuerta, esquemas | 40 | **`llama`** (con Mixtral), **`gemma`**, **`gemma2`**, **`gemma3`**, **`hunyuan-dense`**, **`qwen2`**, **`qwen3`**, `aion`, `apertus`, **`arcee`**, `bitnet`, `chatglm`, `cogvlm`, `deci`, `domynedge`, **`ernie4_5`**, `exaone`, **`exaone4`**, **`glm4`**, `hrm_text`, `hunyuan_vl`, `internlm2`, `maincoder`, `muse-glimmer`, **`olmo2`**, `openelm`, `paddleocr`, `pangu-embedded`, `plamo`, `plamo3`, `qwen`, `qwen2vl`, `qwen3vl`, `ricursive`, **`seed_oss`**, `sensenova_u1`, **`smollm3`**, `spark2_5`, `talkie`, `xverse` |
 | 2 | LayerNorm, posiciones aprendidas, ALiBi | 21 | `baichuan`, `bloom`, `chameleon`, `codeshell`, **`cohere2`**, **`command-r`**, `falcon`, `gpt2`, **`gptneox`**, `jais`, `jais2`, `mpt`, **`nemotron`**, **`olmo`**, `orion`, **`phi2`**, `refact`, **`stablelm`**, `starcoder`, **`starcoder2`**, `vllm-decision2` |
 | 3 | Expertos en todas sus formas | 47 | **`mistral3`** (sin expertos), `afmoe`, `arctic`, `bailingmoe`, `bailingmoe2`, `beam`, `bienenelfe1`, `clef-omni`, **`cohere2moe`**, `dbrx`, `deepseek`, **`dots1`**, `ergo`, **`ernie4_5-moe`**, `exaone-moe`, `flint`, **`glm4moe`**, **`gpt-oss`**, **`granite`** (sin expertos), `granite_swa`, **`granitemoe`**, `graniteswitch`, `grok`, `grovemoe`, `hunyuan-moe`, `hy_v3`, `k2-horizon`, `kolibri1`, `laguna`, `llama4`, `maion-coder`, `maple`, `mellum`, `mimo2`, `minicpm`, `minicpm5_moe`, `minimax-m2`, `minimax-m3`, `muse-spark`, **`olmoe`**, **`phi3`** (hasta 4K o 16K), `phimoe`, **`qwen2moe`**, **`qwen3moe`**, `qwen3vlmoe`, `smallthinker`, `step35` |
-| 4 | Sin máscara causal, atención cruzada, difusión de texto | 16 | **`bert`**, `dream`, **`eurobert`**, **`gemma-embedding`**, **`jina-bert-v2`**, **`jina-bert-v3`**, `llama-embed`, `llada`, `llada-moe`, **`modern-bert`**, **`neo-bert`**, **`nomic-bert`**, **`nomic-bert-moe`**, `rnd1`, **`t5`**, **`t5encoder`** |
+| 4 | Sin máscara causal, atención cruzada, difusión de texto | 16 | **`bert`**, **`dream`**, **`eurobert`**, **`gemma-embedding`**, **`jina-bert-v2`**, **`jina-bert-v3`**, `llama-embed`, **`llada`**, **`llada-moe`**, **`modern-bert`**, **`neo-bert`**, **`nomic-bert`**, **`nomic-bert-moe`**, **`rnd1`**, **`t5`**, **`t5encoder`** |
 | 5 | MLA | 5 | **`deepseek2`** (con V3), `deepseek2-ocr`, `minicpm3`, `mistral4`, `plm` |
 | 6 | Estados recurrentes: Mamba 2, RWKV, delta, KDA, convolución corta | 28 | **`mamba`**, **`mamba2`**, **`rwkv7`**, **`granitehybrid`**, **`falcon-h1`**, **`jamba`**, **`qwen35`**, `arwkv7`, `bailingmoe3`, `clef`, `clover_moe`, `inkling2`, `inkling2_loop`, `kimi-linear`, `lfm2`, `lfm2moe`, `lfm3`, `metis16`, `minimax-01`, `nemotron_h`, `nemotron_h_moe`, `plamo2`, `quark`, `qwen35moe`, `qwen3next`, `rwkv6`, `rwkv6qwen2`, `zaya1` |
 | 7 | Embeddings por capa, capas en bucle | 4 | `gemma-embedding2`, `gemma3n`, `gemma4`, `nanbeige` |
@@ -225,6 +225,20 @@ Las diez que leen en los dos sentidos (`bert`, `neo-bert`, `nomic-bert`, `nomic-
 - **Un sesgo que llama.cpp no lee:** cada capa con expertos suma uno a su salida. El conversor de llama.cpp lo descarta, así que los GGUF publicados dan otros vectores que el modelo original: coseno de 0,994 a 0,9997 entre los dos.
 - **Aquí se usa si está.** Desde el directorio, los vectores son los del código de Nomic. Desde un GGUF publicado, los de llama.cpp.
 - **`convert` lo guarda** como `blk.N.ffn_moe.bias`, y por eso llama.cpp no abre ese GGUF.
+
+### Difusión de texto
+
+`dream` (Qwen2), `llada` (LLaMA), `llada-moe` y `rnd1` (Qwen3 con expertos) no escriben un token detrás de otro. La respuesta empieza como huecos, todas las posiciones se ven entre sí y cada paso rellena las que el modelo tiene más claras.
+
+- **Comprobado** con modelos pequeños: los logits, contra transformers en `f64` sin su máscara, y el texto greedy, contra el `generate` de LLaDA y el de Dream reescritos en `scripts/gen_small_models.py`. Los logits de `llada` son también los del código de sus autores, y los cuatro GGUF dan en llama.cpp los mismos a 5e-6. Con modelos publicados, en [RESULTADOS.md](RESULTADOS.md#difusión-de-texto).
+- **Funciona en** `generate`, `chat` y `serve`, con streaming: cada token sale cuando están todos los de antes. También `embed`.
+- **Cuesta una pasada entera por paso,** sin caché. Por defecto hay tantos pasos como tokens; [con menos](CLI.md#difusión-de-texto) es más rápido y peor. Al llegar al fin del texto, lo que queda detrás no se calcula.
+- **El largo se fija al empezar:** `-n` o `max_tokens`. Sin él, 128.
+- **Nunca escribe el token del hueco.** El código de los autores y llama.cpp no lo impiden.
+- **Son un error:** las penalizaciones, DRY, Mirostat, las gramáticas (y las herramientas que las usan), el límite para pensar, los `logprobs`, `--draft`, `--spec-type`, `perplexity`, `imatrix`, `bench`, `gptq` y `awq`. Todo eso cuenta con los tokens anteriores.
+- **Donde llama.cpp hace otra cosa:** con `--diffusion-algorithm 1` rellena primero las posiciones con **más** entropía, las menos claras. Aquí, las que tienen menos, como el código de Dream.
+- **`convert`** de los que tienen expertos no abre en llama.cpp, que espera las matrices de los expertos en una sola. Uniéndolas, sí.
+- **Sin probar:** un `rnd1` publicado, que tiene 30 mil millones de parámetros, y cualquiera en una GPU de verdad. En `serve`, varios textos a la vez van en una pasada cada uno.
 
 ### T5
 

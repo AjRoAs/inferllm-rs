@@ -586,6 +586,7 @@ Los tokens adelantados son 0 sin [modelo borrador](#modelo-borrador) ni `--spec-
 
 ## Diferencias con llama-server
 
+- Los modelos de [difusión de texto](ARQUITECTURAS.md#difusión-de-texto) funcionan en todas las rutas que escriben; `llama-server` no los admite. Sin límite de tokens, la respuesta es de 128 como mucho.
 - La misma semilla no da el mismo texto: el generador de números es otro. Con `temperature: 0` sí se pueden comparar.
 - Con `--models-dir`, `llama-server` carga el modelo que nombra cada petición, hasta 4. Aquí hacen falta `--models-autoload` y `--models-max 4`.
 - `-c` es el contexto de **cada** texto, no el total que se reparte entre los huecos.

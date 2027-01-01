@@ -17,6 +17,7 @@ pub mod quantize;
 mod rwkv;
 pub mod sample;
 pub mod source;
+pub mod diffusion;
 pub mod stream;
 pub mod template;
 pub mod text;

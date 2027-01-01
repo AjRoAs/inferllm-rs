@@ -366,8 +366,19 @@ impl Sampler {
     }
 
     /// Whether only the best token matters: no filter that is on removes it.
-    fn only_best(&self) -> bool {
+    pub(crate) fn only_best(&self) -> bool {
         self.is_greedy() && self.mirostat == 0 && self.typical_p >= 1.0 && self.xtc_probability <= 0.0
+    }
+
+    /// What it has that depends on the tokens before, if there is something.
+    pub(crate) fn looks_back(&self) -> Option<&'static str> {
+        match self {
+            s if s.penalizes() || s.dry.active() => Some("a penalty for repeating"),
+            s if s.mirostat != 0 => Some("Mirostat"),
+            s if s.thinking.is_some() => Some("a limit to thinking"),
+            s if s.top_logprobs.is_some() => Some("the log-probabilities of its tokens"),
+            _ => None,
+        }
     }
 
     /// The steps that run now.
