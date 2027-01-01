@@ -7,5 +7,6 @@ description = "Language models on forja: weights, tokenizers, chat templates and
 [dependencies]
 forja = { package = "forja-rs", path = "../../../forja-rs" }
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+spm = { path = "../spm" }
 serde_json = { version = "1", features = ["preserve_order"] }
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }

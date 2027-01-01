@@ -552,6 +552,7 @@ dependencies = [
  "forja-rs",
  "jiff",
  "serde_json",
+ "spm",
  "unicode-properties",
 ]
 

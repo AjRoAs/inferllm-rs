@@ -1081,8 +1081,8 @@ mod tests {
             assert_eq!((each.is_some(), problem.is_none()), (taken, taken), "{problem:?}");
             assert!(taken || problem.unwrap().contains("other"));
         }
-        let bert = [&file[..known], &text("tokenizer.ggml.model"), &8u32.to_le_bytes(), &text("bert")].concat();
-        assert!(look_inside(&bert, DType::F16).1.unwrap().contains("bert"));
+        let plamo = [&file[..known], &text("tokenizer.ggml.model"), &8u32.to_le_bytes(), &text("plamo2")].concat();
+        assert!(look_inside(&plamo, DType::F16).1.unwrap().contains("plamo2"));
         // The same, of an architecture that there is not, and without the end.
         let other = file.windows(5).position(|w| w == b"qwen3").unwrap();
         file[other + 4] = b'9';

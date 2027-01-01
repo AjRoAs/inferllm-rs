@@ -84,8 +84,12 @@ El `pre` del tokenizador tiene que ser uno conocido: es cosa de la fase 2. Las p
 
 Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se puede abrir el archivo.
 
-- **Pre-tokenizadores de BPE:** llama.cpp conoce 104 nombres, repartidos en 66 casos. Aquí hay 14 divisiones: las de los modelos de arquitecturas admitidas cuyo `tokenizer.json` se pudo comparar. Las demás se añaden con su arquitectura, en la tabla `steps` de `crates/inferllm-core/src/tokenizer.rs`. De las admitidas faltan `minerva-7b` (pide NFKC y un espacio delante) y `default`, el de los GGUF antiguos que no dicen cuál es.
-- **Tipos de vocabulario que faltan:** WordPiece (BERT), Unigram (T5), RWKV y PLaMo 2 y 3.
+- **Pre-tokenizadores de BPE:** llama.cpp conoce 104 nombres, repartidos en 66 casos. Aquí hay 77, en la tabla `steps` de `crates/inferllm-core/src/tokenizer.rs`.
+  - **Comprobados con su `tokenizer.json`:** todos menos los del punto siguiente.
+  - **Solo con la expresión regular de llama.cpp:** `default`, `command-r`, `dbrx`, `chatglm-bpe`, `llama4`, `jina-v5-nano`, `jina-es` y `jina-de`. Su `tokenizer.json` pide permiso o no existe.
+  - **Faltan, porque necesitan una división propia y ninguna arquitectura admitida los usa:** `afmoe`, `chameleon`, `cohere2moe`, `exaone-moe`, `flint`, `jais-2`, `k2-horizon`, `kimi-k2`, `laguna`, `nemotron-3.5-embed`, `soprano`, `spark2_5`, `superbpe`, `tekken-num3`, `tiny_aya`, `whitespace`, `youtu` y `zonos3`. Y los de BPE sobre UTF-8 (`gemma4` y los suyos, `mmbert`, `sarvam-moe`, `domyn-small`, `granite-embed-multi-311m`), que en GGUF son otro tipo de vocabulario. Cada uno, con su arquitectura.
+  - **`jina-v1-en`** pide pasar a minúsculas y cortar por palabras. llama.cpp no lo hace.
+- **Tipos de vocabulario:** hechos WordPiece (BERT), Unigram (T5) y RWKV. Faltan PLaMo 2 y 3. Con BERT se sigue a `tokenizers`, no a llama.cpp, que quita también las vocales del hindi o del coreano. Con Unigram, a SentencePiece y llama.cpp: `tokenizers` da otros tokens con U+0085 y con algunas letras hechas de varios caracteres. Los caracteres de las últimas versiones de Unicode pueden cortarse distinto que en `tokenizers`, que tiene tablas viejas.
 - **Plantillas:** hecho, con `call` y los bucles recursivos. `include`, `import` y la herencia nombran otro archivo, y un modelo trae una sola plantilla: son un error.
 - **Llamadas a herramientas y razonamiento por familia:** llama.cpp tiene lectores propios para unas 20 familias (gpt-oss, DeepSeek, Kimi, Gemma 4, MiniMax, Ministral 3...). Cada uno va en el archivo de su arquitectura si solo lo usa ella.
 

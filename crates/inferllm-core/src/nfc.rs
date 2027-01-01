@@ -1,4 +1,5 @@
-//! Unicode's NFC: accents written as characters of their own join their letters. Many a `tokenizer.json` asks for it.
+//! Unicode's NFC: accents written as characters of their own join their letters. Many a `tokenizer.json` asks for it, and some for
+//! NFKC, which also writes wide letters, ligatures and the like as plain ones.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -10,6 +11,7 @@ const DATA: &str = include_str!("../assets/nfc.txt");
 #[derive(Default)]
 struct Tables {
     parts: HashMap<char, (char, Option<char>)>,
+    plain: HashMap<char, Vec<char>>,
     joined: HashMap<(char, char), char>,
     classes: HashMap<char, u8>,
 }
@@ -22,6 +24,10 @@ static TABLES: LazyLock<Tables> = LazyLock::new(|| {
         if let Some((first, last)) = words[0].split_once('-') {
             let class = words[1].parse().expect("nfc.txt");
             t.classes.extend((char(first)..=char(last)).map(|c| (c, class)));
+            continue;
+        }
+        if words[1] == "~" {
+            t.plain.insert(char(words[0]), words[2..].iter().map(|w| char(w)).collect());
             continue;
         }
         let (c, a) = (char(words[0]), char(words[1]));
@@ -67,17 +73,46 @@ fn compose(a: char, b: char) -> Option<char> {
     }
 }
 
+fn class(c: char) -> u8 {
+    TABLES.classes.get(&c).copied().unwrap_or(0)
+}
+
+/// Letters and their marks apart, the marks in their order. With `plain`, as NFKC has them.
+fn apart(text: &str, plain: bool) -> Vec<char> {
+    let mut chars = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        match TABLES.plain.get(&c).filter(|_| plain) {
+            Some(all) => chars.extend(all),
+            None => decompose(c, &mut chars),
+        }
+    }
+    for marks in chars.chunk_by_mut(|&a, &b| class(a) > 0 && class(b) > 0) {
+        marks.sort_by_key(|&c| class(c));
+    }
+    chars
+}
+
+/// Unicode's NFD: the contrary of [`nfc`].
+pub fn nfd(text: &str) -> String {
+    apart(text, false).into_iter().collect()
+}
+
+pub fn nfkc(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(join(apart(text, true)))
+}
+
 pub fn nfc(text: &str) -> Cow<'_, str> {
     // Nothing below U+0300 changes, which is most of the text there is.
     if text.chars().all(|c| c < '\u{300}') {
         return Cow::Borrowed(text);
     }
-    let class = |c: char| TABLES.classes.get(&c).copied().unwrap_or(0);
-    let mut chars = Vec::with_capacity(text.len());
-    text.chars().for_each(|c| decompose(c, &mut chars));
-    for marks in chars.chunk_by_mut(|&a, &b| class(a) > 0 && class(b) > 0) {
-        marks.sort_by_key(|&c| class(c));
-    }
+    Cow::Owned(join(apart(text, false)))
+}
+
+fn join(chars: Vec<char>) -> String {
     let mut out: Vec<char> = Vec::with_capacity(chars.len());
     // The last character that marks can join, and the class of the last one written.
     let (mut start, mut last) = (None, 0);
@@ -96,7 +131,7 @@ pub fn nfc(text: &str) -> Cow<'_, str> {
         last = this;
         out.push(c);
     }
-    Cow::Owned(out.into_iter().collect())
+    out.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -123,6 +158,9 @@ mod tests {
         ] {
             assert_eq!(nfc(text), want, "{text:?}");
             assert_eq!(nfc(want), want);
+            assert_eq!(nfc(&nfd(text)), want);
         }
+        assert_eq!(nfd("\u{1e17}\u{323}각"), "e\u{323}\u{304}\u{301}\u{1100}\u{1161}\u{11a8}");
+        assert_eq!(nfkc("ﬁ Ａ½ ﾊﾟ \u{1e9b}\u{323} ㈎ \u{fb2c}é"), "fi A1⁄2 パ \u{1e69} (가) \u{5e9}\u{5bc}\u{5c1}é");
     }
 }

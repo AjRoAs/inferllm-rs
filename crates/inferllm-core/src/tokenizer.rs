@@ -1,10 +1,14 @@
 //! Tokenizers read from a GGUF file, as llama.cpp runs them. Special tokens come out first; the
 //! text between them goes through byte-level BPE (`tokenizer.ggml.model = gpt2`: the pre-tokenizer
-//! split, then merges by rank) or SentencePiece ([`spm`], `tokenizer.ggml.model = llama`).
+//! split, then merges by rank), the BPE of SentencePiece ([`spm`], `tokenizer.ggml.model = llama`), its Unigram
+//! (the crate `spm`, `t5`), [`wordpiece`] (`bert`) or [`rwkv`].
 
+mod rwkv;
 mod spm;
+mod wordpiece;
 
 pub(crate) use spm::byte_of;
+pub(crate) use wordpiece::LONGEST as LONGEST_WORD;
 
 use crate::source::Metadata;
 use forja::io::gguf::{Gguf, Value};
@@ -37,6 +41,9 @@ const ENDS: [&str; 14] = [
     "<end_of_utterance>",
     "<eos>",
 ];
+
+/// What a model that fills gaps reads in their place.
+pub(crate) const MASKS: [&str; 2] = ["<mask>", "[MASK]"];
 
 /// The tokens to fill in the middle of a text: the end of their key in a GGUF file, and their texts, by
 /// which llama.cpp finds them in the files that do not say. In the order of [`Fim`].
@@ -82,11 +89,14 @@ enum Step {
     Words(Words),
     /// The third one of `hunyuan-dense`: [`hunyuan_words`].
     Hunyuan,
+    /// `[0-9][0-9][0-9]`.
+    Threes,
 }
 
 /// What changes from one relative of `qwen2` to another.
 #[derive(Clone, Copy)]
 struct Words {
+    /// `'s` and the like are words, or with `cased` the end of the word before.
     contractions: bool,
     digits: usize,
     /// Combining marks are part of words.
@@ -99,30 +109,60 @@ struct Words {
 
 const QWEN2: Words = Words { contractions: true, digits: 1, marks: false, breaks: true, cased: false };
 const LLAMA3: Words = Words { digits: 3, ..QWEN2 };
+const TEKKEN: Words = Words { contractions: false, cased: true, ..QWEN2 };
+const GPT_4O: Words = Words { digits: 3, cased: true, ..QWEN2 };
 const DIGIT: Step = Step::Run(None, is_number, 1);
 const DIGITS: Step = Step::Run(None, is_number, 3);
+const NUMBER: Step = Step::Run(None, is_number, usize::MAX);
+const PORO: Step =
+    Step::Run(Some(|c| c == ' '), |c| !c.is_whitespace() && !"(|.,!?…。，、।۔،)".contains(c), usize::MAX);
 
 /// How text is cut into words before merging, by the names of llama.cpp (`tokenizer.ggml.pre`): each
-/// step cuts what the ones before left. Only those whose original was compared.
+/// step cuts what the ones before left. Compared with the original `tokenizer.json`, and with the regular expression
+/// of llama.cpp alone `default`, `command-r`, `dbrx`, `chatglm-bpe`, `llama4`, `jina-v5-nano`, `jina-es` and `jina-de`.
 fn steps(pre: &str) -> forja::Result<&'static [Step]> {
     Ok(match pre {
-        "qwen2" | "deepseek-r1-qwen" | "megrez" | "f2llmv2" => &[Step::Words(QWEN2)],
-        "llama3" | "llama-bpe" | "llama-v3" | "smaug-bpe" | "midm-2.0" => &[Step::Words(LLAMA3)],
-        "tekken" | "pixtral" => &[Step::Words(Words { contractions: false, cased: true, ..QWEN2 })],
+        "qwen2" | "deepseek-r1-qwen" | "megrez" | "f2llmv2" | "kormo" | "hunyuan" | "grok-2" | "solar-open"
+        | "stablelm2" | "domyn-edge" | "bailingmoe" | "bailingmoe2" | "llada-moe" => &[Step::Words(QWEN2)],
+        "llama3" | "llama-bpe" | "llama-v3" | "smaug-bpe" | "midm-2.0" | "lfm2" | "glm4" | "glm5" | "chatglm-bpe"
+        | "dbrx" | "jina-v5-nano" => &[Step::Words(LLAMA3)],
+        "tekken" | "pixtral" => &[Step::Words(TEKKEN)],
+        // `gigachat` is as `gpt-2` in llama.cpp, unlike in its `tokenizer.json`.
+        "gpt-4o" | "llama4" | "kanana2" | "talkie" | "inkling2" | "minimax-m2" | "granite-embed-multi-97m"
+        | "gigachat" => &[Step::Words(GPT_4O)],
         "qwen35" => &[Step::Words(Words { marks: true, ..QWEN2 })],
         "seed-coder" => &[Step::Words(Words { breaks: false, ..QWEN2 })],
         "ufakzeka" => &[Step::Words(Words { contractions: false, ..QWEN2 })],
         "minicpm5" => &[DIGITS, Step::Words(LLAMA3)],
-        "hunyuan-dense" => &[DIGITS, Step::Run(None, is_cjk, usize::MAX), Step::Hunyuan],
-        "gpt-2" | "mpt" | "olmo" | "mellum" | "a.x-4.0" | "trillion" => &[Step::Gpt2],
-        "smollm" => &[DIGIT, Step::Gpt2],
-        // llama.cpp cuts it as `llama3`, unlike its `tokenizer.json`. The last step of that one cuts digits
+        "hunyuan-dense" | "deepseek-v3" | "joyai-llm" | "hy_v4" => {
+            &[DIGITS, Step::Run(None, is_cjk, usize::MAX), Step::Hunyuan]
+        }
+        "gpt-2" | "mpt" | "olmo" | "mellum" | "a.x-4.0" | "trillion" | "phi-2" | "jina-es" | "jina-de" | "jina-v2-es"
+        | "jina-v2-de" | "jina-v2-code" | "roberta-bpe" | "exaone4" | "granite-docling" | "modern-bert" | "jais" => {
+            &[Step::Gpt2]
+        }
+        "smollm" | "starcoder" | "refact" | "codeshell" | "mellum2" | "command-r" | "exaone" | "minerva-7b" => {
+            &[DIGIT, Step::Gpt2]
+        }
+        // llama.cpp cuts these two as `llama3`, unlike their `tokenizer.json`. The last step of those cuts digits
         // once they are bytes, which no merge joins anyway.
-        "falcon3" => &[Step::Run(None, |c| c.is_ascii_punctuation() || is_punctuation(c), usize::MAX), Step::Gpt2],
-        "viking" => &[
-            Step::Run(Some(|c| c == ' '), |c| !c.is_whitespace() && !"(|.,!?…。，、।۔،)".contains(c), usize::MAX),
-            DIGIT,
+        "falcon3" => &[Step::Run(None, is_sign, usize::MAX), Step::Gpt2],
+        "falcon-h1" => &[Step::Run(None, is_sign, usize::MAX), Step::Words(TEKKEN)],
+        "falcon" => &[
+            Step::Run(None, |c| is_punctuation(c) || "$+<=>^~|`".contains(c), usize::MAX),
+            Step::Gpt2,
+            // Its `tokenizer.json` cuts them once they are bytes.
+            Step::Run(None, |c| c.is_ascii_digit(), usize::MAX),
+            Step::Threes,
         ],
+        "default" => &[
+            Step::Run(None, |c| is_punctuation(c) || "$+<=>^~|".contains(c), usize::MAX),
+            Step::Gpt2,
+            NUMBER,
+            Step::Threes,
+        ],
+        "poro-chat" | "bloom" | "gpt3-finnish" => &[PORO],
+        "viking" => &[PORO, DIGIT],
         "deepseek-coder" => &[
             Step::Run(None, is_break, 1),
             Step::Run(Some(char::is_whitespace), is_letter, usize::MAX),
@@ -145,12 +185,39 @@ fn steps(pre: &str) -> forja::Result<&'static [Step]> {
 /// Whether llama.cpp starts texts with a BOS token if the file does not say, and takes a word that is
 /// in the vocabulary as it is, without merging.
 fn like_llama3(pre: &str) -> bool {
-    matches!(pre, "llama3" | "llama-bpe" | "llama-v3" | "midm-2.0" | "tekken" | "pixtral")
+    matches!(
+        pre,
+        "llama3" | "llama-bpe" | "llama-v3" | "midm-2.0" | "tekken" | "pixtral" | "lfm2" | "jina-v5-nano" | "falcon-h1"
+    )
 }
 
-/// Whether the original of a pre-tokenizer asks for NFC, for files that do not say. llama.cpp never does it.
-fn asks_for_nfc(pre: &str) -> bool {
-    matches!(pre, "qwen2" | "deepseek-r1-qwen" | "megrez" | "f2llmv2" | "qwen35" | "seed-coder" | "mpt" | "olmo")
+/// The second of those alone, for files that do not say: the `ignore_merges` of `tokenizer.json`.
+fn whole_words(pre: &str) -> bool {
+    match pre {
+        // llama.cpp does it, and the original does not.
+        "lfm2" | "falcon-h1" => false,
+        "glm4" | "glm5" | "hunyuan" | "grok-2" | "domyn-edge" | "kanana2" | "talkie" | "inkling2"
+        | "granite-embed-multi-97m" => true,
+        other => like_llama3(other),
+    }
+}
+
+/// The form of Unicode that texts take before they are cut.
+#[derive(Clone, Copy)]
+enum Form {
+    AsIs,
+    Nfc,
+    Nfkc,
+}
+
+/// What the original of a pre-tokenizer asks for, for files that do not say. llama.cpp never does it.
+fn form_of(pre: &str) -> Form {
+    match pre {
+        "qwen2" | "deepseek-r1-qwen" | "megrez" | "f2llmv2" | "qwen35" | "seed-coder" | "mpt" | "olmo" | "kormo"
+        | "bailingmoe" | "bailingmoe2" | "llada-moe" | "minimax-m2" | "modern-bert" => Form::Nfc,
+        "exaone" | "minerva-7b" => Form::Nfkc,
+        _ => Form::AsIs,
+    }
 }
 
 fn is_letter(c: char) -> bool {
@@ -163,6 +230,10 @@ fn is_number(c: char) -> bool {
 
 fn is_punctuation(c: char) -> bool {
     c.general_category_group() == GeneralCategoryGroup::Punctuation
+}
+
+fn is_sign(c: char) -> bool {
+    c.is_ascii_punctuation() || is_punctuation(c)
 }
 
 fn is_break(c: char) -> bool {
@@ -210,7 +281,9 @@ enum Kind {
     Bpe {
         ranks: HashMap<(String, String), usize>,
         steps: &'static [Step],
-        nfc: bool,
+        form: Form,
+        /// A space goes before each stretch of text that has none.
+        space: bool,
         /// A word that is in the vocabulary is taken as it is.
         whole: bool,
         /// None for the bytes without a token: they are left out before merging, as in `tokenizers`.
@@ -221,6 +294,9 @@ enum Kind {
         scores: Vec<f32>,
         prefix: Prefix,
     },
+    Unigram(Box<::spm::Spm>),
+    WordPiece(wordpiece::WordPiece),
+    Rwkv(rwkv::Rwkv),
 }
 
 /// Where SentencePiece puts a space that the text does not have: `add_space_prefix` and
@@ -248,6 +324,10 @@ pub struct Tokenizer {
     pub eos: Option<u32>,
     /// Whether [`Tokenizer::encode`] puts `bos` first.
     pub add_bos: bool,
+    /// What [`Tokenizer::encode`] puts last: models that read a whole text, such as BERT and T5, were trained with it.
+    last: Option<u32>,
+    /// Takes the blanks before it, as in RoBERTa.
+    mask: Option<u32>,
     pub fim: Fim,
     /// Made the first time that [`Thinking`](crate::Thinking) needs them.
     pub(crate) edges: OnceLock<Arc<Edges>>,
@@ -290,7 +370,9 @@ fn byte_chars() -> [char; 256] {
 }
 
 fn unknown_model(model: &str) -> forja::Error {
-    err(format!("model {model:?} is not supported, only gpt2 (byte-level BPE) and llama (SentencePiece)"))
+    err(format!(
+        "model {model:?} is not supported, only gpt2 (byte-level BPE), llama (SentencePiece), t5 (Unigram), bert (WordPiece) and rwkv"
+    ))
 }
 
 /// Why the tokenizer of a file cannot be used, if its first metadata already says it: the model and the pre-tokenizer
@@ -299,7 +381,7 @@ pub fn refused(first: &Metadata) -> Option<forja::Error> {
     let text = |key: &str| first.get(key).and_then(Value::as_str);
     match text("tokenizer.ggml.model")? {
         "gpt2" => steps(text("tokenizer.ggml.pre")?).err(),
-        "llama" => None,
+        "llama" | "t5" | "bert" | "rwkv" => None,
         other => Some(unknown_model(other)),
     }
 }
@@ -328,7 +410,13 @@ impl Tokenizer {
                 })
                 .collect()
         };
-        let tokens = strings("tokenizer.ggml.tokens")?;
+        let mut tokens = strings("tokenizer.ggml.tokens")?;
+        if model == "t5" {
+            // They cannot be pieces; llama.cpp gives them this name.
+            for (i, t) in tokens.iter_mut().enumerate().filter(|(_, t)| t.is_empty()) {
+                *t = format!("[EMPTY_{i}]");
+            }
+        }
         let mut types: Vec<i32> = match g.get("tokenizer.ggml.token_type").and_then(Value::as_array)
         {
             Some(a) => a.iter().map(|v| v.as_i64().unwrap_or(1) as i32).collect(),
@@ -342,12 +430,22 @@ impl Tokenizer {
             let id = g.get(key).and_then(Value::as_u64)?;
             (id < tokens.len() as u64).then_some(id as u32)
         };
+        let all_scores = || -> forja::Result<Vec<f32>> {
+            let scores = g.get("tokenizer.ggml.scores").and_then(Value::as_array);
+            let scores = scores.ok_or_else(|| err("no tokenizer.ggml.scores"))?;
+            let score = |v: &Value| v.as_f64().unwrap_or(0.0) as f32;
+            let scores: Vec<f32> = scores.iter().map(score).collect();
+            if scores.len() < tokens.len() {
+                return Err(err("fewer scores than tokens"));
+            }
+            Ok(scores)
+        };
+        let mut last = None;
         let (kind, default_bos, default_eos, add_bos) = match model {
             "gpt2" => {
-                let pre = g
-                    .get("tokenizer.ggml.pre")
-                    .and_then(Value::as_str)
-                    .unwrap_or("default");
+                // llama.cpp takes `default` for the old files that do not say it, and warns that their texts will be bad.
+                let pre = g.get("tokenizer.ggml.pre").and_then(Value::as_str);
+                let pre = pre.ok_or_else(|| err("the file does not say its pre-tokenizer, tokenizer.ggml.pre"))?;
                 let steps = steps(pre)?;
                 let mut ranks = HashMap::new();
                 for (rank, m) in strings("tokenizer.ggml.merges")?.into_iter().enumerate() {
@@ -363,21 +461,24 @@ impl Tokenizer {
                 let kind = Kind::Bpe {
                     ranks,
                     steps,
-                    nfc: flag("tokenizer.ggml.normalizer.nfc").unwrap_or(asks_for_nfc(pre)),
-                    whole: like_llama3(pre),
+                    form: match flag("tokenizer.ggml.normalizer.nfc") {
+                        _ if flag("tokenizer.ggml.normalizer.nfkc") == Some(true) => Form::Nfkc,
+                        Some(true) => Form::Nfc,
+                        Some(false) => Form::AsIs,
+                        None => form_of(pre),
+                    },
+                    space: flag("tokenizer.ggml.add_prefix_space").unwrap_or(pre == "minerva-7b"),
+                    whole: flag("tokenizer.ggml.ignore_merges").unwrap_or(whole_words(pre)),
                     char_byte: pairs.map(|(b, &c)| (c, b as u8)).collect(),
                     byte_char: Box::new(chars.map(|c| known(c).then_some(c))),
                 };
+                if flag("tokenizer.ggml.add_sep_token").unwrap_or(matches!(pre, "jina-v2-code" | "roberta-bpe")) {
+                    last = id("tokenizer.ggml.seperator_token_id");
+                }
                 (kind, None, None, like_llama3(pre))
             }
             "llama" => {
-                let scores = g.get("tokenizer.ggml.scores").and_then(Value::as_array);
-                let scores = scores.ok_or_else(|| err("no tokenizer.ggml.scores"))?;
-                let score = |v: &Value| v.as_f64().unwrap_or(0.0) as f32;
-                let scores: Vec<f32> = scores.iter().map(score).collect();
-                if scores.len() < tokens.len() {
-                    return Err(err("fewer scores than tokens"));
-                }
+                let scores = all_scores()?;
                 let scheme = g.get("tokenizer.ggml.metaspace_prepend_scheme").and_then(Value::as_str);
                 let prefix = match (flag("tokenizer.ggml.add_space_prefix"), scheme) {
                     (Some(false), _) => Prefix::Never,
@@ -389,6 +490,60 @@ impl Tokenizer {
                     }
                 };
                 (Kind::Spm { scores, prefix }, Some(1), Some(2), true)
+            }
+            "t5" => {
+                let scores = all_scores()?;
+                let charsmap = match g.get("tokenizer.ggml.precompiled_charsmap").and_then(Value::as_array) {
+                    Some(all) => {
+                        let bytes: Option<Vec<u8>> = all.iter().map(|b| Some(b.as_i64()? as u8)).collect();
+                        let bytes = bytes.ok_or_else(|| err("precompiled_charsmap is not bytes"))?;
+                        Some(::spm::Charsmap::new(&bytes).map_err(err)?)
+                    }
+                    None => None,
+                };
+                let mut normalizer = ::spm::Normalizer::default();
+                normalizer.charsmap = charsmap;
+                normalizer.add_first_space = flag("tokenizer.ggml.add_space_prefix").unwrap_or(false);
+                normalizer.remove_extra_spaces = flag("tokenizer.ggml.remove_extra_whitespaces").unwrap_or(false);
+                if flag("tokenizer.ggml.normalizer.nfc") == Some(true) {
+                    return Err(err("NFC before the characters of SentencePiece is not supported"));
+                }
+                // The one that stands for what no piece covers, which some files have as a control token.
+                let unknown = id("tokenizer.ggml.unknown_token_id").unwrap_or(2) as usize;
+                if !types.contains(&UNKNOWN) && unknown < tokens.len() {
+                    types[unknown] = UNKNOWN;
+                }
+                let piece = |((text, &kind), score): ((&String, &i32), f32)| {
+                    let kind = u64::try_from(kind).ok().and_then(::spm::Kind::from_number);
+                    ::spm::Piece { text: text.clone(), score, kind: kind.unwrap_or(::spm::Kind::Unused) }
+                };
+                let pieces = tokens.iter().zip(&types).zip(scores).map(piece).collect();
+                let spm = ::spm::Spm::new(pieces, ::spm::Algorithm::Unigram, normalizer).map_err(err)?;
+                let eos = id("tokenizer.ggml.eos_token_id").or((tokens.len() > 1).then_some(1));
+                last = eos.filter(|_| flag("tokenizer.ggml.add_eos_token") != Some(false));
+                (Kind::Unigram(Box::new(spm)), None, eos, false)
+            }
+            "bert" => {
+                let known = |key: &str, default: u32| id(key).or((tokens.len() > default as usize).then_some(default));
+                let lowercase = flag("tokenizer.ggml.normalizer.lowercase").unwrap_or(true);
+                let kind = Kind::WordPiece(wordpiece::WordPiece {
+                    lowercase,
+                    strip_accents: flag("tokenizer.ggml.normalizer.strip_accents").unwrap_or(lowercase),
+                    unknown: known("tokenizer.ggml.unknown_token_id", 100).ok_or_else(|| err("no unknown token"))?,
+                    longest: tokens.iter().map(String::len).max().unwrap_or(0),
+                });
+                last = known("tokenizer.ggml.seperator_token_id", 102)
+                    .filter(|_| flag("tokenizer.ggml.add_sep_token") != Some(false));
+                (kind, known("tokenizer.ggml.cls_token_id", 101), None, true)
+            }
+            "rwkv" => {
+                // Neither the holes nor the control tokens are in the vocabulary of the original.
+                let bytes = |(i, text): (usize, &String)| match types[i] {
+                    UNUSED | CONTROL => Ok((Vec::new(), i as u32)),
+                    _ => rwkv::unescape(text).map(|b| (b, i as u32)).ok_or_else(|| err(format!("token {text:?}"))),
+                };
+                let all = tokens.iter().enumerate().map(bytes).collect::<forja::Result<Vec<_>>>()?;
+                (Kind::Rwkv(rwkv::Rwkv::new(all.into_iter()).map_err(err)?), None, None, false)
             }
             other => return Err(unknown_model(other)),
         };
@@ -416,6 +571,13 @@ impl Tokenizer {
                     && !tokens[i as usize].is_empty()
             })
             .collect();
+        let is_one = |key: &str, of: &[&str]| g.get(key).and_then(Value::as_str).is_some_and(|name| of.contains(&name));
+        // By their names as in llama.cpp, if the file does not say.
+        let takes = flag("tokenizer.ggml.mask_lstrip").unwrap_or_else(|| {
+            is_one("tokenizer.ggml.pre", &["jina-v2-es", "jina-v2-de", "jina-v2-code", "roberta-bpe", "modern-bert"])
+                || is_one("general.architecture", &["nomic-bert-moe", "jina-bert-v3"])
+        });
+        let mask = MASKS.iter().filter(|_| takes).find_map(|&t| ids.get(t).copied());
         special.sort_by_key(|&i| std::cmp::Reverse(tokens[i as usize].len()));
         let turns = ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"];
         // What comes after the middle: llama.cpp ends the text there too.
@@ -431,6 +593,8 @@ impl Tokenizer {
             bos,
             eos,
             add_bos: flag("tokenizer.ggml.add_bos_token").unwrap_or(add_bos),
+            last,
+            mask,
             fim: Fim { prefix, suffix, middle, repository, file },
             tokens,
             types,
@@ -462,22 +626,31 @@ impl Tokenizer {
 
     /// Token ids of `text`. With `parse_special`, control tokens written in the text become their
     /// ids; user-defined tokens always do, as in llama.cpp.
-    /// The model's BOS token comes first when the file asks for it.
+    /// The model's BOS token comes first when the file asks for it, and the models that read a whole text have
+    /// theirs last: `</s>` in T5, `[SEP]` in BERT.
     pub fn encode(&self, text: &str, parse_special: bool) -> Vec<u32> {
         let bos = self.bos.filter(|_| self.add_bos);
         bos.into_iter()
             .chain(self.encode_raw(text, parse_special))
+            .chain(self.last)
             .collect()
     }
 
-    /// [`Tokenizer::encode`] without the BOS token, for text that continues other text.
+    /// [`Tokenizer::encode`] without the tokens it puts first and last, for text that continues other text.
     pub fn encode_raw(&self, text: &str, parse_special: bool) -> Vec<u32> {
         let mut out = Vec::new();
         for (i, piece) in self.pieces(text, parse_special).into_iter().enumerate() {
             match (piece, &self.kind) {
                 (Piece::Token(id), _) => out.push(id),
-                (Piece::Text(text), Kind::Bpe { steps, nfc, .. }) => {
-                    let text = if *nfc { crate::nfc::nfc(text) } else { text.into() };
+                (Piece::Text(text), Kind::Bpe { steps, form, space, .. }) => {
+                    let mut text = match form {
+                        Form::AsIs => text.into(),
+                        Form::Nfc => crate::nfc::nfc(text),
+                        Form::Nfkc => crate::nfc::nfkc(text),
+                    };
+                    if *space && !text.starts_with(' ') {
+                        text = format!(" {text}").into();
+                    }
                     for word in cut(&text, steps) {
                         self.bpe(word, &mut out);
                     }
@@ -500,6 +673,9 @@ impl Tokenizer {
                     };
                     spm::encode(&spaced, &self.ids, scores, byte, &mut out);
                 }
+                (Piece::Text(text), Kind::Unigram(spm)) => out.extend(spm.encode_ids(text)),
+                (Piece::Text(text), Kind::WordPiece(w)) => w.encode(text, &self.ids, &mut out),
+                (Piece::Text(text), Kind::Rwkv(r)) => r.encode(text, &mut out),
             }
         }
         out
@@ -548,9 +724,11 @@ impl Tokenizer {
                 let Piece::Text(text) = piece else {
                     return vec![piece];
                 };
+                let last = text.matches(token).count();
                 let texts = text.split(token).enumerate();
+                let trim = |i: usize, t: &'a str| if self.mask == Some(id) && i < last { t.trim_end() } else { t };
                 let all = texts
-                    .flat_map(|(i, t)| [(i > 0).then_some(Piece::Token(id)), Some(Piece::Text(t))]);
+                    .flat_map(|(i, t)| [(i > 0).then_some(Piece::Token(id)), Some(Piece::Text(trim(i, t)))]);
                 all.flatten().collect()
             };
             pieces = pieces.into_iter().flat_map(cut).collect();
@@ -573,9 +751,25 @@ fn cut<'a>(text: &'a str, steps: &[Step]) -> Vec<&'a str> {
             Step::Gpt2 => gpt2_words(part),
             Step::Words(how) => words(part, how),
             Step::Hunyuan => hunyuan_words(part),
+            Step::Threes => threes(part),
         }).collect();
     }
     parts
+}
+
+/// The matches of [`Step::Threes`] and what is between them.
+fn threes(text: &str) -> Vec<&str> {
+    let (mut out, mut start, mut i) = (Vec::new(), 0, 0);
+    while let Some(three) = text.as_bytes().get(i..i + 3) {
+        if three.iter().all(u8::is_ascii_digit) {
+            out.extend([&text[start..i], &text[i..i + 3]].into_iter().filter(|t| !t.is_empty()));
+            (start, i) = (i + 3, i + 3);
+        } else {
+            i += 1;
+        }
+    }
+    out.extend(Some(&text[start..]).filter(|t| !t.is_empty()));
+    out
 }
 
 /// The matches of [`Step::Run`] and what is between them.
@@ -626,19 +820,19 @@ fn words(text: &str, how: Words) -> Vec<&str> {
     while i < n {
         let start = i;
         let c = at(i);
-        let lower = |k: usize| at(i + k).map(|c| c.to_ascii_lowercase());
-        if how.cased {
-            i = tekken_word(&chars, i).unwrap_or(i);
-        } else if how.contractions && c == Some('\'') {
-            // Contractions.
-            let len = match (lower(1), lower(2)) {
-                (Some('r'), Some('e')) | (Some('v'), Some('e')) | (Some('l'), Some('l')) => 3,
-                (Some('s' | 't' | 'm' | 'd'), _) => 2,
+        let contraction = |i: usize| {
+            let lower = |k: usize| at(i + k).map(|c| c.to_ascii_lowercase());
+            match (lower(0), lower(1), lower(2)) {
+                _ if !how.contractions => 0,
+                (Some('\''), Some('r' | 'v'), Some('e')) | (Some('\''), Some('l'), Some('l')) => 3,
+                (Some('\''), Some('s' | 't' | 'm' | 'd'), _) => 2,
                 _ => 0,
-            };
-            if len > 0 {
-                i += len;
             }
+        };
+        if !how.cased {
+            i += contraction(i);
+        } else if let Some(end) = tekken_word(&chars, i) {
+            i = end + contraction(end);
         }
         if i == start {
             let word = letter(c) || (!newline(c) && !number(c) && letter(at(i + 1)));
@@ -913,7 +1107,8 @@ impl Tokenizer {
                     let bytes = text.chars().filter_map(|c| char_byte.get(&c).copied());
                     bytes.collect()
                 }
-                Kind::Spm { .. } => text.replace(spm::SPACE, " ").into_bytes(),
+                Kind::Spm { .. } | Kind::Unigram(_) | Kind::WordPiece(_) => text.replace(spm::SPACE, " ").into_bytes(),
+                Kind::Rwkv(_) => rwkv::unescape(text).unwrap_or_default(),
             },
         }
     }
@@ -1358,6 +1553,115 @@ mod tests {
         ("deepseek-llm", "(hola) .config --flag ¡Eh! #1a \u{200b}\u{200b} x\u{200b}\u{200b}5\u{0001}", &["(", "hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " ", "\u{200b}\u{200b}", " x", "\u{200b}\u{200b}", "5", "\u{0001}"]),
         ("deepseek-llm", "a  12345 b   \n 6\n\n7 …«sí»", &["a", "  ", "1", "2", "3", "4", "5", " b", "   ", "\n", " ", "6", "\n", "\n", "7", " ", "…", "«", "s", "í", "»"]),
         ("deepseek-llm", "カ・カ゛", &["カ・カ゛"]),
+        ("default", "Hello world's end, I'M here; they'LL see", &["Hello", " world", "'", "s", " end", ",", " I", "'", "M", " here", ";", " they", "'", "LL", " see"]),
+        ("default", "1234567 numbers 3.14159 and 2026-12-22", &["123", "456", "7", " numbers", " ", "3", ".", "141", "59", " and", " ", "202", "6", "-", "12", "-", "22"]),
+        ("default", "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        ("default", "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\t", "and", "\r", "\n", "windows", "\r\n\r", "\n", "lines", " \n"]),
+        ("default", "¿Qué tal? ¡Ñandú! café naïve", &["¿", "Qué", " tal", "?", " ", "¡", "Ñandú", "!", " café", " naïve"]),
+        ("default", "日本語のテキスト、句読点。", &["日本語のテキスト", "、", "句読点", "。"]),
+        ("default", "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ", "...", " ", "---"]),
+        ("default", "a\n\n\nb \t\n c", &["a", "\n\n", "\n", "b", " \t\n", " c"]),
+        ("default", "x'y 'tis 'Re 'vE", &["x", "'", "y", " ", "'", "tis", " ", "'", "Re", " ", "'", "vE"]),
+        ("default", "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
+        ("default", "   ", &["   "]),
+        ("default", "trailing space ", &["trailing", " space", " "]),
+        ("default", "été ́A ́́b 5́ !́", &["e", "́", "te", "́", " ́", "A", " ́́", "b", " ", "5", "́", " ", "!", "́"]),
+        ("default", "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、", "abc漢字", "123", "kana", " カナ", " ", " ", "5", " ", " x"]),
+        ("default", "(hola) .config --flag ¡Eh! #1a \u{200B}\u{200B} x\u{200B}\u{200B}5\u{0001}", &["(", "hola", ")", " ", ".", "config", " ", "--", "flag", " ", "¡", "Eh", "!", " ", "#", "1", "a", " \u{200B}\u{200B}", " x", "\u{200B}\u{200B}", "5", "\u{0001}"]),
+        ("default", "a  12345 b   \n 6\n\n7 …«sí»", &["a", " ", " ", "123", "45", " b", "   \n", " ", "6", "\n", "\n", "7", " ", "…«", "sí", "»"]),
+        ("default", "カ・カ゛", &["カ", "・", "カ", "゛"]),
+        ("default", "123456 1234 ½123 12½ `x` $5 a=b", &["123", "456", " ", "123", "4", " ", "½", "123", " ", "12½", " `", "x", "`", " ", "$", "5", " a", "=", "b"]),
+        ("default", "I'LLbe It'Sx don't HTTP're 'RE x's/y", &["I", "'", "LLbe", " It", "'", "Sx", " don", "'", "t", " HTTP", "'", "re", " ", "'", "RE", " x", "'", "s", "/", "y"]),
+        ("default", "camelCase HTTPServer parseJSONFast ABC aB Ab", &["camelCase", " HTTPServer", " parseJSONFast", " ABC", " aB", " Ab"]),
+        ("default", "AB日C 日AB ʰAB ABʰ ǅx", &["AB日C", " 日AB", " ʰAB", " ABʰ", " ǅx"]),
+        ("default", "été ́A ́́b ÁB", &["e", "́", "te", "́", " ́", "A", " ́́", "b", " A", "́", "B"]),
+        ("default", "https://a.b/c//d\n/e //\r\n/", &["https", "://", "a", ".", "b", "/", "c", "//", "d", "\n", "/", "e", " ", "//", "\r\n", "/"]),
+        ("falcon", "Hello world's end, I'M here; they'LL see", &["Hello", " world", "'", "s", " end", ",", " I", "'", "M", " here", ";", " they", "'", "LL", " see"]),
+        ("falcon", "1234567 numbers 3.14159 and 2026-12-22", &["123", "456", "7", " numbers", " ", "3", ".", "141", "59", " and", " ", "202", "6", "-", "12", "-", "22"]),
+        ("falcon", "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        ("falcon", "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\t", "and", "\r", "\n", "windows", "\r\n\r", "\n", "lines", " \n"]),
+        ("falcon", "¿Qué tal? ¡Ñandú! café naïve", &["¿", "Qué", " tal", "?", " ", "¡", "Ñandú", "!", " café", " naïve"]),
+        ("falcon", "日本語のテキスト、句読点。", &["日本語のテキスト", "、", "句読点", "。"]),
+        ("falcon", "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ", "...", " ", "---"]),
+        ("falcon", "a\n\n\nb \t\n c", &["a", "\n\n", "\n", "b", " \t\n", " c"]),
+        ("falcon", "x'y 'tis 'Re 'vE", &["x", "'", "y", " ", "'", "tis", " ", "'", "Re", " ", "'", "vE"]),
+        ("falcon", "Ⅻ ½ ٣ numbers", &["Ⅻ", " ½", " ٣", " numbers"]),
+        ("falcon", "   ", &["   "]),
+        ("falcon", "trailing space ", &["trailing", " space", " "]),
+        ("falcon", "été ́A ́́b 5́ !́", &["e", "́", "te", "́", " ́", "A", " ́́", "b", " ", "5", "́", " ", "!", "́"]),
+        ("falcon", "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、", "abc漢字", "123", "kana", " カナ", " ", " ", "5", " ", " x"]),
+        ("falcon", "(hola) .config --flag ¡Eh! #1a \u{200B}\u{200B} x\u{200B}\u{200B}5\u{0001}", &["(", "hola", ")", " ", ".", "config", " ", "--", "flag", " ", "¡", "Eh", "!", " ", "#", "1", "a", " \u{200B}\u{200B}", " x", "\u{200B}\u{200B}", "5", "\u{0001}"]),
+        ("falcon", "a  12345 b   \n 6\n\n7 …«sí»", &["a", " ", " ", "123", "45", " b", "   \n", " ", "6", "\n", "\n", "7", " ", "…«", "sí", "»"]),
+        ("falcon", "カ・カ゛", &["カ", "・", "カ", "゛"]),
+        ("falcon", "123456 1234 ½123 12½ `x` $5 a=b", &["123", "456", " ", "123", "4", " ½", "123", " ", "12", "½", " ", "`", "x", "`", " ", "$", "5", " a", "=", "b"]),
+        ("falcon", "I'LLbe It'Sx don't HTTP're 'RE x's/y", &["I", "'", "LLbe", " It", "'", "Sx", " don", "'", "t", " HTTP", "'", "re", " ", "'", "RE", " x", "'", "s", "/", "y"]),
+        ("falcon", "camelCase HTTPServer parseJSONFast ABC aB Ab", &["camelCase", " HTTPServer", " parseJSONFast", " ABC", " aB", " Ab"]),
+        ("falcon", "AB日C 日AB ʰAB ABʰ ǅx", &["AB日C", " 日AB", " ʰAB", " ABʰ", " ǅx"]),
+        ("falcon", "été ́A ́́b ÁB", &["e", "́", "te", "́", " ́", "A", " ́́", "b", " A", "́", "B"]),
+        ("falcon", "https://a.b/c//d\n/e //\r\n/", &["https", "://", "a", ".", "b", "/", "c", "//", "d", "\n", "/", "e", " ", "//", "\r\n", "/"]),
+        ("falcon-h1", "Hello world's end, I'M here; they'LL see", &["Hello", " world", "'", "s", " end", ",", " I", "'", "M", " here", ";", " they", "'", "LL", " see"]),
+        ("falcon-h1", "1234567 numbers 3.14159 and 2026-12-22", &["1", "2", "3", "4", "5", "6", "7", " numbers", " ", "3", ".", "1", "4", "1", "5", "9", " and", " ", "2", "0", "2", "6", "-", "1", "2", "-", "2", "2"]),
+        ("falcon-h1", "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n", " ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        ("falcon-h1", "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\tand", "\r\n", "windows", "\r\n\r\n", "lines", " \n"]),
+        ("falcon-h1", "¿Qué tal? ¡Ñandú! café naïve", &["¿", "Qué", " tal", "?", " ", "¡", "Ñandú", "!", " café", " naïve"]),
+        ("falcon-h1", "日本語のテキスト、句読点。", &["日本語のテキスト", "、", "句読点", "。"]),
+        ("falcon-h1", "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ", "...", " ", "---"]),
+        ("falcon-h1", "a\n\n\nb \t\n c", &["a", "\n\n\n", "b", " \t\n", " c"]),
+        ("falcon-h1", "x'y 'tis 'Re 'vE", &["x", "'", "y", " ", "'", "tis", " ", "'", "Re", " ", "'", "v", "E"]),
+        ("falcon-h1", "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
+        ("falcon-h1", "   ", &["   "]),
+        ("falcon-h1", "trailing space ", &["trailing", " space", " "]),
+        ("falcon-h1", "été ́A ́́b 5́ !́", &["été", " ́", "A", " ́́b", " ", "5", "́", " ", "!", "́"]),
+        ("falcon-h1", "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、", "abc漢字", "1", "2", "3", "kana", " カナ", " ", " ", "5", " ", " x"]),
+        ("falcon-h1", "(hola) .config --flag ¡Eh! #1a \u{200B}\u{200B} x\u{200B}\u{200B}5\u{0001}", &["(", "hola", ")", " ", ".", "config", " ", "--", "flag", " ", "¡", "Eh", "!", " ", "#", "1", "a", " \u{200B}\u{200B}", " x", "\u{200B}\u{200B}", "5", "\u{0001}"]),
+        ("falcon-h1", "a  12345 b   \n 6\n\n7 …«sí»", &["a", " ", " ", "1", "2", "3", "4", "5", " b", "   \n", " ", "6", "\n\n", "7", " ", "…«", "sí", "»"]),
+        ("falcon-h1", "カ・カ゛", &["カ", "・", "カ", "゛"]),
+        ("falcon-h1", "123456 1234 ½123 12½ `x` $5 a=b", &["1", "2", "3", "4", "5", "6", " ", "1", "2", "3", "4", " ", "½", "1", "2", "3", " ", "1", "2", "½", " ", "`", "x", "`", " ", "$", "5", " a", "=", "b"]),
+        ("falcon-h1", "I'LLbe It'Sx don't HTTP're 'RE x's/y", &["I", "'", "LLbe", " It", "'", "Sx", " don", "'", "t", " HTTP", "'", "re", " ", "'", "RE", " x", "'", "s", "/", "y"]),
+        ("falcon-h1", "camelCase HTTPServer parseJSONFast ABC aB Ab", &["camel", "Case", " HTTPServer", " parse", "JSONFast", " ABC", " a", "B", " Ab"]),
+        ("falcon-h1", "AB日C 日AB ʰAB ABʰ ǅx", &["AB日", "C", " 日", "AB", " ʰ", "AB", " ABʰ", " ǅx"]),
+        ("falcon-h1", "été ́A ́́b ÁB", &["été", " ́", "A", " ́́b", " Á", "B"]),
+        ("falcon-h1", "https://a.b/c//d\n/e //\r\n/", &["https", "://", "a", ".", "b", "/", "c", "//", "d", "\n", "/", "e", " ", "//", "\r\n", "/"]),
+        ("gpt-4o", "Hello world's end, I'M here; they'LL see", &["Hello", " world's", " end", ",", " I'M", " here", ";", " they'LL", " see"]),
+        ("gpt-4o", "1234567 numbers 3.14159 and 2026-12-22", &["123", "456", "7", " numbers", " ", "3", ".", "141", "59", " and", " ", "202", "6", "-", "12", "-", "22"]),
+        ("gpt-4o", "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n", " ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        ("gpt-4o", "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\tand", "\r\n", "windows", "\r\n\r\n", "lines", " \n"]),
+        ("gpt-4o", "¿Qué tal? ¡Ñandú! café naïve", &["¿Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"]),
+        ("gpt-4o", "日本語のテキスト、句読点。", &["日本語のテキスト", "、句読点", "。"]),
+        ("gpt-4o", "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"]),
+        ("gpt-4o", "a\n\n\nb \t\n c", &["a", "\n\n\n", "b", " \t\n", " c"]),
+        ("gpt-4o", "x'y 'tis 'Re 'vE", &["x", "'y", " '", "tis", " '", "Re", " '", "v", "E"]),
+        ("gpt-4o", "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
+        ("gpt-4o", "   ", &["   "]),
+        ("gpt-4o", "trailing space ", &["trailing", " space", " "]),
+        ("gpt-4o", "été ́A ́́b 5́ !́", &["été", " ́", "A", " ́́b", " ", "5", "́", " !́"]),
+        ("gpt-4o", "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、abc漢字", "123", "kana", " カナ", " ", " ", "5", " ", " x"]),
+        ("gpt-4o", "(hola) .config --flag ¡Eh! #1a \u{200B}\u{200B} x\u{200B}\u{200B}5\u{0001}", &["(hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " \u{200B}\u{200B}", " x", "\u{200B}\u{200B}", "5", "\u{0001}"]),
+        ("gpt-4o", "a  12345 b   \n 6\n\n7 …«sí»", &["a", " ", " ", "123", "45", " b", "   \n", " ", "6", "\n\n", "7", " …«", "sí", "»"]),
+        ("gpt-4o", "カ・カ゛", &["カ", "・カ", "゛"]),
+        ("gpt-4o", "123456 1234 ½123 12½ `x` $5 a=b", &["123", "456", " ", "123", "4", " ", "½12", "3", " ", "12½", " `", "x", "`", " $", "5", " a", "=b"]),
+        ("gpt-4o", "I'LLbe It'Sx don't HTTP're 'RE x's/y", &["I'LL", "be", " It'S", "x", " don't", " HTTP're", " '", "RE", " x's", "/y"]),
+        ("gpt-4o", "camelCase HTTPServer parseJSONFast ABC aB Ab", &["camel", "Case", " HTTPServer", " parse", "JSONFast", " ABC", " a", "B", " Ab"]),
+        ("gpt-4o", "AB日C 日AB ʰAB ABʰ ǅx", &["AB日", "C", " 日", "AB", " ʰ", "AB", " ABʰ", " ǅx"]),
+        ("gpt-4o", "été ́A ́́b ÁB", &["été", " ́", "A", " ́́b", " Á", "B"]),
+        ("gpt-4o", "https://a.b/c//d\n/e //\r\n/", &["https", "://", "a", ".b", "/c", "//", "d", "\n", "/e", " //\r\n/"]),
+        ("bloom", "Hello world's end, I'M here; they'LL see", &["Hello", " world's", " end", ",", " I'M", " here;", " they'LL", " see"]),
+        ("bloom", "1234567 numbers 3.14159 and 2026-12-22", &["1234567", " numbers", " 3", ".", "14159", " and", " 2026-12-22"]),
+        ("bloom", "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        ("bloom", "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\t", "and", "\r\n", "windows", "\r\n\r\n", "lines", " \n"]),
+        ("bloom", "¿Qué tal? ¡Ñandú! café naïve", &["¿Qué", " tal", "?", " ¡Ñandú", "!", " café", " naïve"]),
+        ("bloom", "日本語のテキスト、句読点。", &["日本語のテキスト", "、", "句読点", "。"]),
+        ("bloom", "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!! ...", " ---"]),
+        ("bloom", "a\n\n\nb \t\n c", &["a", "\n\n\n", "b", " \t\n", " c"]),
+        ("bloom", "x'y 'tis 'Re 'vE", &["x'y", " 'tis", " 'Re", " 'vE"]),
+        ("bloom", "Ⅻ ½ ٣ numbers", &["Ⅻ", " ½", " ٣", " numbers"]),
+        ("bloom", "   ", &["   "]),
+        ("bloom", "trailing space ", &["trailing", " space", " "]),
+        ("bloom", "été ́A ́́b 5́ !́", &["été", " ́A", " ́́b", " 5́", " !", "́"]),
+        ("bloom", "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、", "abc漢字123kana", " カナ", " ", " 5", " ", " x"]),
+        ("bloom", "(hola) .config --flag ¡Eh! #1a \u{200B}\u{200B} x\u{200B}\u{200B}5\u{0001}", &["(", "hola", ") .", "config", " --flag", " ¡Eh", "!", " #1a", " \u{200B}\u{200B}", " x\u{200B}\u{200B}5\u{0001}"]),
+        ("bloom", "a  12345 b   \n 6\n\n7 …«sí»", &["a", " ", " 12345", " b", "   \n", " 6", "\n\n", "7", " …", "«sí»"]),
+        ("bloom", "カ・カ゛", &["カ・カ゛"]),
     ];
 
     #[test]
