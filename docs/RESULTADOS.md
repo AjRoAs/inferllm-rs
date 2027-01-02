@@ -675,7 +675,7 @@ Contra llama.cpp en la misma CPU, de 4 núcleos, con las cachés en `f32`:
 - **Modelos pequeños** contra transformers en `f64` (`small-lfm2`, `small-lfm2moe`), en CPU y Vulkan por software, y el GGUF de `convert` contra llama.cpp: 1,6e-5 como mucho en logits que llegan a 35.
 - **LFM2.5-350M `F16`, entero:** los 10 primeros tokens de 5 textos, a 1,2e-5 de llama.cpp en el logaritmo de la probabilidad. Su directorio y el de LFM2-350M dan lo mismo que sus GGUF, a 1e-5.
 - **LFM2-8B-A1B `F16`, sus 5 primeras capas** (3 con expertos): 3,8e-6 con llama.cpp.
-- **Cuantizados `Q4_K_M`:** llama.cpp redondea también las entradas de cada producto y aquí no, así que no son iguales. En LFM2.5-1.2B la diferencia llega a 0,78 en tokens improbables; en LFM2-8B-A1B, a 1,7, y en uno de los 5 textos cambia el primer token.
+- **Cuantizados `Q4_K_M`:** los dos redondean también las entradas de cada producto, y un redondeo distinto basta para separarlos; no se ha buscado otra causa. En LFM2.5-1.2B la diferencia llega a 0,78 en tokens improbables; en LFM2-8B-A1B, a 1,7, y en uno de los 5 textos cambia el primer token.
 
 | Perplejidad, 4 fragmentos de 1024 tokens | Aquí | llama.cpp |
 |---|---|---|
@@ -683,10 +683,12 @@ Contra llama.cpp en la misma CPU, de 4 núcleos, con las cachés en `f32`:
 | LFM2.5-1.2B-Instruct `Q4_K_M` | 17,420 | 17,419 |
 | LFM2-8B-A1B `Q4_K_M` | 20,37 | 20,74 |
 
-| Tokens/s en CPU, 4 hilos (dos veces) | Prompt, aquí | Prompt, llama.cpp | Generar, aquí | Generar, llama.cpp |
+| Tokens/s en CPU, 4 hilos de un Xeon a 2,1 GHz con AMX (dos veces) | Prompt, aquí | Prompt, llama.cpp | Generar, aquí | Generar, llama.cpp |
 |---|---|---|---|---|
-| LFM2.5-1.2B-Instruct `Q4_K_M` | 379 y 384 | 244 y 226 | 30,8 y 29,8 | 31,0 y 30,9 |
-| LFM2-8B-A1B `Q4_K_M` | 200 y 196 | 116 y 114 | 22,3 y 22,4 | 25,5 y 24,2 |
+| LFM2.5-1.2B-Instruct `Q4_K_M` | 359 y 362 | 220 y 219 | 48,2 y 49,1 | 30,4 y 28,0 |
+| LFM2-8B-A1B `Q4_K_M` | 179 y 187 | 108 y 104 | 34,5 y 34,2 | 23,5 y 24,4 |
+
+**Generar iba a 31 y 24,6** hasta el 2-1-2027: los pesos cuantizados llegaban tarde de la memoria. Ahora forja los pide 2 KiB antes, también en los procesadores con VBMI y GFNI. El texto no cambia. Vale para cualquier modelo cuantizado que no quepa en la caché: LFM2-350M en `Q8_0` pasa de 64 a 85.
 
 - **Adaptador:** LFM2.5-1.2B-Instruct-smoltalk-LoRA, que cambia también las matrices de las convoluciones, da lo mismo que PEFT, a 1e-5.
 - **Tokenizador:** igual que el de Hugging Face en LFM2-350M, LFM2-8B-A1B, LFM2.5-350M, LFM2.5-1.2B y LFM2.5-2.6B.
