@@ -130,7 +130,7 @@ python scripts/quant_loss.py target/release/inferllm-rs F32.gguf --device cuda:0
 
 `compare_llama.py` genera con greedy en los dos, prompt a prompt (`scripts/prompts.py`), y compara el texto y la tokenización del prompt. Si difieren, `inferllm-rs margin` dice en qué token y con qué diferencia de logits. `logprob_agreement.py` mide la diferencia de log-probabilidades de los 10 tokens más probables en cada posición contra uno o varios `llama-server`, y entre ellos como referencia.
 
-`compare_formats.py` compara dos archivos del mismo modelo, y `compare_transformers.py`, un directorio de Hugging Face con transformers.
+`compare_anyjev.py` compara `decide` con AnyJev. `compare_formats.py` compara dos archivos del mismo modelo, y `compare_transformers.py`, un directorio de Hugging Face con transformers.
 
 Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 
@@ -163,7 +163,7 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 - **Embeddings:** no se abren los GGUF publicados de los rerankers v1 de Jina: no traen todas sus matrices (usa su directorio). EmbeddingGemma, solo probado desde GGUF. Los GGUF de Nomic Embed v2 (los publicados) no traen el sesgo de sus expertos y dan [otros vectores](docs/ARQUITECTURAS.md#nomic-v2) que su directorio. Los modelos publicados solo se han probado en CPU.
 - **De la API de llama.cpp faltan** guardar slots y cambiar `/props`: responden 501 o 405. Son un error si se activan: `adaptive_target` y los disparadores de `grammar_lazy` que son expresiones regulares. Un texto que corta las repeticiones de DRY y empieza por un carácter de varios tokens corta también ahí; en llama.cpp no. Se ignoran `cache_prompt`, `id_slot`, `n_keep`, `n_cache_reuse`, `return_progress` y `sse_ping_interval`; `id_slot` es siempre -1 en las respuestas, y `/slots` no da los parámetros de cada texto. La misma semilla no da el mismo texto que en llama.cpp: el generador es otro.
 - **De la línea de comandos de llama.cpp faltan** el modo interactivo de `completion` y las opciones de lo que falta en la API. Son un error, también en sus variables `LLAMA_ARG_*`.
-- **Decisiones (`decide`):** hechas con modelos normales, con el método sin entrenar de [AnyJev](https://github.com/nokia-applied-research/AnyJev). No se han comparado con él ni probado con un modelo publicado: solo con uno pequeño de pesos al azar. Las probabilidades no están calibradas. Los modelos hechos solo para decidir (Lev, OpenJev, LFM2-D1...) no se abren, y el servidor no tiene `/v1/systemone`.
+- **Decisiones (`decide`):** hechas con modelos normales, con el método sin entrenar de [AnyJev](https://github.com/nokia-applied-research/AnyJev). Dan [sus mismas probabilidades](docs/RESULTADOS.md#decisiones), comprobado solo con Qwen3-0.6B en CPU. Ese modelo decide mal: la calidad es la del modelo, y las probabilidades no están calibradas. Falta su corrección con las respuestas a otros estados. Los modelos hechos solo para decidir (Lev, OpenJev, LFM2-D1...) no se abren, y el servidor no tiene `/v1/systemone`.
 - **El gestor de modelos y `-hf`** no comprueban el hash de lo que descargan. Los repositorios que piden permiso necesitan `HF_TOKEN`. La página no guarda las conversaciones.
 - **El servidor** rechaza con un error lo que cambiaría la respuesta y no hace: imágenes y sonido. Los campos que no conoce los ignora sin avisar. No cifra (sin HTTPS) y solo compara una clave.
 - Un cliente que cierra su mitad de escritura de la conexión cuenta como uno que se va, y su texto se cancela.

@@ -879,6 +879,26 @@ Antes de los kernels propios, en CUDA la proporción era 0,34 al leer y 0,42 al 
 - **BF16** carga en esa GPU, pero casi sin sitio para textos: con 100 tokens responde, y con 500 el servidor da un 500 `out of memory` tras 30 a 50 s y sigue en pie. Usa `--quant q8_0`.
 - **Sin medir:** `q4_k` con estos kernels, HIP, y llama.cpp con 1 o 2 vueltas.
 
+## Decisiones
+
+`decide` contra [AnyJev](https://github.com/nokia-applied-research/AnyJev) 0.3.0 (L0, sin su corrección con otros estados), con Qwen3-0.6B desde su directorio, los dos en `f32` y en CPU: 7 estados por 7 preguntas (enero de 2027, torch 2.16.0 y transformers 5.27.1).
+
+| Pregunta | Mayor diferencia de una probabilidad |
+|---|---|
+| `choice`, 2 opciones | 1,6e-5 |
+| `choice`, 4 opciones, dos con descripción | 2,1e-6 |
+| `choice`, 26 opciones | 9,1e-7 |
+| `noul` | 8,8e-7 |
+| `noul` con `criteria` | 6,6e-6 |
+| `score`, 4 niveles | 1,0e-5 |
+| `score`, 10 niveles (con letras) | 6,7e-6 |
+
+Las 49 respuestas son las mismas. **Que coincidan no las hace buenas:** para «My order is three weeks late and nobody answers my emails. This is unacceptable!», los dos dicen que el cliente está enfadado con probabilidad 0,03, y el equipo es siempre `other`. Con 0,6B no da para más; con modelos mayores no se ha medido.
+
+```sh
+python scripts/compare_anyjev.py target/release/inferllm-rs Qwen3-0.6B/     # con torch, transformers y anyjev
+```
+
 ## Cómo repetirlo
 
 ```sh
