@@ -11,7 +11,7 @@ use inferllm_rs::{Lora, Passage, Pooling, Sampler, Source, gguf_names};
 use std::path::PathBuf;
 
 /// One of each architecture at least, and Dory 2.0 apart.
-const MODELS: [&str; 58] = [
+const MODELS: [&str; 59] = [
     "small-llama",
     "small-mixtral",
     "small-mistral3",
@@ -40,6 +40,7 @@ const MODELS: [&str; 58] = [
     "small-jamba",
     "small-lfm2",
     "small-lfm2moe",
+    "small-lfm3",
     "small-smollm3",
     "small-ernie4_5",
     "small-seed_oss",
@@ -329,7 +330,7 @@ fn logits_are_those_of_transformers() {
         // Back to an earlier position, or to the start if the model cannot go there.
         let mut fork = session.clone();
         let kept = fork.truncate(17);
-        let states = ["small-qwen35", "small-qwen3next", "small-mamba", "small-rwkv7", "small-granitehybrid", "small-falcon-h1", "small-jamba", "small-lfm2"];
+        let states = ["small-qwen35", "small-qwen3next", "small-mamba", "small-rwkv7", "small-granitehybrid", "small-falcon-h1", "small-jamba", "small-lfm"];
         let linear = states.iter().any(|start| name.starts_with(start));
         assert_eq!(kept, if linear { 0 } else { 17 });
         assert_eq!(fork.len(), kept);

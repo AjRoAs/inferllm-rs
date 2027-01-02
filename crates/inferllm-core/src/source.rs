@@ -348,7 +348,7 @@ fn halves(t: &Tensor, axis: usize) -> [Tensor; 2] {
 /// Whether llama.cpp only works with a tensor in F32, as it does with all the vectors: the same that its converter keeps so.
 fn only_f32(name: &str) -> bool {
     let Some(module) = name.strip_suffix(".weight") else { return true };
-    let whole = ["_norm", ".ffn_gate_inp", ".ffn_gate_inp_shexp", ".ssm_conv1d"];
+    let whole = ["_norm", ".ffn_gate_inp", ".ffn_gate_inp_shexp", ".ssm_conv1d", ".shortconv.conv"];
     whole.iter().any(|end| module.ends_with(end)) || matches!(module, "position_embd" | "token_types")
 }
 
@@ -923,7 +923,7 @@ mod tests {
 
     #[test]
     fn what_llama_cpp_has_in_f32() {
-        assert!(["blk.1.ssm_a", "blk.1.ssm_conv1d.weight", "blk.0.ffn_gate_inp.weight", "blk.0.attn_q.bias"].into_iter().all(only_f32));
+        assert!(["blk.1.ssm_a", "blk.1.ssm_conv1d.weight", "blk.0.shortconv.conv.weight", "blk.0.ffn_gate_inp.weight", "blk.0.attn_q.bias"].into_iter().all(only_f32));
         assert!(!["blk.1.ssm_in.weight", "blk.0.ffn_gate_exps.weight", "token_embd.weight"].into_iter().any(only_f32));
     }
 

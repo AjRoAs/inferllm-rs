@@ -402,6 +402,7 @@ impl Looped {
                     k_norm: None,
                     out: linear("attn_output")?,
                     sinks: None,
+                    gate: None,
                     gated: false,
                 })),
             };

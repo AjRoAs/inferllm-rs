@@ -39,6 +39,7 @@ mod jina_bert_v3;
 mod hunyuan_dense;
 mod lfm2;
 mod lfm2moe;
+mod lfm3;
 mod llama;
 mod mamba;
 mod mamba2;
@@ -81,7 +82,7 @@ use forja::io::gguf::Value;
 use forja::{DType, Error, Result, Tensor};
 use serde_json::Value as Json;
 
-static ALL: [&Arch; 63] = [
+static ALL: [&Arch; 64] = [
     &llama::ARCH,
     &mistral3::ARCH,
     &qwen2::ARCH,
@@ -104,6 +105,7 @@ static ALL: [&Arch; 63] = [
     &jamba::ARCH,
     &lfm2::ARCH,
     &lfm2moe::ARCH,
+    &lfm3::ARCH,
     &dory2::ARCH,
     &granite::ARCH,
     &smollm3::ARCH,

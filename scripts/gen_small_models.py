@@ -156,6 +156,10 @@ MODELS = {
         **usual(**FALCON_H1), "mamba_rms_norm": True, "tie_word_embeddings": True, "key_multiplier": 1.0})),
     # Layers 1 and 3 have experts, and layer 2 attention.
     "lfm2": (t.Lfm2ForCausalLM, lambda: t.Lfm2Config(**LFM2, intermediate_size=90, block_multiple_of=8)),
+    # Each kind of attention, and a window shorter than the text.
+    "lfm3": (t.Lfm3ForCausalLM, lambda: t.Lfm3Config(**{k: v for k, v in LFM2.items() if k != "rope_parameters"} | dict(
+        intermediate_size=64, head_dim=16, conv_L_cache=7, sliding_window=8, pad_token_id=0,
+        layer_types=["conv", "sliding_attention", "conv", "full_attention"]))),
     # As in the published files, each expert apart, and the first layer without them.
     "lfm2moe": (t.Lfm2MoeForCausalLM, lambda: t.Lfm2MoeConfig(**LFM2, intermediate_size=64, moe_intermediate_size=32, num_dense_layers=1,
         num_experts=6, num_experts_per_tok=3)),
@@ -444,7 +448,7 @@ ENCODERS = {
     "qwen3-score": (t.Qwen3ForSequenceClassification, lambda: t.Qwen3Config(**encoder(num_key_value_heads=2, head_dim=16))),
 }
 # Those whose text is a part of a model that also reads images, with the parts that a text does not use.
-OUTER = {"lfm2": "lfm2_vl", "qwen35": "qwen3_5", "qwen35-heads": "qwen3_5", "qwen35moe": "qwen3_5_moe", "gemma3": "gemma3", "mistral3": "mistral3", "gemma4": "gemma4", "gemma4-moe": "gemma4"}
+OUTER = {"lfm2": "lfm2_vl", "lfm3": "lfm3_vl", "qwen35": "qwen3_5", "qwen35-heads": "qwen3_5", "qwen35moe": "qwen3_5_moe", "gemma3": "gemma3", "mistral3": "mistral3", "gemma4": "gemma4", "gemma4-moe": "gemma4"}
 # Those whose published files have each expert apart.
 EACH = ["qwen2moe", "qwen3moe", "jamba", "deepseek2", "deepseek3", "glm4moe", "dots1", "olmoe", "ernie4_5-moe", "cohere2moe",
         "cohere2moe-sigmoid", "lfm2moe"]

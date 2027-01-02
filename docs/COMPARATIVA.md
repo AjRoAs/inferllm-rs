@@ -31,7 +31,7 @@ A 1 de enero de 2027. La columna de llama.cpp sale de leer sus fuentes (las de l
 | Otras densas | 🟡 SmolLM 3, Seed-OSS, Arcee, Hunyuan (Hy-MT2) | InternLM 2, Baichuan, Bloom, MPT, Orion... |
 | Otros expertos | 🟡 dots.llm1 | MiniMax, Kimi, Grok, DBRX, Hunyuan MoE... |
 | Recurrentes | ✅ Mamba, Mamba 2, RWKV 7 | RWKV 6, Kimi Linear |
-| Híbridas | ✅ Falcon-H1, Jamba, LFM2 y LFM2.5 (350M, 1.2B y 8B-A1B) | LFM3, Plamo 2, Zaya |
+| Híbridas | ✅ Falcon-H1, Jamba, LFM2 y LFM2.5 (350M, 1.2B y 8B-A1B), LFM3 (1.7B) | Plamo 2, Zaya |
 | Encoders y embeddings | ✅ BERT, RoBERTa, XLM-R, ModernBERT, NeoBERT, Nomic Embed v1.5 y v2, EuroBERT, Jina v2 y v3, Sentence-T5, EmbeddingGemma, Qwen3-Embedding | |
 | Lee un texto y escribe otro | ✅ T5 (FLAN-T5) | mT5 y MADLAD, sin probar |
 | Difusión de texto | ✅ Dream, LLaDA, LLaDA-MoE, RND1, también en el servidor; en llama.cpp, solo un programa de ejemplo | Ver cada paso en pantalla (`--diffusion-visual`) |

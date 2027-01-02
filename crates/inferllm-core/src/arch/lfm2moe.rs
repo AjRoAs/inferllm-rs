@@ -20,7 +20,7 @@ pub(super) const ARCH: Arch = Arch {
         (lfm2::ARCH.defaults)(config);
     },
     extra: |s| {
-        let mut all = lfm2::convolutions(s)?;
+        let mut all = lfm2::convolutions(s, &["full_attention"])?;
         all.extend([
             ("feed_forward_length", Value::U32(s.need("intermediate_size")?)),
             ("leading_dense_block_count", Value::U32(s.need("num_dense_layers")?)),

@@ -4,6 +4,7 @@ use super::{Arch, COMMON, RMS_EPS, whole};
 use crate::mamba::{Recurrent, RecurrentKind, ShortConvShape};
 use crate::model::Config;
 use crate::source::config::{Pairs, Settings, fill, int, refuse};
+use forja::io::Remap;
 use forja::io::gguf::Value;
 use forja::{Error, Result};
 use serde_json::{Value as Json, json};
@@ -37,7 +38,7 @@ pub(super) const ARCH: Arch = Arch {
     norm_eps: ("norm_eps", RMS_EPS),
     windows: |_, _| Ok(None),
     extra: |s| {
-        let mut all = convolutions(s)?;
+        let mut all = convolutions(s, &["full_attention"])?;
         all.push(("feed_forward_length", Value::U32(feed_forward(s.config)?)));
         Ok(all)
     },
@@ -58,18 +59,20 @@ pub(super) const ARCH: Arch = Arch {
         ],
     ],
     outside: &[("model.embed_tokens", "token_embd"), ("model.embedding_norm", "token_embd_norm"), ("lm_head", "output")],
-    remap: |remap, _| {
-        // Without its axis of 1.
-        remap.map("\\.shortconv\\.conv\\.weight$", |t| {
-            let shape = [t.shape()[0], t.len() / t.shape()[0].max(1)];
-            whole(t).reshape(&shape)
-        })
-    },
+    remap: two_axes,
     ..Arch::USUAL
 };
 
-/// Which layers have a convolution, and how many tokens it sees.
-pub(super) fn convolutions(s: &Settings) -> Result<Pairs> {
+/// The convolutions without their axis of 1.
+pub(super) fn two_axes(remap: Remap, _: &Json) -> Result<Remap> {
+    remap.map("\\.shortconv\\.conv\\.weight$", |t| {
+        let shape = [t.shape()[0], t.len() / t.shape()[0].max(1)];
+        whole(t).reshape(&shape)
+    })
+}
+
+/// Which layers have a convolution, and how many tokens it sees. `known` are the kinds of attention that there may be.
+pub(super) fn convolutions(s: &Settings, known: &[&str]) -> Result<Pairs> {
     let c = s.config;
     if c["architectures"][0].as_str().is_some_and(|name| name.contains("Bidirectional")) {
         return refuse("attention to the tokens after");
@@ -79,10 +82,10 @@ pub(super) fn convolutions(s: &Settings) -> Result<Pairs> {
     }
     let attention: Vec<bool> = match (c["layer_types"].as_array(), c["full_attn_idxs"].as_array()) {
         (Some(kinds), _) => {
-            if let Some(other) = kinds.iter().find(|&kind| kind != "conv" && kind != "full_attention") {
+            if let Some(other) = kinds.iter().find(|&kind| kind != "conv" && !known.iter().any(|k| kind == k)) {
                 return refuse(&format!("layers of type {other}"));
             }
-            kinds.iter().map(|kind| kind == "full_attention").collect()
+            kinds.iter().map(|kind| kind != "conv").collect()
         }
         (None, Some(some)) => (0..s.layers).map(|i| some.iter().any(|n| *n == i)).collect(),
         (None, None) => vec![true; s.layers as usize],

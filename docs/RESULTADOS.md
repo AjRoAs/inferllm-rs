@@ -695,6 +695,27 @@ Contra llama.cpp en la misma CPU, de 4 núcleos, con las cachés en `f32`:
 - **Herramientas:** LFM2.5-1.2B-Instruct y LFM2-8B-A1B llaman a una en el servidor y se lee. Las llamadas de turnos anteriores se escriben como con la plantilla nueva de Liquid AI en Jinja2, también con la del GGUF de 1.2B, que las olvida.
 - **Sin probar:** una GPU real, y 24B-A2B, 2.6B y 230M enteros.
 
+### LFM3 (`lfm3`)
+
+2-1-2027, LFM3-1.7B en CPU.
+
+- **`F16` contra llama.cpp:** los 10 primeros tokens de 5 textos cortos y de uno cortado en 17 sitios, de 100 a 1000 tokens (la ventana es de 256), a 4,2e-5 como mucho en el logaritmo de la probabilidad.
+- **Su directorio** da lo mismo que su GGUF, el que escribe `convert` y, a 4e-5, transformers.
+- **`BF16`:** llama.cpp se separa hasta 0,09, porque redondea también las entradas de cada producto. Aquí se calcula en `f32`.
+- **Modelo pequeño** contra transformers en `f64` (`small-lfm3`), en CPU y Vulkan por software.
+- **Velocidad,** en la misma máquina que LFM2. Con 4 secuencias a la vez, genera 71 en total:
+
+| `Q4_K_M` | Aquí | llama.cpp |
+|---|---|---|
+| Prompt, tokens/s (dos veces) | 258 y 257 | 154 y 146 |
+| Generar, tokens/s (dos veces) | 28,5 y 28,4 | 19,6 y 19,8 |
+| Perplejidad `F16`, 4 fragmentos de 1024 | 17,020 | 17,020 |
+| Perplejidad `Q4_K_M` | 19,31 | 19,23 |
+
+- **Tokenizador:** LFM3, LFM2.5-2.6B, LFM2.5-8B-A1B y LFM2.5-VL-3B toman entera una palabra que está en el vocabulario, y los demás LFM2 no. Sus GGUF dicen `lfm2` en los dos casos, así que aquí se distinguen por el tamaño del vocabulario. Hasta ese día los GGUF de los primeros partían mal algunas palabras, como `|---|---|`.
+- **Servidor:** piensa, responde, llama a una herramienta y usa el resultado. Una conversación con herramientas se escribe como con su plantilla en Jinja2.
+- **Sin probar:** una GPU real, un adaptador, y los de imagen, audio y Omni publicados.
+
 ### Qwen3-Next (`qwen3next`)
 
 - **Qwen3-Next-80B-A3B-Instruct `Q2_K`, sus 5 primeras capas,** contra llama.cpp en CPU: el mismo primer token en 4 de 5 textos. En el otro, los dos primeros están a 0,05 y a 0,16 entre sí, y cambian de orden. La diferencia máxima en el logaritmo de la probabilidad de los 10 primeros es de 0,20, con una desviación de los logits de 1,2 a 1,5. Perplejidad, 511 tokens: 15 853 contra 15 909; así cortado no predice texto.

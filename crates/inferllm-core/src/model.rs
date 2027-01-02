@@ -283,6 +283,8 @@ pub struct Config {
     pub latent: Option<LatentShape>,
     /// Each head can also attend to nothing, with a score of its own (gpt-oss).
     pub sinks: bool,
+    /// What each head gives is multiplied by a number from 0 to 1 that depends on the state (LFM3).
+    pub head_gates: bool,
     /// The layers of Dory 2.0, some of which run several times.
     pub looped: Option<LoopShape>,
     pub context: usize,
@@ -426,6 +428,7 @@ impl Config {
             moe: None,
             latent: None,
             sinks: false,
+            head_gates: false,
             looped: None,
             context,
             axes: None,
@@ -839,6 +842,8 @@ pub(crate) struct Attention {
     pub head_dim: usize,
     /// See [`Config::sinks`].
     pub sinks: Option<Tensor>,
+    /// See [`Config::head_gates`].
+    pub gate: Option<Linear>,
     pub gated: bool,
     /// See [`Config::unrotated`].
     pub rotates: bool,
@@ -1388,6 +1393,7 @@ impl Layer {
                     kv_heads: each_kv,
                     head_dim,
                     sinks: c.sinks.then(|| w.tensor(&p("attn_sinks.weight"))).transpose()?.map(|t| t.to_dtype(DType::F32)),
+                    gate: c.head_gates.then(|| linear("attn_gate")).transpose()?,
                     gated: c.delta.is_some(),
                     rotates: !c.unrotated[like],
                 })
@@ -1510,7 +1516,7 @@ impl Layer {
     }
     pub fn linears(&self) -> Vec<&Linear> {
         let mut all = match &self.mixer {
-            Mixer::Attention(a) => [Some(&a.q), a.k.as_ref(), a.v.as_ref(), Some(&a.out)].into_iter().flatten().collect(),
+            Mixer::Attention(a) => [Some(&a.q), a.k.as_ref(), a.v.as_ref(), a.gate.as_ref(), Some(&a.out)].into_iter().flatten().collect(),
             Mixer::Delta(d) => [Some(&d.qkv), d.gate.as_ref(), Some(&d.beta), d.alpha.as_ref(), Some(&d.out)].into_iter().flatten().collect(),
             Mixer::Recurrent(m) => m.linears(),
             Mixer::Latent(l) => l.linears(),
@@ -1537,7 +1543,7 @@ impl Layer {
     }
     pub fn linears_mut(&mut self) -> Vec<&mut Linear> {
         let mut all = match &mut self.mixer {
-            Mixer::Attention(a) => [Some(&mut a.q), a.k.as_mut(), a.v.as_mut(), Some(&mut a.out)].into_iter().flatten().collect(),
+            Mixer::Attention(a) => [Some(&mut a.q), a.k.as_mut(), a.v.as_mut(), a.gate.as_mut(), Some(&mut a.out)].into_iter().flatten().collect(),
             Mixer::Delta(d) => {
                 [Some(&mut d.qkv), d.gate.as_mut(), Some(&mut d.beta), d.alpha.as_mut(), Some(&mut d.out)].into_iter().flatten().collect()
             }
@@ -2167,7 +2173,13 @@ impl Config {
         let a = match (&layer.mixer, &self.delta) {
             (Mixer::Attention(a), _) => {
                 let seen = self.heads(a, layer.window, &h, places, shares);
-                (!wanted.is_empty()).then(|| a.out.forward(&pick(&seen)))
+                (!wanted.is_empty()).then(|| {
+                    let seen = pick(&seen);
+                    let Some(gate) = &a.gate else { return a.out.forward(&seen) };
+                    let each = seen.reshape(&[wanted.len(), self.heads, a.head_dim]);
+                    let gate = gate.forward(&pick(&h)).sigmoid().unsqueeze(-1);
+                    a.out.forward(&(&each * &gate).reshape(seen.shape()))
+                })
             }
             (Mixer::Latent(l), _) => {
                 let seen = l.heads(self, &h, &places.global, shares);

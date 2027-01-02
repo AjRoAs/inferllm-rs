@@ -201,10 +201,12 @@ fn like_llama3(pre: &str) -> bool {
 }
 
 /// The second of those alone, for files that do not say: the `ignore_merges` of `tokenizer.json`.
-fn whole_words(pre: &str) -> bool {
+fn whole_words(pre: &str, tokens: usize) -> bool {
     match pre {
         // llama.cpp does it, and the original does not.
-        "lfm2" | "falcon-h1" => false,
+        "falcon-h1" => false,
+        // Nor that of LFM2, with 65536 tokens. That of LFM2.5-2.6B, LFM2.5-8B-A1B and LFM3, with 128000, does.
+        "lfm2" => tokens > 1 << 16,
         "glm4" | "glm5" | "hunyuan" | "grok-2" | "domyn-edge" | "kanana2" | "talkie" | "inkling2"
         | "granite-embed-multi-97m" => true,
         other => like_llama3(other),
@@ -506,7 +508,7 @@ impl Tokenizer {
                         None => form_of(pre),
                     },
                     space: flag("tokenizer.ggml.add_prefix_space").unwrap_or(pre == "minerva-7b"),
-                    whole: flag("tokenizer.ggml.ignore_merges").unwrap_or(whole_words(pre)),
+                    whole: flag("tokenizer.ggml.ignore_merges").unwrap_or(whole_words(pre, tokens.len())),
                     char_byte: pairs.map(|(b, &c)| (c, b as u8)).collect(),
                     byte_char: Box::new(chars.map(|c| known(c).then_some(c))),
                 };
@@ -1811,6 +1813,11 @@ mod tests {
         ("bloom", "a  12345 b   \n 6\n\n7 …«sí»", &["a", " ", " 12345", " b", "   \n", " 6", "\n\n", "7", " …", "«sí»"]),
         ("bloom", "カ・カ゛", &["カ・カ゛"]),
     ];
+
+    #[test]
+    fn the_two_vocabularies_of_lfm2_take_whole_words_or_not() {
+        assert_eq!([65536, 128000].map(|tokens| whole_words("lfm2", tokens)), [false, true]);
+    }
 
     #[test]
     fn pre_tokenizer_splits_as_the_regex() {

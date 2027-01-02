@@ -30,7 +30,7 @@ Igual se leyeron, sin ejecutarlos, los que dicen ser más rápidos: [RustingStra
 | 4b | Velocidad: lanzar el paso de una vez y repartir los prompts | — | Mismos logits, y medido contra lo de hoy en Windows |
 | 5 | LoRA | 1 | Mismos logits que PEFT y llama.cpp |
 | 6 | Hecha en parte: embeddings, rerank y clasificación en varias clases, con `bert`, `neo-bert`, `nomic-bert`, `nomic-bert-moe`, `modern-bert`, `eurobert`, `jina-bert-v2`, `jina-bert-v3`, `t5encoder`, `t5` y `gemma-embedding`, y difusión de texto con `dream`, `llada`, `llada-moe` y `rnd1`. Falta `llama-embed` | 1, 2 | Mismos vectores que transformers |
-| 7 | Empezada: `gemma4`, `qwen35moe`, `qwen3next`, `deepseek2` con MLA, `mamba2`, `rwkv7`, `granitehybrid`, `falcon-h1`, `jamba`, `lfm2` y `lfm2moe`. Oleadas 5, 6 y 7: MLA, recurrentes, por capa y en bucle | 3 | Como la 3 |
+| 7 | Empezada: `gemma4`, `qwen35moe`, `qwen3next`, `deepseek2` con MLA, `mamba2`, `rwkv7`, `granitehybrid`, `falcon-h1`, `jamba`, `lfm2`, `lfm2moe` y `lfm3`. Oleadas 5, 6 y 7: MLA, recurrentes, por capa y en bucle | 3 | Como la 3 |
 | 8 | Decodificación especulativa completa | 3, 4 | Con temperatura 0, el mismo texto que sin ella, también con prompts de más de 512 tokens |
 | 9 | Imagen, audio y vídeo | 1, 4 | Mismos embeddings que la referencia, y el mismo texto greedy |
 | 10 | Memoria y varios dispositivos | 3 | Mismo texto que en uno solo, y medido |
@@ -91,7 +91,7 @@ Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se
   - **`jina-v1-en`** pide pasar a minúsculas y cortar por palabras. llama.cpp no lo hace.
 - **Tipos de vocabulario:** hechos el BPE sobre caracteres de Gemma 4, WordPiece (BERT), Unigram (T5), BPE por palabras (`whitespace`, de Jina v2 en chino) y RWKV. Faltan PLaMo 2 y 3. Con BERT se sigue a `tokenizers`, no a llama.cpp, que quita también las vocales del hindi o del coreano. Con Unigram, a SentencePiece y llama.cpp: `tokenizers` da otros tokens con U+0085 y con algunas letras hechas de varios caracteres. Los caracteres de las últimas versiones de Unicode pueden cortarse distinto que en `tokenizers`, que tiene tablas viejas.
 - **Plantillas:** hecho, con `call` y los bucles recursivos. `include`, `import` y la herencia nombran otro archivo, y un modelo trae una sola plantilla: son un error.
-- **Llamadas a herramientas y razonamiento por familia** (`src/server/formats.rs`): hechas Qwen3-Coder y Qwen3.5, GLM 4.6 y 4.7, DeepSeek R1, V3.1 y V3.2, Kimi K2, MiniMax M2, Mistral Small 3.2, Ministral 3, Gemma 4, LLaMA 3, gpt-oss, Cohere (North Mini Code y Command R7B) y LFM2, contra sus plantillas oficiales. llama.cpp lee algunas más.
+- **Llamadas a herramientas y razonamiento por familia** (`src/server/formats.rs`): hechas Qwen3-Coder, Qwen3.5 y LFM3, GLM 4.6 y 4.7, DeepSeek R1, V3.1 y V3.2, Kimi K2, MiniMax M2, Mistral Small 3.2, Ministral 3, Gemma 4, LLaMA 3, gpt-oss, Cohere (North Mini Code y Command R7B) y LFM2, contra sus plantillas oficiales. llama.cpp lee algunas más.
 
 ## Fase 4: servidor
 

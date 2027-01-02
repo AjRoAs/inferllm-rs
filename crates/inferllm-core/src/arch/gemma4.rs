@@ -45,14 +45,7 @@ pub(super) const ARCH: Arch = Arch {
     local_rope: true,
     partial_rope: true,
     kv_heads_by_layer: true,
-    rope_base: |s| {
-        // The part that rotates goes in the factors.
-        match (rope_kind(s.rope), s.rope["factor"].as_f64().unwrap_or(1.0)) {
-            (Some("proportional"), 1.0) => Ok(Some(s.theta())),
-            (None | Some("default"), _) if s.rope["partial_rotary_factor"].as_f64().unwrap_or(1.0) == 1.0 => Ok(None),
-            _ => refuse(&format!("rope {}", s.rope)),
-        }
-    },
+    rope_base: part_base,
     windows: |c, layers| {
         let each = config::window_in_groups(c, layers, 6, false)?;
         let windows = |k: &Json| k.as_array().into_iter().flatten().map(|k| k == "sliding_attention").collect();
@@ -93,6 +86,34 @@ pub(super) const ARCH: Arch = Arch {
     first: |remap| remap.exclude("^(model\\.)?(audio_tower|embed_vision|embed_audio|vision_embedder|audio_embedder)\\."),
     ..Arch::USUAL
 };
+
+/// The base of the layers without a window: the part of each head that rotates goes in the factors of [`parts`].
+pub(super) fn part_base(s: &Settings) -> Result<Option<f64>> {
+    match (rope_kind(s.rope), s.rope["factor"].as_f64().unwrap_or(1.0)) {
+        (Some("proportional"), 1.0) => Ok(Some(s.theta())),
+        (None | Some("default"), _) if s.rope["partial_rotary_factor"].as_f64().unwrap_or(1.0) == 1.0 => Ok(None),
+        _ => refuse(&format!("rope {}", s.rope)),
+    }
+}
+
+/// The positions of both kinds of layers, where those without a window have heads of `head` values.
+pub(super) fn parts(s: &Settings, head: u32) -> Result<config::Pairs> {
+    let local_part = s.local["partial_rotary_factor"].as_f64().unwrap_or(1.0);
+    if !matches!(rope_kind(s.local), None | Some("default")) || local_part != 1.0 {
+        return refuse(&format!("rope {}", s.local));
+    }
+    let mut out = vec![
+        ("rope.dimension_count", Value::U32(head)),
+        ("rope.freq_base_swa", Value::F32(s.local["rope_theta"].as_f64().unwrap_or(1e4) as f32)),
+    ];
+    if rope_kind(s.rope) == Some("proportional") {
+        let pairs = head as usize / 2;
+        let turning = (s.rope["partial_rotary_factor"].as_f64().unwrap_or(1.0) * f64::from(head)) as usize / 2;
+        let factors = (0..pairs).map(|i| Value::F32(if i < turning { 1.0 } else { STILL }));
+        out.push((ROPE_FACTORS, Value::Array(factors.collect())));
+    }
+    Ok(out)
+}
 
 fn build(k: &Keys) -> Result<Config> {
     let bad = |why: String| Err(Error::Format(format!("{}: {why}", k.arch.name)));
@@ -161,10 +182,6 @@ fn extra(s: &Settings) -> Result<config::Pairs> {
     if c["use_bidirectional_attention"] == "all" {
         return refuse("attention to the tokens after");
     }
-    let local_part = s.local["partial_rotary_factor"].as_f64().unwrap_or(1.0);
-    if !matches!(rope_kind(s.local), None | Some("default")) || local_part != 1.0 {
-        return refuse(&format!("rope {}", s.local));
-    }
     if c["attention_bias"] == true {
         return refuse("attention_bias");
     }
@@ -185,9 +202,7 @@ fn extra(s: &Settings) -> Result<config::Pairs> {
         ("attention.value_length", Value::U32(head)),
         ("attention.key_length_swa", Value::U32(s.head)),
         ("attention.value_length_swa", Value::U32(s.head)),
-        ("rope.dimension_count", Value::U32(head)),
         ("rope.dimension_count_swa", Value::U32(s.head)),
-        ("rope.freq_base_swa", Value::F32(s.local["rope_theta"].as_f64().unwrap_or(1e4) as f32)),
         ("attention.shared_kv_layers", Value::U32(sharing)),
         ("embedding_length_per_layer_input", Value::U32(config::int(c, "hidden_size_per_layer_input").unwrap_or(0))),
         ("feed_forward_length", Value::U32(inter)),
@@ -199,12 +214,7 @@ fn extra(s: &Settings) -> Result<config::Pairs> {
         let each = (0..s.layers).map(|i| Value::U32(if i + sharing < s.layers { inter } else { 2 * inter }));
         out.push(("feed_forward_length", Value::Array(each.collect())));
     }
-    if rope_kind(s.rope) == Some("proportional") {
-        let pairs = head as usize / 2;
-        let turning = (s.rope["partial_rotary_factor"].as_f64().unwrap_or(1.0) * f64::from(head)) as usize / 2;
-        let factors = (0..pairs).map(|i| Value::F32(if i < turning { 1.0 } else { STILL }));
-        out.push((ROPE_FACTORS, Value::Array(factors.collect())));
-    }
+    out.extend(parts(s, head)?);
     out.extend(gemma::cap(s, "final_logit_softcapping")?);
     Ok(out)
 }
