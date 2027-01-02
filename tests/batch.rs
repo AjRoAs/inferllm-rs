@@ -282,7 +282,7 @@ fn what_cannot_be_done_is_refused() {
 #[test]
 fn other_kinds_of_layers() {
     let names = [
-        "small-qwen35", "small-hunyuan", "small-mixtral", "small-qwen2moe", "small-mamba", "small-dory/model.gguf", "small-cohere2",
+        "small-qwen35", "small-qwen35moe", "small-hunyuan", "small-mixtral", "small-qwen2moe", "small-mamba", "small-dory/model.gguf", "small-cohere2",
         "small-gptneox", "small-olmo", "small-olmo3", "small-phi3", "small-smollm3", "small-mamba2",
         "small-rwkv7/model.gguf", "small-granitehybrid", "small-granitehybrid-experts",
         "small-falcon-h1", "small-jamba", "small-gemma4", "small-gemma4-moe",
@@ -333,8 +333,8 @@ fn other_kinds_of_layers() {
 }
 
 /// Models whose state is a summary of what was read, which cannot go back to any position.
-const LINEAR: [&str; 9] = [
-    "small-qwen35", "small-mamba", "small-mamba2", "small-rwkv7/model.gguf", "small-dory/model.gguf", "small-granitehybrid",
+const LINEAR: [&str; 10] = [
+    "small-qwen35", "small-qwen35moe", "small-mamba", "small-mamba2", "small-rwkv7/model.gguf", "small-dory/model.gguf", "small-granitehybrid",
     "small-granitehybrid-experts", "small-falcon-h1", "small-jamba",
 ];
 

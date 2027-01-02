@@ -120,6 +120,10 @@ MODELS = {
         **QWEN_MOE, shared_expert_intermediate_size=40, norm_topk_prob=False)),
     "qwen3moe": (t.Qwen3MoeForCausalLM, lambda: t.Qwen3MoeConfig(**QWEN_MOE, head_dim=16, norm_topk_prob=True)),
     "qwen35": (t.Qwen3_5ForCausalLM, lambda: t.Qwen3_5TextConfig(**QWEN35)),
+    # Three heads for each key, and two.
+    "qwen35-heads": (t.Qwen3_5ForCausalLM, lambda: t.Qwen3_5TextConfig(**QWEN35 | dict(linear_num_key_heads=2, linear_num_value_heads=6))),
+    "qwen35moe": (t.Qwen3_5MoeForCausalLM, lambda: t.Qwen3_5MoeTextConfig(**QWEN35 | dict(linear_num_key_heads=2, linear_num_value_heads=4,
+        tie_word_embeddings=False, moe_intermediate_size=32, shared_expert_intermediate_size=40, num_experts=6, num_experts_per_tok=3))),
     "gemma": (t.GemmaForCausalLM, lambda: t.GemmaConfig(**usual(head_dim=16, tie_word_embeddings=True))),
     "gemma2": (t.Gemma2ForCausalLM, lambda: t.Gemma2Config(**usual(
         **GEMMA, num_hidden_layers=3, attn_logit_softcapping=5.0, final_logit_softcapping=20.0))),
@@ -427,7 +431,7 @@ ENCODERS = {
     "qwen3-score": (t.Qwen3ForSequenceClassification, lambda: t.Qwen3Config(**encoder(num_key_value_heads=2, head_dim=16))),
 }
 # Those whose text is a part of a model that also reads images, with the parts that a text does not use.
-OUTER = {"qwen35": "qwen3_5", "gemma3": "gemma3", "mistral3": "mistral3", "gemma4": "gemma4", "gemma4-moe": "gemma4"}
+OUTER = {"qwen35": "qwen3_5", "qwen35-heads": "qwen3_5", "qwen35moe": "qwen3_5_moe", "gemma3": "gemma3", "mistral3": "mistral3", "gemma4": "gemma4", "gemma4-moe": "gemma4"}
 # Those whose published files have each expert apart.
 EACH = ["qwen2moe", "qwen3moe", "jamba", "deepseek2", "deepseek3", "glm4moe", "dots1", "olmoe", "ernie4_5-moe", "cohere2moe",
         "cohere2moe-sigmoid"]
@@ -491,7 +495,7 @@ def fill(name, key, p):
     elif key.endswith(".D"):
         p.copy_(1.0 + 0.2 * torch.randn_like(p))
     elif "norm" in key or "LayerNorm" in key:
-        zero = name.startswith(("gemma", "nemotron")) and not name.startswith("gemma4") or name == "qwen35" and "linear_attn.norm" not in key
+        zero = name.startswith(("gemma", "nemotron")) and not name.startswith("gemma4") or name.startswith("qwen35") and "linear_attn.norm" not in key
         p.copy_((0.0 if zero else 1.0) + (0.3 if first else 0.2) * torch.randn_like(p))
     elif "gate" in key and name == "mixtral" or key.endswith(("mlp.gate.weight", "router.weight", "router.layer.weight")):
         # Well-separated router weights so top-k never ties between f32 and f64.

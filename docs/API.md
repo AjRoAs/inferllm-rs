@@ -491,7 +491,7 @@ Qwen3.5, Dory 2.0, Mamba 1 y 2, RWKV 7, Granite 4 H, Falcon-H1 y Jamba resumen l
 - **Al final del sistema y las herramientas,** en las tres formas de conversación, si son 16 tokens o más. Así otra conversación con los mismos sigue desde ahí.
 - **Cada 4096 tokens.** Son las únicas en `/completion`, `/infill` y `/v1/completions`.
 
-Hay 8 por hueco como mucho: se quedan la del sistema y las últimas. Están en la memoria del dispositivo. En Qwen3.5, cada una ocupa 1,07 MiB por capa de atención lineal con 16 cabezas de 128 × 128: unos 19 MiB con 18 de esas capas (calculado, no medido). La lectura se corta en esas posiciones, y eso cuesta hasta dos pasos más por petición.
+Hay 8 por hueco como mucho: se quedan la del sistema y las últimas. Están en la memoria del dispositivo. En Qwen3.5, cada una ocupa 1,07 MiB por capa de atención lineal con 16 cabezas de 128 × 128: unos 19 MiB con 18 de esas capas. Los de 4B y 35B-A3B tienen 32 cabezas, el doble por capa: unos 64 MiB en el segundo, con 30 capas (calculado, no medido). La lectura se corta en esas posiciones, y eso cuesta hasta dos pasos más por petición.
 
 ## Conversaciones que pierden su hueco
 

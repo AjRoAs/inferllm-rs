@@ -11,7 +11,7 @@ use inferllm_rs::{Lora, Passage, Pooling, Sampler, Source, gguf_names};
 use std::path::PathBuf;
 
 /// One of each architecture at least, and Dory 2.0 apart.
-const MODELS: [&str; 53] = [
+const MODELS: [&str; 55] = [
     "small-llama",
     "small-mixtral",
     "small-mistral3",
@@ -20,6 +20,8 @@ const MODELS: [&str; 53] = [
     "small-qwen2moe",
     "small-qwen3moe",
     "small-qwen35",
+    "small-qwen35-heads",
+    "small-qwen35moe",
     "small-gemma",
     "small-gemma2",
     "small-gemma3",
@@ -91,7 +93,7 @@ const ENCODERS: [&str; 16] = [
 const DIFFUSION: [&str; 4] = ["small-dream", "small-llada", "small-llada-moe", "small-rnd1"];
 
 /// Those with experts.
-const EXPERTS: [&str; 15] = [
+const EXPERTS: [&str; 16] = [
     "small-qwen2moe",
     "small-qwen3moe",
     "small-mixtral",
@@ -107,6 +109,7 @@ const EXPERTS: [&str; 15] = [
     "small-cohere2moe-sigmoid",
     "small-gpt-oss",
     "small-gemma4-moe",
+    "small-qwen35moe",
 ];
 
 fn setup() -> Setup {
@@ -614,7 +617,7 @@ fn lora(name: &str, strength: f32) -> Vec<Lora> {
 /// An adapter beside the weights and one added to them, against PEFT.
 #[test]
 fn adapters_are_those_of_peft() {
-    for name in ["hunyuan", "qwen35"] {
+    for name in ["hunyuan", "qwen35", "qwen35-heads"] {
         let (model, adapter) = (format!("small-{name}"), format!("lora-{name}"));
         let (ids, want) = case(&adapter);
         for merge in [false, true] {
@@ -628,7 +631,8 @@ fn adapters_are_those_of_peft() {
             let loaded = Source::open_with(dir(&model), &setup(), &lora(&adapter, 0.0), merge).unwrap().load().unwrap();
             match loaded.with_strengths(&[1.0]) {
                 Ok(changed) => close(&changed.logits(&ids, 0, ids.len()).to_vec(), &want.concat(), &what),
-                Err(e) => assert!(merge, "{e}"),
+                // There the heads have another order than in the adapter, so it is added to their matrices.
+                Err(e) => assert!(merge || name == "qwen35-heads", "{e}"),
             }
             assert!(!merge || loaded.with_strengths(&[1.0]).is_err());
             // Two halves are one, and none is the model.

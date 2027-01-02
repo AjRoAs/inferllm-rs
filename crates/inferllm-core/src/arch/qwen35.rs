@@ -5,8 +5,9 @@ use super::{Arch, COMMON, Keys, whole, with_states};
 use crate::delta::DeltaShape;
 use crate::model::Config;
 use crate::source::config::{self, Pairs, Settings, refuse};
+use forja::io::Remap;
 use forja::io::gguf::Value;
-use forja::{Error, Result};
+use forja::{Error, Result, Tensor};
 use serde_json::Value as Json;
 
 pub(super) const ARCH: Arch = Arch {
@@ -47,27 +48,57 @@ pub(super) const ARCH: Arch = Arch {
     alone: &[("linear_attn.A_log", "ssm_a"), ("linear_attn.dt_bias", "ssm_dt.bias")],
     // All the norms but that of the linear attention are stored as what is added to 1.
     remap: |remap, config| {
-        with_states(remap.map("(^output|_q|_k|attn|attention)_norm\\.weight$", |t| &whole(t) + 1.0)?, config)
+        let remap = remap.map("(^output|_q|_k|attn|attention)_norm\\.weight$", |t| &whole(t) + 1.0)?;
+        with_states(by_turns(remap, config)?, config)
     },
     ..Arch::USUAL
 };
+
+/// Where a key has several heads, Hugging Face has those of each key together, and GGUF the first one of every key, then the
+/// second ones...
+fn by_turns(remap: Remap, config: &Json) -> Result<Remap> {
+    let int = |key: &str| config[key].as_u64().unwrap_or(0) as usize;
+    let (keys, heads, key) = (int("linear_num_key_heads"), int("linear_num_value_heads"), int("linear_key_head_dim"));
+    if keys == heads || keys == 0 || !heads.is_multiple_of(keys) {
+        // `shape` tells what is wrong.
+        return Ok(remap);
+    }
+    let each = heads / keys;
+    // `start` rows or columns stay, and the others are of the heads, as many of each one.
+    let change = move |t: Tensor, axis: usize, start: usize| -> Tensor {
+        let all = t.shape()[axis];
+        let fits = all >= start && (all - start).is_multiple_of(heads);
+        assert!(fits, "linear attention of other sizes than those of config.json");
+        let size = (all - start) / heads;
+        let of = |turn: usize| (0..keys).flat_map(move |k| (0..size).map(move |i| (start + (k * each + turn) * size + i) as u32));
+        let order: Vec<u32> = (0..start as u32).chain((0..each).flat_map(of)).collect();
+        let t = if t.dtype().is_quantized() { whole(t) } else { t };
+        t.index_select(axis as isize, &order)
+    };
+    let queries = 2 * keys * key;
+    remap
+        .map("\\.(attn_qkv|ssm_conv1d)\\.weight$", move |t| change(t, 0, queries))?
+        .map("\\.(attn_gate|ssm_alpha|ssm_beta)\\.weight$|\\.(ssm_a|ssm_dt\\.bias)$", move |t| change(t, 0, 0))?
+        .map("\\.ssm_out\\.weight$", move |t| change(t, 1, 0))
+}
 
 /// The sizes of the linear attention.
 pub(super) fn shape(k: &Keys) -> Result<DeltaShape> {
     let shape = DeltaShape {
         heads: k.int("ssm.time_step_rank")?,
+        keys: k.int("ssm.group_count")?,
         key: k.int("ssm.state_size")?,
         value: k.int("ssm.inner_size")? / k.int("ssm.time_step_rank")?.max(1),
         kernel: k.int("ssm.conv_kernel")?,
     };
-    if shape.heads != k.int("ssm.group_count")? || shape.heads * shape.kernel == 0 {
-        let why = "linear attention with several values for each key is not supported";
+    if shape.keys * shape.heads * shape.kernel == 0 || !shape.heads.is_multiple_of(shape.keys) {
+        let why = "the heads of the linear attention are not so many for each key";
         return Err(Error::Format(why.into()));
     }
     Ok(shape)
 }
 
-fn linear_attention(s: &Settings) -> Result<Pairs> {
+pub(super) fn linear_attention(s: &Settings) -> Result<Pairs> {
     if s.config["attn_output_gate"] == false {
         return refuse("attention without a gate");
     }

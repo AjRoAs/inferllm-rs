@@ -9,6 +9,8 @@ use forja::{DType, Device, Error, Result, Tensor};
 #[derive(Clone, Copy, Debug)]
 pub struct DeltaShape {
     pub heads: usize,
+    /// Of the keys and queries: each one is for as many heads, those with the same remainder.
+    pub keys: usize,
     /// Values of a query and of a key, and of a value.
     pub key: usize,
     pub value: usize,
@@ -93,7 +95,7 @@ impl DeltaNet {
             alpha: linear("ssm_alpha")?,
             beta: linear("ssm_beta")?,
             out: linear("ssm_out")?,
-            conv: taps(w, i, c.heads * (2 * c.key + c.value), c.kernel)?,
+            conv: taps(w, i, 2 * c.keys * c.key + c.heads * c.value, c.kernel)?,
             dt: vector("ssm_dt.bias", c.heads)?,
             a: vector("ssm_a", c.heads)?,
             unit: Tensor::full(1.0 / (c.key as f32).sqrt(), &[c.key], norm.device()),
@@ -120,21 +122,25 @@ impl DeltaNet {
         let mixed = convolve(&self.conv, &seen, t).silu();
 
         // `[heads, time, ...]`, as if the heads were sequences.
-        let part = |from: usize, size: usize| {
+        let part = |from: usize, heads: usize, size: usize| {
             mixed
-                .narrow(1, from, c.heads * size)
-                .reshape(&[t, c.heads, size])
+                .narrow(1, from, heads * size)
+                .reshape(&[t, heads, size])
                 .permute(&[1, 0, 2])
         };
-        let keys = c.heads * c.key;
+        let keys = c.keys * c.key;
         // `x / sqrt(sum(x^2) + 1e-6)`, whatever the epsilon of the other normalizations is.
         let unit = |x: Tensor| x.rms_norm(&self.unit, 1e-6 / c.key as f32);
         let (q, k, v) = (
-            unit(part(0, c.key)),
-            unit(part(keys, c.key)),
-            part(2 * keys, c.value),
+            unit(part(0, c.keys, c.key)),
+            unit(part(keys, c.keys, c.key)),
+            part(2 * keys, c.heads, c.value),
         );
         let q = &q * (1.0 / (c.key as f32).sqrt());
+        let [q, k] = [q, k].map(|x| match c.heads / c.keys {
+            1 => x,
+            each => Tensor::cat(&vec![&x; each], 0),
+        });
         let alpha = &self.alpha.forward(h).to_dtype(DType::F32) + &self.dt;
         let decay = (&alpha.softplus() * &self.a).exp().transpose(0, 1);
         let gain = self

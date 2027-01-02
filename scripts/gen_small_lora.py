@@ -1,4 +1,4 @@
-"""Writes tests/data/lora-{hunyuan,qwen35}: adapters of PEFT for the models of gen_small_models.py, with random
+"""Writes tests/data/lora-{hunyuan,qwen35,qwen35-heads}: adapters of PEFT for the models of gen_small_models.py, with random
 weights, and the logits that PEFT gives with them in f64.
 
 Usage: python scripts/gen_small_lora.py   (needs transformers 5.27 and peft 0.22)
@@ -31,11 +31,11 @@ def exact(model, ids):
 
 ATTENTION = ["q_proj", "k_proj", "v_proj", "o_proj"]
 FEED = ["gate_proj", "up_proj", "down_proj"]
-for name, targets in [("hunyuan", ATTENTION + FEED), ("qwen35", ATTENTION + FEED + ["in_proj_qkv", "in_proj_a", "out_proj"])]:
+for name, targets in [("hunyuan", ATTENTION + FEED), *((name, ATTENTION + FEED + ["in_proj_qkv", "in_proj_a", "out_proj"]) for name in ["qwen35", "qwen35-heads"])]:
     source = root / f"small-{name}"
     written = json.loads((source / "config.json").read_text())
     tensors = load_file(source / "model.safetensors")
-    if name == "qwen35":
+    if name != "hunyuan":
         config = Qwen3_5TextConfig(**written["text_config"])
         tensors = {k.replace("model.language_model.", "model."): v for k, v in tensors.items()}
         tensors = {k: v for k, v in tensors.items() if not k.startswith(("model.visual.", "mtp."))}
@@ -58,7 +58,7 @@ for name, targets in [("hunyuan", ATTENTION + FEED), ("qwen35", ATTENTION + FEED
     target = root / f"lora-{name}"
     peft.save_pretrained(target)
     (target / "README.md").unlink()
-    if name == "qwen35":
+    if name != "hunyuan":
         # As trained over the model that also reads images, whose names have one part more.
         path = target / "adapter_model.safetensors"
         save_file({k.replace(".model.layers.", ".model.language_model.layers."): v for k, v in load_file(path).items()}, path)

@@ -654,6 +654,22 @@ Las diferencias son menores que las que hay entre dos rondas del mismo programa.
 
 Sin probar: E4B, y 26B y 31B enteros.
 
+### Qwen3.5 (`qwen35` y `qwen35moe`)
+
+Contra llama.cpp en la misma CPU, de 4 núcleos, con las cachés en `f32`:
+
+| Modelo | Comparación | inferllm-rs | llama.cpp |
+|---|---|---|---|
+| Qwen3.5-4B `Q8_0`, entero | Perplejidad, 1022 tokens | 8,017 | 8,016 |
+| Qwen3.5-4B `Q4_K_M`, entero | Perplejidad, 1022 tokens | 8,162 | 8,190 |
+| Qwen3.5-4B `Q4_K_M`, entero | Lectura, tokens/s | 102–104 | 67–69 |
+| Qwen3.5-4B `Q4_K_M`, entero | Escritura, tokens/s | 7,9–8,1 | 7,3–7,4 |
+
+- **Qwen3.5-35B-A3B `Q4_K_M`, sus 5 primeras capas:** el mismo primer token en 5 textos, y una diferencia máxima de 0,17 en el logaritmo de la probabilidad de los 10 primeros, con una desviación de los logits de 1,5. Así cortado no predice texto: su perplejidad, unos 90 000 en los dos programas, no dice nada.
+- **Modelos pequeños al azar,** con 2 y 3 cabezas de valores por clave: los logits de `transformers` desde un directorio, y los de llama.cpp con el GGUF que escribe `convert` (diferencia máxima de 1e-4 en un rango de 38; estos, con claves y valores del mismo tamaño, porque llama.cpp no abre los otros). Un adaptador de PEFT sobre esas cabezas, también como PEFT.
+- **Tokenizador de 35B-A3B:** el de Hugging Face, sin diferencias.
+- **Sin probar:** 35B-A3B entero, su directorio publicado, y una GPU real.
+
 ### North Mini Code (`cohere2moe`)
 
 1-1-2027, en CPU. El modelo entero no cabe en esta máquina.

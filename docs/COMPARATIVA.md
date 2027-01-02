@@ -14,7 +14,7 @@ A 1 de enero de 2027. La columna de llama.cpp sale de leer sus fuentes (las de l
 |---|---|---|
 | LLaMA y derivados (Falcon 3, SmolLM 2, DeepSeek Coder) | ✅ `llama` | LLaMA 4 |
 | Mistral | ✅ Mistral, Ministral 3 · 🟡 Mixtral | Mistral 4, Mistral Large 4 |
-| Qwen | ✅ Qwen 2.5, Qwen 3 · 🟡 Qwen3-MoE (uno de 0,6B funciona, sin comparar su texto), Qwen2-MoE, Qwen 3.5 | Qwen3-Next, Qwen 3.5 MoE, los de imagen |
+| Qwen | ✅ Qwen 2.5, Qwen 3, Qwen 3.5 (4B) · 🟡 Qwen3-MoE (uno de 0,6B funciona, sin comparar su texto), Qwen2-MoE, Qwen 3.5 MoE (35B-A3B, solo 5 capas) | Qwen3-Next, los de imagen |
 | Gemma | ✅ 1, 2, 3 y 4 (E2B) · 🟡 Gemma 4 E4B, 26B (con expertos) y 31B | 3n |
 | DeepSeek | ✅ V2 · 🟡 V3, R1 | V1, V3.2, V4 |
 | OpenAI | 🟡 gpt-oss | GPT-2 |

@@ -55,6 +55,7 @@ mod qwen2;
 mod qwen2moe;
 mod qwen3;
 mod qwen35;
+mod qwen35moe;
 mod qwen3moe;
 mod rwkv7;
 mod seed_oss;
@@ -77,7 +78,7 @@ use forja::io::gguf::Value;
 use forja::{DType, Error, Result, Tensor};
 use serde_json::Value as Json;
 
-static ALL: [&Arch; 59] = [
+static ALL: [&Arch; 60] = [
     &llama::ARCH,
     &mistral3::ARCH,
     &qwen2::ARCH,
@@ -85,6 +86,7 @@ static ALL: [&Arch; 59] = [
     &qwen2moe::ARCH,
     &qwen3moe::ARCH,
     &qwen35::ARCH,
+    &qwen35moe::ARCH,
     &gemma::ARCH,
     &gemma2::ARCH,
     &gemma3::ARCH,
