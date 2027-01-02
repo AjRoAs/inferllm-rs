@@ -115,6 +115,7 @@ Proporción frente a llama.cpp: más de 1, gana inferllm-rs. Son medidas de fech
 | Embeddings y rerank | ✅ | ✅ |
 | Clasificadores de varias clases | ✅ `/classify`, con nombres y probabilidades | 🟡 `llama-embedding`, sin normalizar; en `/rerank`, solo la primera clase |
 | Modelos de decisión (Lev, OpenJev, LFM2-D1...) | ❌ | ✅ |
+| Decidir con un modelo normal | ✅ [`decide`](CLI.md#decidir), sin ruta en el servidor | ❌ |
 | Imagen, sonido y voz | ❌ | ✅ |
 | HTTPS, servidores MCP | ❌ | ✅ |
 | Traducción sin conexión (OPUS-MT, MADLAD, Hy-MT2) | ✅ `translate` | ❌ |

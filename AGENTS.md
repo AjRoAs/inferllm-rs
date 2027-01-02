@@ -7,7 +7,7 @@ The engine is in `crates/inferllm-base` (tokenizers), `-template`, `-grammar`, `
 quantization) and `-generate` (batches, conversations, diffusion). `crates/inferllm-core` only puts them together: it has
 no code, and what is new and public has to be added there too if it is not inside a module that it already gives.
 `crates/inferllm-server` is the server; `crates/inferllm-translate`, the translation and its command, with its own README,
-docs and scripts; `crates/spm`, SentencePiece; the package at the root, the command line. `README.md` says which depends on
+docs and scripts; `crates/inferllm-decide`, decisions with probabilities; `crates/spm`, SentencePiece; the package at the root, the command line. `README.md` says which depends on
 which. `speak-rs` and `view-rs` depend on `inferllm-core` by path: check that they still build after changing its API.
 
 ## Rules

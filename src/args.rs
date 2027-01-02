@@ -18,11 +18,11 @@ const RUN: &[&str] =
     &["generate", "chat", "serve", "margin", "logprobs", "bench", "perplexity", "imatrix", "gptq", "awq"];
 /// Not `gptq` and `awq`, which copy the tensors that they do not quantize from the files.
 const ADAPT: &[&str] =
-    &["generate", "chat", "serve", "embed", "rerank", "classify", "margin", "logprobs", "bench", "perplexity", "imatrix", "convert"];
+    &["generate", "chat", "serve", "embed", "rerank", "classify", "decide", "margin", "logprobs", "bench", "perplexity", "imatrix", "convert"];
 /// Those that take a GGUF file, which is what `-hf` downloads.
 const HUB: &[&str] = &[
     "generate", "chat", "serve", "margin", "logprobs", "bench", "perplexity", "imatrix", "convert", "tokenize", "template",
-    "embed", "rerank", "classify",
+    "embed", "rerank", "classify", "decide",
 ];
 const ALL: &[&str] = &[];
 
@@ -65,7 +65,7 @@ const OPTIONS: &[Opt] = &[
     with(&["-p", "--prompt"], &["generate", "chat", "margin", "logprobs", "tokenize", "bench", "embed", "rerank", "classify"]),
     with(
         &["-f", "--file"],
-        &["generate", "chat", "margin", "logprobs", "tokenize", "perplexity", "imatrix", "gptq", "awq", "embed", "rerank", "classify"],
+        &["generate", "chat", "margin", "logprobs", "tokenize", "perplexity", "imatrix", "gptq", "awq", "embed", "rerank", "classify", "decide"],
     ),
     flag(&["-e", "--escape"], &["generate", "chat", "tokenize"]),
     flag(&["--no-escape"], &["generate", "chat", "tokenize"]),
@@ -119,8 +119,8 @@ const OPTIONS: &[Opt] = &[
     with(&["--system", "-sys", "--system-prompt"], &["chat"]),
     with(&["--system-file", "-sysf", "--system-prompt-file"], &["chat"]),
     with(&["--vars", "--chat-template-kwargs"], &["chat", "serve", "template"]),
-    with(&["--chat-template"], &["chat", "serve", "template"]),
-    with(&["--template", "--chat-template-file"], &["chat", "serve", "template"]),
+    with(&["--chat-template"], &["chat", "serve", "template", "decide"]),
+    with(&["--template", "--chat-template-file"], &["chat", "serve", "template", "decide"]),
     with(&["--messages"], &["template"]),
     flag(&["--no-generation-prompt"], &["template"]),
     // Of a model that writes by diffusion.

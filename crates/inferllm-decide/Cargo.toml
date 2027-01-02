@@ -1,0 +1,10 @@
+[package]
+name = "inferllm-decide"
+version = "0.1.0"
+edition = "2024"
+description = "Decisions with probabilities from any language model, without writing text"
+
+[dependencies]
+forja = { package = "forja-rs", path = "../../../forja-rs" }
+inferllm-core = { path = "../inferllm-core" }
+serde_json = { version = "1", features = ["preserve_order"] }

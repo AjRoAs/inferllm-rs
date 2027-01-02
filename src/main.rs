@@ -62,6 +62,10 @@
 //! `inferllm-rs classify -m MODEL -p TEXT` or `-f LINES.txt`: how likely the text, or each line, is of each class of a model
 //! that tells them apart, as a list of JSON in a line, the first the most likely. With both, each line is read after the text.
 //!
+//! `inferllm-rs decide -m MODEL -f REQUEST.json [--chat-template TEXT]`: the answers to the questions of a request of Jev
+//! about a state, with their probabilities and without writing text. Any model that writes in order does: see
+//! [`inferllm_decide`].
+//!
 //! `inferllm-rs translate --from es --to en TEXT`: translates without a connection. It has its own options,
 //! which `inferllm-rs translate --help` lists.
 //!
@@ -96,12 +100,12 @@ use serde_json::{Map, Value as Json};
 use std::io::{BufRead, IsTerminal, Write};
 use std::time::Instant;
 
-const COMMANDS: [&str; 16] = [
+const COMMANDS: [&str; 17] = [
     "generate", "chat", "serve", "template", "tokenize", "margin", "logprobs", "bench", "convert", "perplexity",
-    "imatrix", "gptq", "awq", "embed", "rerank", "classify",
+    "imatrix", "gptq", "awq", "embed", "rerank", "classify", "decide",
 ];
 const USAGE: &str = "usage: inferllm-rs \
-    generate|chat|serve|template|tokenize|margin|logprobs|bench|convert|perplexity|imatrix|gptq|awq|embed|rerank|classify -m MODEL ...\n\
+    generate|chat|serve|template|tokenize|margin|logprobs|bench|convert|perplexity|imatrix|gptq|awq|embed|rerank|classify|decide -m MODEL ...\n\
     or completion|cli|server, the same as the first three with the defaults of llama.cpp\n\
     or translate --from es --to en TEXT, with its own options: see translate --help";
 
@@ -681,6 +685,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if matches!(command, "embed" | "rerank" | "classify") {
         return read(&args, &setup, source);
+    }
+    if command == "decide" {
+        let file = flag("-f").ok_or("missing -f REQUEST.json")?;
+        let request = inferllm_decide::Request::new(&serde_json::from_str(&std::fs::read_to_string(file)?)?)?;
+        let prompts = request.prompts(&source.tokenizer()?, &template(&source)?)?;
+        let model = source.place(&setup, prompts.room(), None)?.load()?;
+        println!("{:#}", setup.run(|| prompts.answers(&model, None))?);
+        return Ok(());
     }
     if command == "bench" {
         let options = bench::Options {

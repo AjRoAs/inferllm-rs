@@ -26,6 +26,7 @@ cargo run --release -- serve --models-dir ~/models --device cuda:0         # pá
 cargo run --release -- template -m model.gguf --messages mensajes.json      # solo el texto de la plantilla
 cargo run --release -- generate -m model.gguf -f largo.txt --rope-scaling yarn --rope-scale 4 --rope-orig-ctx 4096
 cargo run --release -- server -m model.gguf -ngl 99 -c 8192                 # como llama-server
+cargo run --release -- decide -m Qwen3-0.6B-Q8_0.gguf -f pregunta.json       # probabilidad de cada respuesta
 cargo run --release -- translate --from es --to en "Hola, mundo."           # traduce sin conexión
 ```
 
@@ -55,6 +56,7 @@ Todas las opciones: [docs/CLI.md](docs/CLI.md). La API del servidor: [docs/API.m
 - **Servidor** (`serve`, `crates/inferllm-server/src/lib.rs`): `/v1/chat/completions` y `/v1/completions`, enteros o en streaming, `/v1/models` y `/health`. Admite `n`, varios prompts, `stop`, `seed`, `temperature`, `top_p`, `top_k`, `min_p`, penalizaciones, `logit_bias`, `logprobs`, `response_format`, gramáticas GBNF, [listas de opciones y expresiones regulares](docs/API.md#listas-de-opciones-y-expresiones-regulares), herramientas, `stream_options` y `chat_template_kwargs`. `--draft` añade un modelo pequeño que adelanta tokens, y `--spec-type ngram-simple` los adelanta sin él. `--parallel N` textos a la vez (4), de `-c` tokens cada uno (8192); el resto espera. Solo escucha en `127.0.0.1` salvo con `--host`, y rechaza las peticiones de páginas web de otros sitios. `--api-key`, o `INFERLLM_API_KEY`, pide una clave.
 - **API Responses de OpenAI** (`crates/inferllm-server/src/responses.rs`): `/v1/responses`, entero o en streaming, y `/v1/responses/input_tokens`, sin guardar conversaciones ([campos](docs/API.md#conversación-forma-de-responses)). Probada con su cliente oficial de Python.
 - **Embeddings, rerank y clasificación** (`crates/inferllm-model/src/model/embed.rs`, `crates/inferllm-server/src/embed.rs`): `/v1/embeddings`, `/v1/rerank` y `/classify`, y las órdenes `embed`, `rerank` y `classify`. Con los [mismos vectores que transformers](docs/RESULTADOS.md#embeddings-y-rerank) en BERT, ModernBERT, Nomic Embed, Sentence-T5 y Qwen3-Embedding, y que el código o el ONNX de sus autores en NeoBERT, Nomic Embed v2 y Jina v2 ([campos](docs/API.md#vectores-de-textos)).
+- **Decisiones** (`crates/inferllm-decide`): la orden `decide` responde preguntas sobre un estado con la probabilidad de cada opción, en el JSON de Jev y [sin escribir texto](docs/CLI.md#decidir).
 - **Difusión de texto** (`crates/inferllm-generate/src/diffusion.rs`): Dream, LLaDA y LLaDA-MoE en `generate`, `chat` y `serve`, que llama.cpp solo tiene en un programa de ejemplo ([límites](docs/ARQUITECTURAS.md#difusión-de-texto)).
 - **Métricas** (`crates/inferllm-server/src/metrics.rs`): `/metrics`, para Prometheus y con los nombres de llama.cpp ([cuáles](docs/API.md#métricas)).
 - **API de Anthropic** (`crates/inferllm-server/src/anthropic.rs`): `/v1/messages`, entero o en streaming, y `/v1/messages/count_tokens`, con herramientas, razonamiento y esquemas JSON ([campos](docs/API.md#conversación-forma-de-anthropic)). Probada con su cliente oficial de Python.
@@ -90,14 +92,15 @@ Lo comprueba el test `hostile_templates_fail`, con unas 60 plantillas hechas par
 | `crates/inferllm-core` | El motor entero, los seis de arriba con un solo nombre y sin código propio. Lo usan `speak-rs` y `view-rs` |
 | `crates/inferllm-server` | El servidor HTTP, el gestor de modelos y la página web |
 | `crates/inferllm-translate` | [Traducción sin conexión](crates/inferllm-translate/README.md): OPUS-MT, MADLAD-400, Hy-MT2 e Index-Translate, con glosario, números y documento |
+| `crates/inferllm-decide` | Decisiones al estilo de Jev con cualquier modelo que escriba en orden: la probabilidad de cada respuesta, sin escribir texto |
 | `crates/spm` | SentencePiece (unigram y BPE), sin dependencias. Lo usan el tokenizador y la traducción |
 | `inferllm-rs`, en la raíz | La línea de comandos. Reexporta el motor entero y el servidor |
 
 Cada uno depende solo de los que tiene debajo:
 
 ```text
-inferllm-rs        →  server, translate, core
-server, translate  →  core
+inferllm-rs        →  server, translate, decide, core
+server, translate, decide  →  core
 core               →  generate, model, sampling, grammar, template, base
 generate           →  model, sampling, grammar, template, base
 model              →  template, base
@@ -160,6 +163,7 @@ Resultados: [docs/RESULTADOS.md](docs/RESULTADOS.md).
 - **Embeddings:** no se abren los GGUF publicados de los rerankers v1 de Jina: no traen todas sus matrices (usa su directorio). EmbeddingGemma, solo probado desde GGUF. Los GGUF de Nomic Embed v2 (los publicados) no traen el sesgo de sus expertos y dan [otros vectores](docs/ARQUITECTURAS.md#nomic-v2) que su directorio. Los modelos publicados solo se han probado en CPU.
 - **De la API de llama.cpp faltan** guardar slots y cambiar `/props`: responden 501 o 405. Son un error si se activan: `adaptive_target` y los disparadores de `grammar_lazy` que son expresiones regulares. Un texto que corta las repeticiones de DRY y empieza por un carácter de varios tokens corta también ahí; en llama.cpp no. Se ignoran `cache_prompt`, `id_slot`, `n_keep`, `n_cache_reuse`, `return_progress` y `sse_ping_interval`; `id_slot` es siempre -1 en las respuestas, y `/slots` no da los parámetros de cada texto. La misma semilla no da el mismo texto que en llama.cpp: el generador es otro.
 - **De la línea de comandos de llama.cpp faltan** el modo interactivo de `completion` y las opciones de lo que falta en la API. Son un error, también en sus variables `LLAMA_ARG_*`.
+- **Decisiones (`decide`):** hechas con modelos normales, con el método sin entrenar de [AnyJev](https://github.com/nokia-applied-research/AnyJev). No se han comparado con él ni probado con un modelo publicado: solo con uno pequeño de pesos al azar. Las probabilidades no están calibradas. Los modelos hechos solo para decidir (Lev, OpenJev, LFM2-D1...) no se abren, y el servidor no tiene `/v1/systemone`.
 - **El gestor de modelos y `-hf`** no comprueban el hash de lo que descargan. Los repositorios que piden permiso necesitan `HF_TOKEN`. La página no guarda las conversaciones.
 - **El servidor** rechaza con un error lo que cambiaría la respuesta y no hace: imágenes y sonido. Los campos que no conoce los ignora sin avisar. No cifra (sin HTTPS) y solo compara una clave.
 - Un cliente que cierra su mitad de escritura de la conexión cuenta como uno que se va, y su texto se cancela.

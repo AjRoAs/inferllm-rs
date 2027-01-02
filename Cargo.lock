@@ -568,6 +568,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "inferllm-decide"
+version = "0.1.0"
+dependencies = [
+ "forja-rs",
+ "inferllm-core",
+ "serde_json",
+]
+
+[[package]]
 name = "inferllm-generate"
 version = "0.1.0"
 dependencies = [
@@ -605,6 +614,7 @@ version = "0.1.0"
 dependencies = [
  "forja-rs",
  "inferllm-core",
+ "inferllm-decide",
  "inferllm-server",
  "inferllm-translate",
  "serde_json",

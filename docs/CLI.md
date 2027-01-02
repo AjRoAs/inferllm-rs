@@ -20,6 +20,7 @@ Las opciones van como `--nombre valor` o `--nombre=valor`; repetidas, cuenta la 
 | `embed` | El vector del texto de `-p`, o de cada línea de `-f`, como una lista JSON por línea |
 | `rerank` | Ordena las líneas de `-f` según lo que responden a la pregunta de `-p`, con su puntuación |
 | `classify` | La probabilidad de cada clase para el texto de `-p`, o para cada línea de `-f`, de más a menos, como una lista JSON por línea. Con los dos, cada línea se lee tras el texto de `-p` |
+| `decide` | [Responde preguntas sobre un estado](#decidir) con la probabilidad de cada opción, sin escribir texto |
 | `perplexity`, `imatrix` | Como `llama-perplexity` y `llama-imatrix` |
 | `convert` | Escribe un GGUF, cuantizado o no |
 | `gptq`, `awq` | Calibra un directorio de Hugging Face |
@@ -198,8 +199,8 @@ Valen también `--temp`, `--top-k`, `--top-p`, `--min-p`, `--seed` y `--logit-bi
 |---|---|---|
 | `--system` (`-sys`, `--system-prompt`), `--system-file` (`-sysf`, `--system-prompt-file`) | `chat` | Mensaje de sistema |
 | `--vars` (`--chat-template-kwargs`) | `chat` `serve` `template` | Variables de la plantilla: `'{"enable_thinking": false}'` |
-| `--chat-template` | `chat` `serve` `template` | En lugar de la del modelo, una plantilla de Jinja o [el nombre de una](#plantillas-por-nombre) |
-| `--template` (`--chat-template-file`) | `chat` `serve` `template` | Lo mismo, de un archivo |
+| `--chat-template` | `chat` `serve` `template` `decide` | En lugar de la del modelo, una plantilla de Jinja o [el nombre de una](#plantillas-por-nombre) |
+| `--template` (`--chat-template-file`) | `chat` `serve` `template` `decide` | Lo mismo, de un archivo |
 | `--messages`, `--no-generation-prompt` | `template` | Lista de mensajes en JSON; sin abrir la respuesta |
 
 ### Plantillas por nombre
@@ -242,6 +243,30 @@ Para los archivos que no traen la suya, o la traen mal. Son las 54 de llama.cpp 
 | `--order`, `--damp` | `gptq` | `groups`, `energy` o `natural`; 0.05 |
 | `--ref`, `--ref-ids` | `margin` `logprobs` | El texto que escribió el otro programa, o sus ids |
 | `-k` | `logprobs` | Alternativas por posición (10) |
+
+### Decidir
+
+`inferllm-rs decide -m MODELO -f PREGUNTAS.json` lee el JSON de Jev y vale con cualquier modelo que escriba en orden y tenga plantilla de chat (o con `--chat-template`):
+
+```json
+{"state": "Mi pedido llega tarde y nadie contesta",
+ "questions": {
+   "equipo": {"type": "choice", "instructions": "¿A qué equipo va?", "criteria": {"facturas": null, "envíos": "pedidos que no llegan"}},
+   "enfado": {"type": "noul", "instructions": "¿Está enfadado?"},
+   "prisa": {"type": "score", "instructions": "¿Cuánta prisa hay?", "criteria": ["puede esperar", "esta semana", "hoy"]}}}
+```
+
+| Tipo | Opciones | Respuesta |
+|---|---|---|
+| `choice` | De 2 a 26, con su descripción o `null` | `choice`, la más probable |
+| `noul` | Sí o no. `criteria` puede describir `true` y `false` | `noul`, la probabilidad de que sí |
+| `score` | De 2 a 10 niveles, del más bajo al más alto | `score`, la media de los niveles según su probabilidad, desde 0 |
+
+- `state` puede ser un texto, una lista de mensajes (`role` y `content`) u otro JSON.
+- Cada respuesta de `choice` y `score` trae `probabilities` y `confidence`: 0 si todas son iguales de probables, 1 si no hay duda.
+- `label_mass`, que no está en Jev, es la probabilidad de que el modelo contestase con una de las etiquetas. Si es baja, iba a decir otra cosa: no te fíes de la respuesta.
+- `choice` lee las opciones en todos sus giros y `noul` en los dos órdenes, para que no cuente el sitio. Una pregunta con 26 opciones son 26 lecturas; lo que se repite del principio se lee una vez, salvo en los modelos recurrentes.
+- Un campo que no se conoce es un error, salvo `model`, que se ignora. También lo es una plantilla que no admite mensajes de sistema.
 
 ### Traducir
 
