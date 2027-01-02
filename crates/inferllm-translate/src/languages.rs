@@ -87,6 +87,11 @@ const NAMES: [(&str, &str, &str); 79] = [
 /// How many of them Hy-MT2 knows.
 const HY_MT2: usize = 38;
 
+/// The codes that [`names`] knows.
+pub(crate) fn codes(only_hy_mt2: bool) -> Vec<&'static str> {
+    NAMES[..if only_hy_mt2 { HY_MT2 } else { NAMES.len() }].iter().map(|n| n.0).collect()
+}
+
 /// The names in English and in Chinese of the language with a code such as `es`.
 pub(crate) fn names(code: &str, only_hy_mt2: bool) -> Option<(&'static str, &'static str)> {
     let code = code.to_ascii_lowercase().replace('_', "-");

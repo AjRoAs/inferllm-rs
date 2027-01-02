@@ -2,7 +2,7 @@
 //! inferllm-core. Here are only their prompts, which are those of their authors.
 
 use crate::Error;
-use crate::languages::names;
+use crate::languages::{codes, names};
 use forja::Setup;
 use forja::io::gguf::Value;
 use inferllm_core::{Model, Sampler, Source, Template, Tokenizer, generate};
@@ -13,6 +13,35 @@ use std::path::Path;
 pub enum Kind {
     HyMt2,
     IndexTranslate,
+}
+
+impl Kind {
+    /// That of a GGUF file. In a directory it would read the weights too.
+    pub fn of(path: &Path) -> Result<Kind, Error> {
+        Kind::named(&Source::open(path, &Setup::default())?, path)
+    }
+
+    fn named(source: &Source, path: &Path) -> Result<Kind, Error> {
+        match source.metadata.get("general.architecture").and_then(Value::as_str) {
+            Some("hunyuan-dense") => Ok(Kind::HyMt2),
+            Some("qwen35") => Ok(Kind::IndexTranslate),
+            other => {
+                let other = other.unwrap_or("unknown");
+                Err(Error::Model(format!("{}: {other} is not a translation model", path.display())))
+            }
+        }
+    }
+
+    /// The codes of its languages.
+    pub fn languages(self) -> Vec<&'static str> {
+        codes(self == Kind::HyMt2)
+    }
+
+    /// The names of a language in English and in Chinese.
+    fn language(self, code: &str, path: &Path) -> Result<(&'static str, &'static str), Error> {
+        let unknown = || Error::Language { code: code.into(), model: path.into() };
+        names(code, self == Kind::HyMt2).ok_or_else(unknown)
+    }
 }
 
 /// What a translation has to take into account.
@@ -41,22 +70,17 @@ impl Llm {
     /// Opens a directory of Hugging Face or a GGUF file.
     pub fn open(path: &Path, from: &str, to: &str, setup: &Setup) -> Result<Llm, Error> {
         let source = Source::open(path, setup)?;
-        let architecture = source.metadata.get("general.architecture").and_then(Value::as_str);
-        let kind = match architecture {
-            Some("hunyuan-dense") => Kind::HyMt2,
-            Some("qwen35") => Kind::IndexTranslate,
-            other => {
-                let other = other.unwrap_or("unknown");
-                return Err(Error::Model(format!("{}: {other} is not a translation model", path.display())));
-            }
-        };
-        let language = |code: &str| {
-            names(code, kind == Kind::HyMt2).ok_or_else(|| Error::Language { code: code.into(), model: path.into() })
-        };
-        let (from, to) = (language(from)?, language(to)?);
+        let kind = Kind::named(&source, path)?;
+        let (from, to) = (kind.language(from, path)?, kind.language(to, path)?);
         let (tokenizer, template) = (source.tokenizer()?, source.template()?);
         let model = source.place(setup, CONTEXT, None)?.load()?;
         Ok(Llm { kind, model, tokenizer, template, from, to })
+    }
+
+    /// Changes the languages. `path` is that of the model, for the error.
+    pub(crate) fn between(&mut self, from: &str, to: &str, path: &Path) -> Result<(), Error> {
+        (self.from, self.to) = (self.kind.language(from, path)?, self.kind.language(to, path)?);
+        Ok(())
     }
 
     /// What the model is asked.

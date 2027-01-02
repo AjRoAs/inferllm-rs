@@ -15,6 +15,7 @@ mod protect;
 mod search;
 pub mod seq2seq;
 pub mod t5;
+mod serve;
 mod text;
 mod translator;
 mod weights;
@@ -24,7 +25,7 @@ pub use glossary::Glossary;
 pub use protect::Protector;
 pub use search::{Hypothesis, Search};
 pub use text::split_sentences;
-pub use translator::{Engine, Translator};
+pub use translator::{Engine, Progress, Translator, t5_languages};
 
 use std::path::PathBuf;
 

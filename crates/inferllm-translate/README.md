@@ -55,6 +55,21 @@ inferllm-rs translate -m index-translate-2b -f es -t en --context 3 -i cuento.tx
 
 **Otros idiomas:** con `index-translate-2b` y `madlad400-3b-mt` basta con cambiar `--from` y `--to` (`ca`, `eu`, `gn`...). También debería servir cualquier `opus-mt-XX-YY` de Hugging Face con un solo idioma de destino, si se copia su carpeta. Las reglas de números y abreviaturas son solo de español e inglés.
 
+## Desde otro programa
+
+`inferllm-rs translate serve` se queda abierto con el modelo en memoria. Lee un trabajo por línea y contesta con líneas de JSON:
+
+```json
+{"id": 1, "model": "/ruta/opus-mt-es-en", "from": "es", "to": "en", "text": "Hola", "glossary": ["red=grid"], "keep": ["Manzana Azul"], "context": 0}
+```
+
+- Avisos, con su `id`: `loading`, `step` por cada lote de frases, y `done` o `error`. Sin él, `ready` al arrancar y `memory` tras cada trabajo.
+- `done` trae `result`: `{"text": "Hello", "warnings": []}`, con los números que faltan en `warnings`.
+- `step` vuelve a empezar si hay frases que traducir otra vez: las que pierden una marca, o todas con `context`.
+- Si un trabajo falla, sigue con el siguiente. Otro `model` suelta el anterior; otros idiomas, no. Acaba al cerrarse la entrada; para cancelar hay que cerrar el proceso.
+
+`inferllm-rs translate list [DIR...]` escribe en JSON los modelos que hay en esas carpetas, con sus idiomas y los campos que admite cada uno. Un Qwen3.5 solo sale si su nombre dice `translate`.
+
 ## Como biblioteca
 
 ```rust

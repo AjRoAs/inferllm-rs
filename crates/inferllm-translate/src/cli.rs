@@ -1,6 +1,6 @@
 //! `inferllm-rs translate`: its options and what they do.
 
-use crate::{Glossary, Options, Protector, Translator};
+use crate::{Glossary, Options, Protector, Translator, Warning, serve};
 use forja::{DType, Setup};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -11,6 +11,11 @@ Traduce texto sin conexión con OPUS-MT, Hy-MT2, Index-Translate o MADLAD-400.
     inferllm-rs translate --from es --to en \"Hola, mundo.\"
     inferllm-rs translate --from en --to es -i entrada.txt -o salida.txt
     cat entrada.txt | inferllm-rs translate --from es --to en
+    inferllm-rs translate serve [-d ID] [--dtype TIPO] [--quant FORMATO]
+    inferllm-rs translate list [DIR...]
+
+serve deja el modelo en memoria y lee trabajos en JSON de la entrada estándar; list escribe en JSON
+los modelos que hay en DIR. Para traducir una de esas dos palabras: inferllm-rs translate ... -- serve
 
   -f, --from IDIOMA     idioma del texto (es, en...)
   -t, --to IDIOMA       idioma de la traducción
@@ -38,6 +43,11 @@ Traduce texto sin conexión con OPUS-MT, Hy-MT2, Index-Translate o MADLAD-400.
       --threads N       hilos de CPU
   -h, --help            esta ayuda
 ";
+
+/// A number that the translation lacks, for the user.
+pub(crate) fn told(w: &Warning) -> String {
+    format!("falta el número {} en la traducción: {:?} -> {:?}", w.number, w.source, w.translation)
+}
 
 fn models_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("TRANSLATE_RS_MODELS") {
@@ -72,6 +82,13 @@ pub fn run(mut args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let own = args.iter().position(|a| a == "--").unwrap_or(args.len());
     args[..own].iter_mut().filter(|a| *a == "-d").for_each(|a| *a = "--device".into());
     let mut setup = Setup::from_args(&mut args)?;
+    match args.first().map(String::as_str) {
+        Some("serve") if args.len() == 1 => return serve::serve(&setup),
+        Some("serve") => return Err(format!("serve: sobra {}", args[1]).into()),
+        Some("list") if args.len() == 1 => return serve::list(&[models]),
+        Some("list") => return serve::list(&args[1..].iter().map(PathBuf::from).collect::<Vec<_>>()),
+        _ => {}
+    }
     let mut args = args.into_iter();
     let mut only_text = false;
     while let Some(arg) = args.next() {
@@ -167,7 +184,7 @@ pub fn run(mut args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             Options { protector: Protector::new(keep), glossary: Glossary::new(glossary), context, join_lines };
         let out = translator.translate(&text, &options)?;
         for w in &out.warnings {
-            eprintln!("aviso: falta el número {} en la traducción: {:?} -> {:?}", w.number, w.source, w.translation);
+            eprintln!("aviso: {}", told(w));
         }
         out.text
     };

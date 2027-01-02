@@ -10,7 +10,8 @@ use crate::{Error, Language};
 use forja::{DType, Setup};
 use spm::Spm;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 pub enum Engine {
@@ -26,7 +27,7 @@ pub enum Words {
     /// the search is by text.
     Marian { spm: Spm, ids: HashMap<String, u32>, pieces: Vec<String>, unknown: u32 },
     /// One file for all the languages. The text starts with the token of the one to translate to.
-    T5 { spm: Spm, target: String },
+    T5 { spm: Spm, target: String, vocabulary: usize },
 }
 
 pub struct Translator {
@@ -38,11 +39,18 @@ pub struct Translator {
     /// Sentences translated at once. More are faster on a GPU, and take more memory. A language
     /// model takes them one by one.
     pub batch: usize,
+    /// Called after each batch with how many of the sentences are done, and how many there are. What
+    /// loses a mark is translated again, and counts again from the start.
+    pub progress: Option<Progress>,
+    path: PathBuf,
     on_cpu: bool,
     device: forja::Device,
     /// The type products compute in.
     compute: DType,
 }
+
+/// See [`Translator::progress`].
+pub type Progress = Box<dyn Fn(usize, usize) + Send + Sync>;
 
 fn spm(path: &Path) -> Result<Spm, Error> {
     let bytes = std::fs::read(path).map_err(|e| Error::File(path.to_path_buf(), e))?;
@@ -67,11 +75,8 @@ impl Translator {
             "t5" => {
                 let model = T5::load(path, &setup.clone().whole()?)?;
                 let spm = spm(&path.join("spiece.model"))?;
-                let target = format!("<2{}>", to.replace('-', "_"));
-                if spm.id(&target).is_none_or(|id| id as usize >= model.config.vocabulary) {
-                    return Err(Error::Language { code: to.into(), model: path.into() });
-                }
-                Engine::Pair { model: Box::new(model), words: Box::new(Words::T5 { spm, target }) }
+                let words = Words::T5 { spm, target: String::new(), vocabulary: model.config.vocabulary };
+                Engine::Pair { model: Box::new(model), words: Box::new(words) }
             }
             _ => Engine::Llm(Box::new(Llm::open(path, from, to, setup)?)),
         };
@@ -86,8 +91,39 @@ impl Translator {
             Engine::Pair { words, .. } if matches!(**words, Words::T5 { .. }) => 16,
             _ => 32,
         };
-        let (from, to) = (Language::from_code(from), Language::from_code(to));
-        Ok(Translator { engine, from, to, search, batch, on_cpu, device: setup.device.clone(), compute: setup.compute })
+        let mut translator = Translator {
+            engine,
+            from: Language::Other,
+            to: Language::Other,
+            search,
+            batch,
+            progress: None,
+            path: path.into(),
+            on_cpu,
+            device: setup.device.clone(),
+            compute: setup.compute,
+        };
+        translator.between(from, to)?;
+        Ok(translator)
+    }
+
+    /// Changes the languages, given by their codes, without reading the weights again. An OPUS-MT
+    /// has only its own pair, and takes any code.
+    pub fn between(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        match &mut self.engine {
+            Engine::Pair { words, .. } => {
+                if let Words::T5 { spm, target, vocabulary } = words.as_mut() {
+                    let token = format!("<2{}>", to.replace('-', "_"));
+                    if spm.id(&token).is_none_or(|id| id as usize >= *vocabulary) {
+                        return Err(Error::Language { code: to.into(), model: self.path.clone() });
+                    }
+                    *target = token;
+                }
+            }
+            Engine::Llm(llm) => llm.between(from, to, &self.path)?,
+        }
+        (self.from, self.to) = (Language::from_code(from), Language::from_code(to));
+        Ok(())
     }
 
     /// The tokens that the model reads to translate a text.
@@ -126,12 +162,22 @@ impl Translator {
 
     /// Hypotheses for every tokenized sentence, best first.
     pub fn hypotheses(&self, sentences: &[Vec<u32>]) -> Result<Vec<Vec<Hypothesis>>, Error> {
+        let done = Mutex::new(0);
+        let tell = |more: usize| {
+            if let Some(progress) = &self.progress {
+                // Held while telling, so that the numbers come in order.
+                let mut done = done.lock().unwrap();
+                *done += more;
+                progress(*done, sentences.len());
+            }
+        };
         let model = match &self.engine {
             Engine::Pair { model, .. } => model.as_ref(),
             Engine::Llm(llm) => {
                 let answer = |s: &Vec<u32>| {
                     let tokens = forja::autocast(self.compute, || llm.answer(s, self.search.max_length))?;
                     tidy(&self.device);
+                    tell(1);
                     Ok(vec![Hypothesis { tokens, score: 0.0 }])
                 };
                 return sentences.iter().map(answer).collect();
@@ -149,6 +195,7 @@ impl Translator {
             let batch: Vec<&[u32]> = group.iter().map(|&i| sentences[i].as_slice()).collect();
             let out = forja::autocast(self.compute, || self.search.run(model, &batch));
             tidy(&self.device);
+            tell(group.len());
             out
         };
         let groups: Vec<&[usize]> = order.chunks(self.batch.max(1)).collect();
@@ -196,6 +243,19 @@ impl Translator {
     }
 }
 
+/// The codes of the languages that a [`Words::T5`] can translate to, from its `spiece.model`.
+pub fn t5_languages(dir: &Path) -> Result<Vec<String>, Error> {
+    let spm = spm(&dir.join("spiece.model"))?;
+    let code = |id: u32| {
+        let code = spm.piece(id)?.text.strip_prefix("<2")?.strip_suffix('>')?;
+        // Others ask for a script, a country or a task.
+        let language = code.split('_').next()?;
+        let fine = (2..=3).contains(&language.len()) && language.chars().all(|c| c.is_ascii_lowercase());
+        fine.then(|| code.to_string())
+    };
+    Ok((0..spm.len() as u32).filter_map(code).collect())
+}
+
 impl Words {
     /// `vocab.json` and `source.spm`.
     fn marian(dir: &Path, vocabulary: usize) -> Result<Words, Error> {
@@ -222,7 +282,7 @@ impl Words {
                 spm.encode(text).into_iter().map(|t| id(t).unwrap_or(*unknown)).collect()
             }
             // As the reference: spaces in a row are one, and none at the end, where it would be a token.
-            Words::T5 { spm, target } => {
+            Words::T5 { spm, target, .. } => {
                 let words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
                 spm.encode_ids(&format!("{target} {}", words.join(" ")))
             }
