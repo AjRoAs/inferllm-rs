@@ -1,6 +1,6 @@
 # Arquitecturas: un archivo cada una
 
-Es la fase 1 del [plan](PLAN.md). **Hecho:** el registro, un archivo para cada una de las 64 de hoy, el error por tensores que nadie lee y el archivo externo (fase 1b). **Sin hacer:** las piezas que ninguna de esas 63 usa.
+Es la fase 1 del [plan](PLAN.md). **Hecho:** el registro, un archivo para cada una de las 73 de hoy, el error por tensores que nadie lee y el archivo externo (fase 1b). **Sin hacer:** las piezas que ninguna de esas 73 usa.
 
 ## ¿Se puede?
 
@@ -179,9 +179,9 @@ En **negrita**, las que ya funcionan.
 |---|---|---|---|
 | 1 | Ninguna o pequeñas: escalas, FFN sin compuerta, esquemas | 40 | **`llama`** (con Mixtral), **`gemma`**, **`gemma2`**, **`gemma3`**, **`hunyuan-dense`**, **`qwen2`**, **`qwen3`**, `aion`, `apertus`, **`arcee`**, `bitnet`, `chatglm`, `cogvlm`, `deci`, `domynedge`, **`ernie4_5`**, `exaone`, **`exaone4`**, **`glm4`**, `hrm_text`, `hunyuan_vl`, `internlm2`, `maincoder`, `muse-glimmer`, **`olmo2`**, `openelm`, `paddleocr`, `pangu-embedded`, `plamo`, `plamo3`, `qwen`, `qwen2vl`, `qwen3vl`, `ricursive`, **`seed_oss`**, `sensenova_u1`, **`smollm3`**, `spark2_5`, `talkie`, `xverse` |
 | 2 | LayerNorm, posiciones aprendidas, ALiBi | 21 | `baichuan`, `bloom`, `chameleon`, `codeshell`, **`cohere2`**, **`command-r`**, `falcon`, `gpt2`, **`gptneox`**, `jais`, `jais2`, `mpt`, **`nemotron`**, **`olmo`**, `orion`, **`phi2`**, `refact`, **`stablelm`**, `starcoder`, **`starcoder2`**, `vllm-decision2` |
-| 3 | Expertos en todas sus formas | 47 | **`mistral3`** (sin expertos), `afmoe`, `arctic`, `bailingmoe`, `bailingmoe2`, `beam`, `bienenelfe1`, `clef-omni`, **`cohere2moe`**, `dbrx`, `deepseek`, **`dots1`**, `ergo`, **`ernie4_5-moe`**, `exaone-moe`, `flint`, **`glm4moe`**, **`gpt-oss`**, **`granite`** (sin expertos), `granite_swa`, **`granitemoe`**, `graniteswitch`, `grok`, `grovemoe`, `hunyuan-moe`, `hy_v3`, `k2-horizon`, `kolibri1`, `laguna`, `llama4`, `maion-coder`, `maple`, `mellum`, `mimo2`, `minicpm`, `minicpm5_moe`, `minimax-m2`, `minimax-m3`, `muse-spark`, **`olmoe`**, **`phi3`** (hasta 4K o 16K), `phimoe`, **`qwen2moe`**, **`qwen3moe`**, `qwen3vlmoe`, `smallthinker`, `step35` |
+| 3 | Expertos en todas sus formas | 47 | **`mistral3`** (sin expertos), `afmoe`, `arctic`, `bailingmoe`, `bailingmoe2`, `beam`, `bienenelfe1`, `clef-omni`, **`cohere2moe`**, `dbrx`, `deepseek`, **`dots1`**, `ergo`, **`ernie4_5-moe`**, **`exaone-moe`**, **`flint`**, **`glm4moe`**, **`gpt-oss`**, **`granite`** (sin expertos), **`granite_swa`**, **`granitemoe`**, `graniteswitch`, `grok`, `grovemoe`, **`hunyuan-moe`**, **`hy_v3`**, `k2-horizon`, `kolibri1`, `laguna`, `llama4`, `maion-coder`, `maple`, **`mellum`**, `mimo2`, `minicpm`, `minicpm5_moe`, **`minimax-m2`**, `minimax-m3`, `muse-spark`, **`olmoe`**, **`phi3`** (hasta 4K o 16K), `phimoe`, **`qwen2moe`**, **`qwen3moe`**, `qwen3vlmoe`, `smallthinker`, `step35` |
 | 4 | Sin máscara causal, atención cruzada, difusión de texto | 16 | **`bert`**, **`dream`**, **`eurobert`**, **`gemma-embedding`**, **`jina-bert-v2`**, **`jina-bert-v3`**, `llama-embed`, **`llada`**, **`llada-moe`**, **`modern-bert`**, **`neo-bert`**, **`nomic-bert`**, **`nomic-bert-moe`**, **`rnd1`**, **`t5`**, **`t5encoder`** |
-| 5 | MLA | 5 | **`deepseek2`** (con V3), `deepseek2-ocr`, `minicpm3`, `mistral4`, `plm` |
+| 5 | MLA | 5 | **`deepseek2`** (con V3), `deepseek2-ocr`, `minicpm3`, **`mistral4`**, `plm` |
 | 6 | Estados recurrentes: Mamba 2, RWKV, delta, KDA, convolución corta | 28 | **`mamba`**, **`mamba2`**, **`rwkv7`**, **`granitehybrid`**, **`falcon-h1`**, **`jamba`**, **`qwen35`**, **`qwen35moe`**, **`qwen3next`**, `arwkv7`, `bailingmoe3`, `clef`, `clover_moe`, `inkling2`, `inkling2_loop`, `kimi-linear`, **`lfm2`**, **`lfm2moe`**, **`lfm3`**, `metis16`, `minimax-01`, `nemotron_h`, `nemotron_h_moe`, `plamo2`, `quark`, `rwkv6`, `rwkv6qwen2`, `zaya1` |
 | 7 | Embeddings por capa, capas en bucle | 4 | `gemma-embedding2`, `gemma3n`, **`gemma4`**, `nanbeige` |
 | 8 | Atención dispersa, hiperconexiones, engram | 18 | `clef2`, `deepseek32`, `deepseek4`, `deepseek41`, `dots3note`, `glm-dsa`, `glm-loop`, `glm5-next`, `hy_v4`, `hy_v4_flash`, `kimi-k3`, `kimi-k31`, `limite`, `mistral-large4`, `nemochonk`, **`qwen4exp`**, `raon1`, `xing4_0` |
@@ -210,6 +210,31 @@ También están en nivel `pequeño`, comprobadas del mismo modo (el GGUF de llam
 - **Las capas que adivinan varios tokens** (`nextn`, MTP) de DeepSeek V3 y GLM no se usan.
 - **`gpt-oss`** tiene en cada cabeza una puntuación fija que no mira a ningún token (`self_attn.sinks`). Sus pesos MXFP4 se leen del GGUF. El directorio de Hugging Face que los trae empaquetados (`gate_up_proj_blocks` y `_scales`, como los publicados) es un error: usa el GGUF. Uno en `bf16` o `f32` sí se abre. El servidor separa sus [canales](API.md#conversación); `chat` los enseña con sus marcas.
 - **`deepseek`** (V1) no está: transformers 5.27 no tiene su clase.
+
+### Expertos añadidos el 2-1-2027
+
+En nivel `pequeño`: a menos de 1e-4 de transformers en `f64`, también por partes, token a token y varios textos a la vez, en CPU, CUDA, Vulkan y OpenCL. llama.cpp, con el GGUF que escribe `convert`, se queda a 2,4e-5 o menos. El tokenizador publicado de cada una da los mismos tokens que `tokenizers` en 26 a 46 textos.
+
+| | Qué tiene de especial |
+|---|---|
+| `hunyuan-moe` | `q` y `k` giran antes de normalizarse; RoPE con la base ampliada por `alpha`; un experto compartido |
+| `minimax-m2` | La norma de `q` y `k` es de todas las cabezas juntas; expertos con sigmoide y sesgo en todas las capas; gira media cabeza |
+| `hy_v3` | Como Qwen3, con la primera capa densa; expertos con sigmoide, sesgo y escala, y uno compartido |
+| `mellum` | Qwen3 con expertos; tres de cada cuatro capas tienen ventana y posiciones propias, sin YaRN |
+| `exaone-moe` | Primera capa densa; tres de cada cuatro tienen ventana y las demás no giran |
+| `flint` | Dos capas densas; cada cabeza puede no atender a nada, como en `gpt-oss`; las capas sin ventana no giran |
+| `mistral4` | El grafo de `deepseek2`, con MLA, y consultas que crecen con la posición |
+| `granite_swa` | Granite con ventana de 128 en casi todas las capas y cabezas que pueden no atender a nada; con expertos o sin ellos, y puede tener capas sin posiciones |
+
+- **Donde llama.cpp da otros logits:**
+  - **`mistral4`:** su convertidor no escribe cuánto crecen las consultas, y en 5 GGUF publicados falta. El modelo pequeño se separa 0,32. Aquí, si falta, se usa el 0,1 de su `config.json`; en el publicado se nota desde la posición 8192.
+  - **`granite_swa` con `layer_rope_theta`:** su convertidor lo pierde, y ese GGUF da otros logits (0,60) también aquí, sin que se pueda avisar. Los publicados no usan ese campo.
+- **Tokenizador de Granite Swash:** transformers 5 no respeta el `tokenizer.json` publicado y corta los números de otra forma, y el convertidor de llama.cpp lo hereda. Aquí, desde el directorio se sigue `tokenizer.json`, y desde ese GGUF, lo que dice el GGUF. No se sabe con cuál se entrenó.
+- **Hunyuan-A13B** para también en el token 127967 según `generation_config.json`, que no se lee: ese token no corta el texto.
+- **Flint** acaba su turno en `<|user|>`, `<|observation|>` y `<|developer|>`.
+- **Son un error:** el FP8 de MiniMax M2 y Mistral Small 4; otro router que el publicado; capas densas que no estén al principio; `exaone-moe` sin ventana; `mellum` con posiciones escaladas en las capas con ventana; `mistral4` sin YaRN o sin `llama_4_scaling_beta`; `granite_swa` con varias bases en `layer_rope_theta`; y `hunyuan-moe` con ajustes distintos en cada capa.
+
+### Las demás
 
 Las diez que leen en los dos sentidos (`bert`, `neo-bert`, `nomic-bert`, `nomic-bert-moe`, `modern-bert`, `eurobert`, `jina-bert-v2`, `jina-bert-v3`, `t5encoder` y `gemma-embedding`) no escriben: dan el vector de un texto, la puntuación de un par o la probabilidad de cada clase.
 

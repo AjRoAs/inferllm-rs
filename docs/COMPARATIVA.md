@@ -13,7 +13,7 @@ A 1 de enero de 2027. La columna de llama.cpp sale de leer sus fuentes (las de l
 | Familia | Funciona | Falta ❌ |
 |---|---|---|
 | LLaMA y derivados (Falcon 3, SmolLM 2, DeepSeek Coder) | ✅ `llama` | LLaMA 4 |
-| Mistral | ✅ Mistral, Ministral 3 · 🟡 Mixtral | Mistral 4, Mistral Large 4 |
+| Mistral | ✅ Mistral, Ministral 3 · 🟡 Mixtral, Mistral Small 4 | Mistral Large 4 |
 | Qwen | ✅ Qwen 2.5, Qwen 3, Qwen 3.5 (4B), Qwen 4 (35B-A3B) · 🟡 Qwen3-MoE (uno de 0,6B funciona, sin comparar su texto), Qwen2-MoE, Qwen 3.5 MoE (35B-A3B) y Qwen3-Next, estos dos solo con 5 capas | los de imagen |
 | Gemma | ✅ 1, 2, 3 y 4 (E2B) · 🟡 Gemma 4 E4B, 26B (con expertos) y 31B | 3n |
 | DeepSeek | ✅ V2 · 🟡 V3, R1 | V1, V3.2, V4 |
@@ -22,14 +22,14 @@ A 1 de enero de 2027. La columna de llama.cpp sale de leer sus fuentes (las de l
 | Phi | 🟡 Phi 2, Phi 3 (hasta 4K o 16K) | Phi 3 de 128K, Phi MoE |
 | Cohere | 🟡 Command R, Command R7B (`cohere2`), `cohere2moe` | |
 | AllenAI | ✅ OLMo 2 · 🟡 OLMo, OLMo 3, OLMoE | |
-| IBM Granite | ✅ Granite 4, denso e híbrido (4 H), y Granite 3 con expertos · 🟡 Granite 3 | Granite Switch y SWA |
+| IBM Granite | ✅ Granite 4, denso e híbrido (4 H), y Granite 3 con expertos · 🟡 Granite 3, Granite Swash | Granite Switch |
 | Baidu ERNIE 4.5 | ✅ denso · 🟡 con expertos | |
 | NVIDIA | ✅ Dory 2.0 (llama.cpp, en un pull request) · 🟡 Nemotron | Nemotron-H |
-| LG EXAONE | 🟡 EXAONE 4 | EXAONE 3, MoE |
+| LG EXAONE | 🟡 EXAONE 4, K-EXAONE | EXAONE 3 |
 | Stability y EleutherAI | ✅ Pythia (`gptneox`), StableLM 2 | |
 | Código | 🟡 StarCoder 2 | StarCoder 1, CodeShell, Refact |
 | Otras densas | 🟡 SmolLM 3, Seed-OSS, Arcee, Hunyuan (Hy-MT2) | InternLM 2, Baichuan, Bloom, MPT, Orion... |
-| Otros expertos | 🟡 dots.llm1 | MiniMax, Kimi, Grok, DBRX, Hunyuan MoE... |
+| Otros expertos | 🟡 dots.llm1, MiniMax M2, Hunyuan-A13B, Hy3, Mellum 2, Flint | MiniMax M3, Kimi, Grok, DBRX... |
 | Recurrentes | ✅ Mamba, Mamba 2, RWKV 7 | RWKV 6, Kimi Linear |
 | Híbridas | ✅ Falcon-H1, Jamba, LFM2 y LFM2.5 (350M, 1.2B y 8B-A1B), LFM3 (1.7B) | Plamo 2, Zaya |
 | Encoders y embeddings | ✅ BERT, RoBERTa, XLM-R, ModernBERT, NeoBERT, Nomic Embed v1.5 y v2, EuroBERT, Jina v2 y v3, Sentence-T5, EmbeddingGemma, Qwen3-Embedding | |
