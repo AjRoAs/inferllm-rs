@@ -12,7 +12,7 @@ const WIDE: usize = 62;
 pub(super) const ARCH: Arch = Arch {
     name: "gemma3",
     hugging_face: &["gemma3_text"],
-    outer: Some(("gemma3", "gemma3_text")),
+    outer: &[("gemma3", "gemma3_text")],
     build: |k| {
         let window = k.num("attention.sliding_window").map(|w| w as usize);
         let mut c = gemma::windowed(k, window, 6, WIDE)?;

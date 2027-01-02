@@ -6,7 +6,8 @@
 //! in [`Config`] or in which tensors the file has: biases on the projections (Qwen2), RMSNorm on
 //! each query and key head (Qwen3, Gemma 3), RMSNorm after each block (Gemma 2 and 3). Others have
 //! LayerNorm, attention and feed-forward side by side, or a feed-forward layer without a gate. Three of
-//! every four layers of Qwen3.5 have linear attention instead: see [`crate::delta`].
+//! every four layers of Qwen3.5 have linear attention instead: see [`crate::delta`]. Those of Qwen4 have several states side by
+//! side: see [`crate::hyper`].
 //!
 //! Each layer computes where its weights are, so they may be on several devices: see
 //! [`crate::Source::place`].
@@ -26,9 +27,12 @@ pub use inferllm_base::Passage;
 use crate::arch::{self, Keys};
 use crate::delta::{DeltaNet, DeltaShape, DeltaState};
 use crate::dory::{LoopShape, Looped};
+use crate::engram::{Engram, EngramLayer, EngramShape};
+use crate::hyper::{Hyper, HyperShape};
 use crate::latent::{Latent, LatentShape};
 use crate::mamba::{MambaState, Place, Recurrent, RecurrentLayer};
 use crate::source::{Metadata, ROPE_FACTORS, WORK};
+use crate::sparse::{self, Chosen, Sparse, SparseShape};
 use embed::{After, First};
 use forja::io::gguf::{Gguf, Value};
 use forja::io::{Adapter, LowRank, Pager, Residents, Uses, Weight, Weights};
@@ -276,6 +280,12 @@ pub struct Config {
     pub delta: Option<(DeltaShape, Vec<bool>)>,
     /// The layers with Mamba or RWKV, if there are.
     pub recurrent: Option<Recurrent>,
+    /// The states that go side by side in place of one, and what reads them in place of the norms (Qwen4).
+    pub hyper: Option<HyperShape>,
+    /// Attention goes only to the tokens that an index chooses (Qwen4).
+    pub sparse: Option<SparseShape>,
+    /// The table of the last tokens that a layer reads (Qwen4).
+    pub engram: Option<EngramShape>,
     /// Mixture of Experts feed-forward settings, if `expert_count > 0`.
     pub moe: Option<MoeConfig>,
     /// The multi-head latent attention of DeepSeek, whose heads share keys and values. `head_dim` is then the size of a
@@ -336,7 +346,14 @@ impl Config {
         let (kv_heads, head, local) = self.local_heads.map_or((0, 0, 0), |(kv_heads, head)| (kv_heads, head, windows));
         let [key, value] = self.cached();
         let global = part(self.kv_heads, key, all - local)?.checked_add(part(self.kv_heads, value, all - local)?)?;
-        global.checked_add(part(kv_heads, head, local)?.checked_mul(2)?)
+        // The key of a group, and the value beside it.
+        let index = self.sparse.map_or(0, |s| (4 * (s.key + 1)).div_ceil(s.ratio) * all);
+        global.checked_add(index)?.checked_add(part(kv_heads, head, local)?.checked_mul(2)?)
+    }
+
+    /// The values of a state between two layers.
+    pub(crate) fn wide(&self) -> usize {
+        self.embd * self.hyper.map_or(1, |h| h.count)
     }
 
     /// How many layers have keys and values, or a state, of their own: the first ones.
@@ -434,6 +451,9 @@ impl Config {
             rotate_first: false,
             delta: None,
             recurrent: None,
+            hyper: None,
+            sparse: None,
+            engram: None,
             moe: None,
             latent: None,
             sinks: false,
@@ -746,7 +766,7 @@ impl Linear {
     }
 
     /// A matrix outside of the layers, if the file has it.
-    fn outside(w: &Reader, name: &str) -> Result<Option<Linear>> {
+    pub(crate) fn outside(w: &Reader, name: &str) -> Result<Option<Linear>> {
         let weight = format!("{name}.weight");
         if !w.contains(&weight) {
             return Ok(None);
@@ -756,7 +776,12 @@ impl Linear {
 
     /// The matrix `name` of layer `i`, and its bias, as several: what each one is called and how many rows it has.
     pub(crate) fn split<const N: usize>(w: &Reader, i: usize, name: &str, parts: [(&str, usize); N]) -> Result<[Linear; N]> {
-        let whole = Linear::load(w, i, name)?;
+        Linear::load(w, i, name)?.parts(parts.map(|(name, rows)| (format!("blk.{i}.{name}"), rows)))
+    }
+
+    /// This one as several: the name of each, and its rows.
+    pub(crate) fn parts<const N: usize>(self, parts: [(String, usize); N]) -> Result<[Linear; N]> {
+        let whole = self;
         let (rows, want) = (whole.weight.shape()[0], parts.iter().map(|p| p.1).sum::<usize>());
         if rows != want {
             return Err(Error::Format(format!("{} has {rows} rows, and not {want}", whole.name)));
@@ -764,7 +789,7 @@ impl Linear {
         let (mut at, mut all) = (0, Vec::new());
         for (name, rows) in parts {
             all.push(Linear {
-                name: format!("blk.{i}.{name}.weight"),
+                name: format!("{name}.weight"),
                 weight: whole.weight.rows(at, rows)?,
                 bias: whole.bias.as_ref().map(|b| b.narrow(0, at, rows)),
             });
@@ -856,6 +881,8 @@ pub(crate) struct Attention {
     pub gated: bool,
     /// See [`Config::unrotated`].
     pub rotates: bool,
+    /// See [`Config::sparse`].
+    pub sparse: Option<Box<Sparse>>,
 }
 
 /// What lets a token see the ones before.
@@ -1303,6 +1330,10 @@ pub(crate) struct Layer {
     pub ffn_post_norm: Option<Norm>,
     /// See [`Config::layer_inputs`].
     pub inputs: Option<LayerInput>,
+    /// What reads the states before attention and before the feed-forward layer: see [`Config::hyper`].
+    pub hyper: Option<Box<[Hyper; 2]>>,
+    /// See [`Config::engram`].
+    pub engram: Option<Box<EngramLayer>>,
     /// What its state is multiplied by at the end.
     pub scale: Option<f32>,
     /// How far back it sees: see [`Config::windows`].
@@ -1405,6 +1436,7 @@ impl Layer {
                     gate: c.head_gates.then(|| linear("attn_gate")).transpose()?,
                     gated: c.delta.is_some(),
                     rotates: !c.unrotated[like],
+                    sparse: c.sparse.as_ref().map(|s| Sparse::load(w, i, c, s).map(Box::new)).transpose()?,
                 })
             }
         };
@@ -1426,6 +1458,8 @@ impl Layer {
                 feed: Feed::None,
                 ffn_post_norm: None,
                 inputs: None,
+                hyper: None,
+                engram: None,
                 scale: None,
                 window: None,
             });
@@ -1472,6 +1506,14 @@ impl Layer {
             feed,
             ffn_post_norm: if c.norm_after { norm("layer_output_norm")? } else { find("post_ffw_norm")? },
             inputs: if c.layer_inputs > 0 { Some(LayerInput::load(w, i, c)?) } else { None },
+            hyper: match &c.hyper {
+                Some(h) => Some(Box::new([Hyper::load(w, &p("hc_attn"), c, h)?, Hyper::load(w, &p("hc_ffn"), c, h)?])),
+                None => None,
+            },
+            engram: match &c.engram {
+                Some(e) if e.layer == like => Some(Box::new(EngramLayer::load(w, i, c, e)?)),
+                _ => None,
+            },
             scale: w.find(&p("layer_output_scale.weight"))?.map(|t| t.to_dtype(DType::F32).to_vec()[0]),
             window: c.windows[like],
         })
@@ -1513,12 +1555,15 @@ impl Layer {
             Mixer::Attention(a) => {
                 [&mut a.q_norm, &mut a.k_norm, &mut a.v_norm].into_iter().flatten().for_each(|n| *n = n.to_device(device));
                 a.sinks.iter_mut().for_each(there);
+                a.sparse.iter_mut().flat_map(|s| s.tensors()).for_each(there);
             }
             Mixer::Delta(d) => d.tensors().for_each(there),
             Mixer::Recurrent(m) => m.tensors().into_iter().for_each(there),
             Mixer::Latent(l) => l.tensors().for_each(there),
         }
         all.beside.iter_mut().flat_map(|m| m.tensors()).for_each(there);
+        all.hyper.iter_mut().flat_map(|h| h.iter_mut()).flat_map(Hyper::tensors).for_each(there);
+        all.engram.iter_mut().flat_map(|e| e.tensors()).for_each(there);
         let norms = [&mut all.attn_norm, &mut all.attn_post_norm, &mut all.again, &mut all.ffn_norm, &mut all.ffn_post_norm];
         norms.into_iter().flatten().chain(all.inputs.iter_mut().map(|i| &mut i.norm)).for_each(|n| *n = n.to_device(device));
         all
@@ -1532,6 +1577,11 @@ impl Layer {
         };
         all.extend(self.beside.iter().flat_map(|m| m.linears()));
         all.extend(self.inputs.iter().flat_map(|i| [&i.gate, &i.out]));
+        if let Mixer::Attention(Attention { sparse: Some(s), .. }) = &self.mixer {
+            all.extend(s.linears());
+        }
+        all.extend(self.hyper.iter().flat_map(|h| h.iter()).flat_map(Hyper::linears));
+        all.extend(self.engram.iter().flat_map(|e| e.linears()));
         match &self.feed {
             Feed::Dense { gate, up, down } => all.extend(gate.iter().chain([up, down])),
             Feed::Moe(m) => {
@@ -1552,7 +1602,10 @@ impl Layer {
     }
     pub fn linears_mut(&mut self) -> Vec<&mut Linear> {
         let mut all = match &mut self.mixer {
-            Mixer::Attention(a) => [Some(&mut a.q), a.k.as_mut(), a.v.as_mut(), a.gate.as_mut(), Some(&mut a.out)].into_iter().flatten().collect(),
+            Mixer::Attention(a) => {
+                let own = [Some(&mut a.q), a.k.as_mut(), a.v.as_mut(), a.gate.as_mut(), Some(&mut a.out)];
+                own.into_iter().flatten().chain(a.sparse.iter_mut().flat_map(|s| s.linears_mut())).collect::<Vec<_>>()
+            }
             Mixer::Delta(d) => {
                 [Some(&mut d.qkv), d.gate.as_mut(), Some(&mut d.beta), d.alpha.as_mut(), Some(&mut d.out)].into_iter().flatten().collect()
             }
@@ -1561,6 +1614,8 @@ impl Layer {
         };
         all.extend(self.beside.iter_mut().flat_map(|m| m.linears_mut()));
         all.extend(self.inputs.iter_mut().flat_map(|i| [&mut i.gate, &mut i.out]));
+        all.extend(self.hyper.iter_mut().flat_map(|h| h.iter_mut()).flat_map(Hyper::linears_mut));
+        all.extend(self.engram.iter_mut().flat_map(|e| e.linears_mut()));
         match &mut self.feed {
             Feed::Dense { gate, up, down } => all.extend(gate.iter_mut().chain([up, down])),
             Feed::Moe(m) => {
@@ -1594,6 +1649,9 @@ pub struct Model {
     first: First,
     /// See [`Config::layer_inputs`].
     inputs: Option<LayerInputs>,
+    /// What joins the states after the last layer: see [`Config::hyper`].
+    joins: Option<Hyper>,
+    engram: Option<Engram>,
     after: After,
     /// None if they are in `looped`.
     pub(crate) layers: Vec<Layer>,
@@ -1809,6 +1867,8 @@ impl Session {
         let caches = self.caches.iter().enumerate().map(|(i, c)| c.to_device(device(i))).collect();
         let mut new = Session { caches, places: HashMap::new(), ..self.clone() };
         new.states().for_each(|(i, t)| *t = t.to_device(device(i)));
+        let all = new.points.iter_mut().map(|p| &mut p.deltas).chain([&mut new.deltas]);
+        all.flat_map(|deltas| deltas.iter_mut().enumerate()).for_each(|(i, d)| d.index.keys = d.index.keys.to_device(device(i)));
         // A model of this kind is on one device.
         for s in new.written.iter_mut().map(|w| &mut w.session) {
             s.caches.iter_mut().for_each(|c| *c = c.to_device(device(0)));
@@ -1827,7 +1887,9 @@ impl Session {
     pub fn bytes(&self) -> usize {
         let states: usize = self.clone().states().map(|(_, t)| t.dtype().bytes(t.len())).sum();
         let crossed = self.crossed.iter().flat_map(|(k, v)| [k, v]).map(|t| t.dtype().bytes(t.len())).sum::<usize>();
-        states + crossed + self.caches.iter().map(KvCache::bytes).sum::<usize>() + self.written.as_ref().map_or(0, |w| w.session.bytes())
+        let deltas = self.points.iter().map(|p| &p.deltas).chain([&self.deltas]);
+        let indexes = deltas.flatten().map(|d| d.index.keys.bytes()).sum::<usize>();
+        states + indexes + crossed + self.caches.iter().map(KvCache::bytes).sum::<usize>() + self.written.as_ref().map_or(0, |w| w.session.bytes())
     }
     /// Its tensors by name, for a file, and the positions of its points if it needs them. `like` is as for
     /// [`Session::unpack`].
@@ -1835,6 +1897,10 @@ impl Session {
         let mut all = BTreeMap::new();
         for (i, (k, v)) in self.caches.iter().enumerate().filter_map(|(i, c)| Some((i, c.get()?))) {
             all.extend([(format!("{i}.k"), stored(k)), (format!("{i}.v"), stored(v))]);
+        }
+        // Those of a point are the first ones of these.
+        for (i, (keys, _)) in self.deltas.iter().enumerate().filter_map(|(i, d)| Some((i, d.index.keys.get()?))) {
+            all.insert(format!("{i}.index"), keys);
         }
         let mut lens = like.clone();
         lens.points.clear();
@@ -1874,6 +1940,23 @@ impl Session {
         new.points = points.iter().take(POINTS).map(point).collect();
         for (n, (_, t)) in new.states().enumerate() {
             *t = take(format!("state.{n}"), t.dtype(), t.shape())?;
+        }
+        for (i, delta) in like.deltas.iter().enumerate() {
+            let (Some(shape), groups) = (delta.index.shape, delta.index.groups(len)) else { continue };
+            let keys = match groups {
+                0 => KvCache::new(),
+                _ => {
+                    let keys = take(format!("{i}.index"), DType::F32, &[1, 1, groups, shape.key])?;
+                    let values = keys.narrow(3, 0, 1);
+                    KvCache::of(keys, values)
+                }
+            };
+            for p in &mut new.points {
+                let mut part = keys.clone();
+                part.truncate(delta.index.groups(p.len));
+                p.deltas[i].index.keys = part;
+            }
+            new.deltas[i].index.keys = keys;
         }
         match all.keys().next() {
             Some(name) => Err(Error::Format(format!("{name} is not of the model"))),
@@ -1939,6 +2022,23 @@ struct Own<'a> {
 }
 
 impl<'a> Shares<'a> {
+    /// The tokens that the rows of each sequence attend to: see [`Sparse::choose`].
+    fn choose(&mut self, c: &Config, layer: &Sparse, h: &Tensor, tables: &Tables) -> Vec<Option<Chosen>> {
+        assert!(self.pool.is_none(), "a pool has no state for these layers");
+        let (mut at, one) = (0, self.own.len() == 1);
+        let each = self.own.iter_mut().map(|own| {
+            let index = &mut own.delta.as_mut().expect("sparse attention has a state").index;
+            at += own.rows;
+            if one {
+                return layer.choose(c, h, tables, own.cache.len(), index);
+            }
+            let part = |t: &Tensor| t.narrow(0, at - own.rows, own.rows);
+            let (cos, sin) = &**tables;
+            layer.choose(c, &part(h), &(part(cos), part(sin)), own.cache.len(), index)
+        });
+        each.collect()
+    }
+
     /// What `layer` gives for the rows of each sequence, whose states change.
     fn recurrent(&mut self, layer: &RecurrentLayer, h: &Tensor) -> Tensor {
         assert!(self.pool.is_none(), "a pool has no state for these layers");
@@ -1989,8 +2089,8 @@ impl<'a> Shares<'a> {
     }
 
     /// The attention of queries, keys and values `[1, heads, rows, size]`, with the caches of each sequence, and with
-    /// the scores of attending to nothing if there are.
-    pub fn attention(&mut self, qkv: [&Tensor; 3], sinks: Option<&Tensor>, apart: Option<&Apart>, options: &AttentionOptions) -> Tensor {
+    /// the scores of attending to nothing if there are. `chosen` is what [`Shares::choose`] gave.
+    pub fn attention(&mut self, qkv: [&Tensor; 3], sinks: Option<&Tensor>, apart: Option<&Apart>, chosen: Option<&[Option<Chosen>]>, options: &AttentionOptions) -> Tensor {
         let t = qkv[0].shape()[2];
         // The rows from `at` on, without a copy if they are all.
         let part = |at: usize, rows: usize| qkv.map(|x| if rows == t { x.clone() } else { x.narrow(2, at, rows) });
@@ -2006,6 +2106,9 @@ impl<'a> Shares<'a> {
         for (i, own) in self.own.iter_mut().enumerate() {
             let [q, k, v] = part(at, own.rows);
             all.push(match sinks {
+                _ if let Some(Some(chosen)) = chosen.map(|all| &all[i]) => {
+                    sparse::attend(own.cache, [&q, &k, &v], chosen, options)
+                }
                 _ if let (true, Some(Apart::Next(each))) = (options.causal, apart) => {
                     let (k, v) = own.cache.append(&k, &v);
                     attention_with(&q, &k, &v, Some(&each[i]), options)
@@ -2182,7 +2285,21 @@ impl Config {
             Some(scale) => x + &(&normed(&y, norm) * scale),
             None => x + &normed(&y, norm),
         };
-        let h = normed(x, &layer.attn_norm);
+        let taken = layer.engram.as_ref().map(|e| {
+            let (found, mut at) = (shares.inputs.clone().expect("what the table has of each token"), 0);
+            let each = shares.own.iter_mut().map(|own| {
+                let state = own.delta.as_mut().expect("the layer has a state");
+                at += own.rows;
+                let part = |t: &Tensor| t.narrow(0, at - own.rows, own.rows);
+                e.forward(self, &part(x), &part(&found), state)
+            });
+            joined(each.collect(), 0)
+        });
+        let x = taken.as_ref().unwrap_or(x);
+        let (h, inject) = match &layer.hyper {
+            Some(hyper) => hyper[0].mix(x, self.eps),
+            None => (normed(x, &layer.attn_norm), None),
+        };
         let a = match (&layer.mixer, &self.delta) {
             (Mixer::Attention(a), _) => {
                 let seen = self.heads(a, layer.window, &h, places, shares);
@@ -2225,7 +2342,10 @@ impl Config {
             None => a?,
         };
         let before = pick(x);
-        let x = sum(&before, a, &layer.attn_post_norm);
+        let x = match &inject {
+            Some(inject) => Hyper::add(&before, &a, &pick(inject)),
+            None => sum(&before, a, &layer.attn_post_norm),
+        };
         let x = if layer.again.is_some() { sum(&before, x, &layer.again) } else { x };
         let x = match &layer.cross {
             Some(cross) => &x + &cross.forward(self, &x, shares),
@@ -2234,12 +2354,22 @@ impl Config {
         if matches!(layer.feed, Feed::None) {
             return Some(x);
         }
+        let mut inject = None;
         let h = match self.flow {
+            _ if let Some(hyper) = &layer.hyper => {
+                let (h, more) = hyper[1].mix(&x, self.eps);
+                inject = more;
+                h
+            }
             Flow::Serial => normed(&x, &layer.ffn_norm),
             Flow::Parallel => pick(&h),
             Flow::ParallelTwoNorms => normed(&before, &layer.ffn_norm),
         };
-        let mut x = sum(&x, self.feed(layer, &h), &layer.ffn_post_norm);
+        let y = self.feed(layer, &h);
+        let mut x = match &inject {
+            Some(inject) => Hyper::add(&x, &y, inject),
+            None => sum(&x, y, &layer.ffn_post_norm),
+        };
         if let Some(input) = &layer.inputs {
             let of = pick(shares.inputs.as_ref().expect("what the layer gets of each token"));
             let y = input.out.forward(&(&self.activation.of(&input.gate.forward(&x)) * &of));
@@ -2299,6 +2429,7 @@ impl Config {
                 None => rotate(&x),
             }
         };
+        let chosen = layer.sparse.as_ref().map(|s| shares.choose(c, s, h, tables));
         let mut q = ready(split(whole(q, &layer.q_norm), c.heads), &layer.q_norm);
         if let Some(growth) = &places.growth {
             q = &q * growth;
@@ -2310,7 +2441,7 @@ impl Config {
                 let v = layer.v.as_ref().map_or_else(|| k.clone(), |v| clamped(v.forward(h)));
                 let v = split(c.values(layer, v), layer.kv_heads);
                 let k = ready(split(whole(k, &layer.k_norm), layer.kv_heads), &layer.k_norm);
-                shares.attention([&q, &k, &v], layer.sinks.as_ref(), places.apart.as_ref(), &options)
+                shares.attention([&q, &k, &v], layer.sinks.as_ref(), places.apart.as_ref(), chosen.as_deref(), &options)
             }
         };
         let mut a = a.permute(&[0, 2, 1, 3]).reshape(&[t, c.heads * hd]);
@@ -2338,7 +2469,7 @@ impl Config {
         options: &AttentionOptions,
         shares: &mut Shares,
     ) -> Option<Tensor> {
-        if !self.causal || places.apart.is_some() || layer.gated || layer.sinks.is_some() || places.growth.is_some() || self.clamp.is_some() || shares.pool.iter().len() + shares.own.len() != 1 {
+        if !self.causal || places.apart.is_some() || layer.gated || layer.sparse.is_some() || layer.sinks.is_some() || places.growth.is_some() || self.clamp.is_some() || shares.pool.iter().len() + shares.own.len() != 1 {
             return None;
         }
         let key = layer.k.as_ref()?;
@@ -2465,11 +2596,13 @@ impl Model {
             // NeoBERT has it there and the rest outside.
             true if w.contains("enc.output_norm.weight") => Norm::load(w, "enc.output_norm", &config, device)?,
             true => Norm::load(&w.within(config.within), config.last_norm, &config, device)?,
-            // Only for its device.
+            // Only for its device, which that of `joins` has too.
             false => Norm { scale: Tensor::ones(&[1], device), shift: None },
         };
         let first = First::load(w, &config)?;
         let inputs = if config.layer_inputs > 0 { Some(LayerInputs::load(w, &config)?) } else { None };
+        let joins = config.hyper.as_ref().map(|h| Hyper::load(w, "output_hc", &config, h)).transpose()?;
+        let engram = config.engram.as_ref().map(|e| Engram::load(w, e)).transpose()?;
         let after = After::load(w)?;
         after.name(&mut config.labels)?;
         // Tied embeddings when there is no separate output matrix.
@@ -2488,6 +2621,8 @@ impl Model {
                 output: output.clone(),
                 first: First::default(),
                 inputs: None,
+                joins: None,
+                engram: None,
                 after: After::default(),
                 layers,
                 looped: None,
@@ -2506,6 +2641,8 @@ impl Model {
             output,
             first,
             inputs,
+            joins,
+            engram,
             after,
             layers,
             looped,
@@ -2800,6 +2937,8 @@ impl Model {
             output,
             first: self.first.clone(),
             inputs: self.inputs.clone(),
+            joins: self.joins.clone(),
+            engram: self.engram.clone(),
             after: self.after.clone(),
             layers,
             looped: None,
@@ -2949,7 +3088,7 @@ impl Model {
         if let Err(why) = self.continues() {
             panic!("{why}");
         }
-        if self.looped.is_some() || cache.is_some() || self.config.sharing > 0 || self.inputs.is_some() {
+        if self.looped.is_some() || cache.is_some() || self.config.sharing > 0 || self.inputs.is_some() || self.config.hyper.is_some() {
             let wanted = Vec::from_iter(first as u32..(first + count) as u32);
             let own = &mut [(tokens.len(), &mut self.session(cache))];
             let x = self.layers((self.embed(tokens), tokens), None, own, 0, None, &wanted);
@@ -2984,6 +3123,9 @@ impl Model {
     }
 
     fn normalized(&self, x: &Tensor) -> Tensor {
+        if let Some(joins) = &self.joins {
+            return joins.mix(&x.to_device(joins.device()), self.config.eps).0.to_device(self.norm.scale.device());
+        }
         if !self.config.norm_last {
             return x.to_device(self.norm.scale.device());
         }
@@ -3082,6 +3224,20 @@ impl Model {
         }
         self.copies.iter().for_each(|c| c.change());
         let inputs = self.inputs.as_ref().map(|inputs| inputs.of(tokens, &x));
+        // Of each sequence, whose last tokens are in its state.
+        let found = self.engram.as_ref().zip(self.config.engram.as_ref()).map(|(table, shape)| {
+            assert_eq!(tokens.len(), x.shape()[0], "a layer of this model needs the tokens, and not only their embeddings");
+            assert!(next.is_none(), "a pool has no state for these layers");
+            let mut at = 0;
+            let each = own.iter_mut().map(|(rows, s)| {
+                at += *rows;
+                table.of(shape, &tokens[at - *rows..at], &mut s.deltas[shape.layer])
+            });
+            (shape.layer, joined(each.collect(), 0))
+        });
+        if let Some(h) = &self.config.hyper {
+            x = Tensor::cat(&vec![&x; h.count], 1);
+        }
         let mut positions = Vec::new();
         let mut pool = next.map(|(pool, ids)| {
             let step = pool.step(ids);
@@ -3173,7 +3329,10 @@ impl Model {
                 },
             });
             let from = if aside.is_some() { writing } else { 0 };
-            let input = |from: usize, rows: usize, device: &Device| inputs.as_ref().map(|all| LayerInputs::one(all, i, from, rows).to_device(device));
+            let input = |from: usize, rows: usize, device: &Device| match &found {
+                Some((layer, found)) if *layer == i => Some(found.narrow(0, from, rows).to_device(device)),
+                _ => inputs.as_ref().map(|all| LayerInputs::one(all, i, from, rows).to_device(device)),
+            };
             let mut shares = Shares {
                 pool: pool.take_if(|_| aside.is_none()),
                 own: own_shares.collect(),

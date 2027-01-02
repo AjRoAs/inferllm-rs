@@ -10,6 +10,7 @@ pub use inferllm_base::Metadata;
 
 use crate::arch::{self, Arch, Plan, whole};
 use crate::delta::DeltaState;
+use crate::engram;
 use crate::mamba::MambaState;
 use crate::model::{Attached, HEAD, INPUTS, Layer, Reader, Shares, TABLE};
 use crate::{Config, Model};
@@ -207,7 +208,7 @@ fn names_after(mut remap: Remap, tied: bool, arch: &Arch, moe: bool, config: &Js
         // Files of a model without its output, such as those that give vectors, have no prefix.
         remap = remap.rename("^(layers|embed_tokens|norm)\\.", "model.$1.")?;
     }
-    if arch.outer.is_some() {
+    if !arch.outer.is_empty() {
         remap = remap
             // Only the text: without what reads images or guesses several tokens at once.
             .exclude("^(model\\.)?(visual|vision_tower|multi_modal_projector)\\.|^mtp\\.")?
@@ -297,7 +298,7 @@ fn check(weights: &Weights, config: &Json, arch: &str) -> Result<()> {
             || name.ends_with(".ssm_a")
             || name.ends_with(".ssm_d")
             || name.ends_with(".ffn_norm"))
-            && hugging_face_name(arch, name).is_some();
+            && (hugging_face_name(arch, name).is_some() || name == INPUTS || engram::is_piece(name));
         if !known {
             return Err(bad(format!("tensor {name} is not supported{method}")));
         }
@@ -474,6 +475,17 @@ impl Source {
         let heads = heads_of(&metadata, arch);
         // If an adapter changes one of the two, they are no longer the same.
         let tied = config["tie_word_embeddings"] == true && !table && !head && repeats_the_table(path, arch, &config)?;
+        for (theirs, ours) in arch::CONSTANTS {
+            let (key, end) = (format!("{}.{ours}", arch.name), format!(".ple_embedding.{theirs}"));
+            let found = weights.names().find(|name| name.ends_with(&end)).map(str::to_string);
+            let (Some(name), true) = (found, metadata.contains_key(&key)) else { continue };
+            let t = weights.tensor_on(&name, &Device::cpu())?;
+            if t.dtype() != DType::I64 {
+                return Err(bad(format!("{name} is {:?}, and not I64", t.dtype())));
+            }
+            let all = t.to_bytes().as_chunks().0.iter().map(|b| Value::U64(u64::from_le_bytes(*b))).collect();
+            metadata.insert(key, Value::Array(all));
+        }
         let weights = weights.remap(names(tied, arch, moe, heads, &config)?)?;
         check(&weights, &config, arch.name)?;
         shared(&weights, &metadata)?;
@@ -563,16 +575,17 @@ impl Source {
             .output(["output.".to_string(), format!("{}.", config.last_norm)])
             .state(each);
         // The CPU reads the rows of these tables.
-        let mut host = vec![INPUTS];
+        let mut host = vec![INPUTS.to_string()];
+        host.extend(self.weights.names().filter(|name| engram::is_piece(name)).map(str::to_string));
         match self.weights.contains(HEAD) {
-            true => host.push(TABLE),
+            true => host.push(TABLE.into()),
             false => blocks = blocks.tied(TABLE),
         }
         blocks = blocks.host(host);
         if config.moe.is_some() {
             blocks = blocks.apart(is_expert, self.experts);
         }
-        let state = [1, config.embd];
+        let state = [1, config.wide()];
         let (weights, placement) = setup.place(self.weights, &blocks, &state, |w| {
             // The last layer of a group of Qwen3.5 has attention, whose cache grows: the others are
             // counted as if they were like the first.
@@ -585,6 +598,9 @@ impl Source {
                 let places = config.places(&[at], x.device());
                 let mut shares = Shares::one(1, &mut cache, Some(&mut delta), Some(&mut mamba));
                 shares.inputs = (config.layer_inputs > 0).then(|| Tensor::zeros(&[1, config.layer_inputs], x.device()));
+                if let Some(e) = config.engram.as_ref().filter(|_| layer.engram.is_some()) {
+                    shares.inputs = Some(Tensor::zeros(&[1, e.width()], x.device()));
+                }
                 config.step(&layer, x, &places, &mut shares)
             }))
         })?;
@@ -711,6 +727,9 @@ impl Source {
         let weights = self.weights.to(&Device::cpu()).remap(remap)?;
         let mut tensors: BTreeMap<String, Tensor> = self.dense.into_iter().collect();
         for name in weights.names() {
+            if engram::is_piece(name) {
+                continue;
+            }
             let Weight::Tensor(t) = weights.weight(name)? else {
                 let storage = weights.info(name).and_then(|i| i.loads);
                 let storage = storage.map_or("its type".into(), |s| s.to_string());
@@ -732,6 +751,13 @@ impl Source {
             } else {
                 t
             };
+            if let (Some(layer), Some(s)) = (name.strip_suffix(".indexer.qk_proj.weight"), config.sparse) {
+                let w = Weight::Tensor(t);
+                for (part, at, rows) in [("q", 0, s.heads * s.key), ("k", s.heads * s.key, s.key)] {
+                    tensors.insert(format!("{layer}.indexer.{part}_proj.weight"), w.rows(at, rows)?.tensor());
+                }
+                continue;
+            }
             if let Some(layer) = name.strip_suffix(".attn_kv_b.weight") {
                 let halves = crate::latent::halves(&t, &config)?;
                 tensors.extend(halves.map(|(part, t)| (format!("{layer}.{part}.weight"), t)));
@@ -751,6 +777,9 @@ impl Source {
                 continue;
             }
             tensors.insert(name.to_string(), t);
+        }
+        if let Some(table) = engram::join(&weights)? {
+            tensors.insert(INPUTS.into(), table);
         }
         stack_experts(&mut tensors)?;
         let mut metadata = self.metadata;

@@ -44,6 +44,13 @@ QWEN35 = dict(
         mrope_interleaved=True,
     ),
 )
+# With a table of groups of tokens that is not too small, and fewer tokens to choose than the text has.
+QWEN4 = QWEN35 | dict(
+    tie_word_embeddings=False, linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=16, linear_value_head_dim=16,
+    layer_types=["linear_attention", "linear_attention", "full_attention", "linear_attention", "full_attention"],
+    num_hidden_layers=5, output_gate_type="sigmoid", hc_count=3, hc_lowrank=20, indexer_n_heads=3, indexer_kv_heads=1,
+    indexer_head_dim=16, indexer_budget=8, indexer_compress_ratio=4,
+)
 HUNYUAN = dict(
     vocab_size=VOCABULARY, hidden_size=48, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
     num_key_value_heads=2, head_dim=16, max_position_embeddings=512, rms_norm_eps=1e-5, tie_word_embeddings=True,
@@ -133,6 +140,11 @@ MODELS = {
     "qwen3next": (t.Qwen3NextForCausalLM, lambda: t.Qwen3NextConfig(**QWEN35 | dict(linear_num_key_heads=2, linear_num_value_heads=4,
         tie_word_embeddings=False, moe_intermediate_size=32, shared_expert_intermediate_size=40, num_experts=6, num_experts_per_tok=3,
         rope_parameters=dict(rope_type="default", rope_theta=10000.0, partial_rotary_factor=0.25)))),
+    "qwen4": (t.Qwen4ForCausalLM, lambda: t.Qwen4TextConfig(**QWEN4)),
+    "qwen4moe": (t.Qwen4MoeForCausalLM, lambda: t.Qwen4MoeTextConfig(**QWEN4 | dict(
+        moe_intermediate_size=32, shared_expert_intermediate_size=40, num_experts=6, num_experts_per_tok=3, ple_layer_ids=[2],
+        ple_embed_dim=48, ple_conv_kernel_size=4, ngram_size=3, heads_per_ngram=2, ngram_vocab_size_base=50,
+        make_ngram_vocab_size_divisible_by=16, split_ngram_parts=3))),
     "gemma": (t.GemmaForCausalLM, lambda: t.GemmaConfig(**usual(head_dim=16, tie_word_embeddings=True))),
     "gemma2": (t.Gemma2ForCausalLM, lambda: t.Gemma2Config(**usual(
         **GEMMA, num_hidden_layers=3, attn_logit_softcapping=5.0, final_logit_softcapping=20.0))),
@@ -448,7 +460,7 @@ ENCODERS = {
     "qwen3-score": (t.Qwen3ForSequenceClassification, lambda: t.Qwen3Config(**encoder(num_key_value_heads=2, head_dim=16))),
 }
 # Those whose text is a part of a model that also reads images, with the parts that a text does not use.
-OUTER = {"lfm2": "lfm2_vl", "lfm3": "lfm3_vl", "qwen35": "qwen3_5", "qwen35-heads": "qwen3_5", "qwen35moe": "qwen3_5_moe", "gemma3": "gemma3", "mistral3": "mistral3", "gemma4": "gemma4", "gemma4-moe": "gemma4"}
+OUTER = {"lfm2": "lfm2_vl", "lfm3": "lfm3_vl", "qwen35": "qwen3_5", "qwen35-heads": "qwen3_5", "qwen35moe": "qwen3_5_moe", "qwen4": "qwen4", "qwen4moe": "qwen4_moe", "gemma3": "gemma3", "mistral3": "mistral3", "gemma4": "gemma4", "gemma4-moe": "gemma4"}
 # Those whose published files have each expert apart.
 EACH = ["qwen2moe", "qwen3moe", "jamba", "deepseek2", "deepseek3", "glm4moe", "dots1", "olmoe", "ernie4_5-moe", "cohere2moe",
         "cohere2moe-sigmoid", "lfm2moe"]
@@ -512,7 +524,7 @@ def fill(name, key, p):
     elif key.endswith(".D"):
         p.copy_(1.0 + 0.2 * torch.randn_like(p))
     elif "norm" in key or "LayerNorm" in key:
-        zero = name.startswith(("gemma", "nemotron")) and not name.startswith("gemma4") or name.startswith(("qwen35", "qwen3next")) and "linear_attn.norm" not in key
+        zero = name.startswith(("gemma", "nemotron")) and not name.startswith("gemma4") or name.startswith(("qwen35", "qwen3next", "qwen4")) and "linear_attn.norm" not in key
         p.copy_((0.0 if zero else 1.0) + (0.3 if first else 0.2) * torch.randn_like(p))
     elif "gate" in key and name == "mixtral" or key.endswith(("mlp.gate.weight", "router.weight", "router.layer.weight", "feed_forward.gate.weight")):
         # Well-separated router weights so top-k never ties between f32 and f64.
@@ -574,6 +586,9 @@ def write(name, out):
     config._attn_implementation = "eager"
     config._experts_implementation = "eager"
     ids = [(7 * i * i + 3 * i + 5) % 256 for i in range(40 if name in FIRST else 32)]
+    if name.startswith("qwen4"):
+        # The table of groups of tokens has nothing of those before the end of a text.
+        ids[11] = 300
     torch.manual_seed(3 if name in FIRST else 7)
     model = cls(config).to(torch.float32).eval()
     with torch.no_grad():
@@ -607,6 +622,12 @@ def write(name, out):
                          ("router.weight", "router.layer.weight")]:
             tensors = {k.replace(f"block_sparse_moe.{new}", f"block_sparse_moe.{old}"): v for k, v in tensors.items()}
         written["layer_types"] = HYBRID["layer_types"]
+    if name.startswith("qwen4"):
+        # As those published.
+        written["layer_types"] = QWEN4["layer_types"]
+        for key in [k for k in tensors if k.endswith("ngram_embedding.weight")]:
+            for i, part in enumerate(tensors.pop(key).chunk(config.split_ngram_parts)):
+                tensors[key.replace("weight", f"shard_{i}.weight")] = part.clone()
     if name in OUTER:
         tensors = {k.replace("model.", "model.language_model.", 1): v for k, v in tensors.items()}
         tensors["model.visual.patch_embed.proj.weight"] = torch.zeros(2, 2)

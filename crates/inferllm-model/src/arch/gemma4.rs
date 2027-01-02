@@ -17,7 +17,7 @@ const STILL: f32 = 1e30;
 pub(super) const ARCH: Arch = Arch {
     name: "gemma4",
     hugging_face: &["gemma4_text"],
-    outer: Some(("gemma4", "gemma4_text")),
+    outer: &[("gemma4", "gemma4_text")],
     build,
     defaults: |config| {
         fill(config, json!({"hidden_size": 2304, "intermediate_size": 9216, "num_hidden_layers": 30, "num_attention_heads": 8,

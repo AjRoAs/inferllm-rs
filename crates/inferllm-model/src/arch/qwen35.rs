@@ -24,7 +24,7 @@ pub(super) const LINEAR: &[(&str, &str)] = &[
 pub(super) const ARCH: Arch = Arch {
     name: "qwen35",
     hugging_face: &["qwen3_5_text"],
-    outer: Some(("qwen3_5", "qwen3_5_text")),
+    outer: &[("qwen3_5", "qwen3_5_text")],
     build: |k| {
         let mut c = Config::usual(k)?;
         let shape = shape(k)?;
@@ -62,7 +62,7 @@ pub(super) const ARCH: Arch = Arch {
 
 /// Where a key has several heads, Hugging Face has those of each key together, and GGUF the first one of every key, then the
 /// second ones...
-fn by_turns(remap: Remap, config: &Json) -> Result<Remap> {
+pub(super) fn by_turns(remap: Remap, config: &Json) -> Result<Remap> {
     let int = |key: &str| config[key].as_u64().unwrap_or(0) as usize;
     let (keys, heads, key) = (int("linear_num_key_heads"), int("linear_num_value_heads"), int("linear_key_head_dim"));
     if keys == heads || keys == 0 || !heads.is_multiple_of(keys) {
@@ -97,6 +97,7 @@ pub(super) fn shape(k: &Keys) -> Result<DeltaShape> {
         key: k.int("ssm.state_size")?,
         value: k.int("ssm.inner_size")? / k.int("ssm.time_step_rank")?.max(1),
         kernel: k.int("ssm.conv_kernel")?,
+        sigmoid: false,
     };
     if shape.keys * shape.heads * shape.kernel == 0 || !shape.heads.is_multiple_of(shape.keys) {
         let why = "the heads of the linear attention are not so many for each key";

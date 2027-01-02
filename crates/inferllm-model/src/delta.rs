@@ -3,6 +3,7 @@
 //! costs does not grow with the text, but a sequence cannot go back to an earlier position.
 
 use crate::model::{Linear, Reader};
+use crate::sparse::Index;
 use forja::{DType, Device, Error, Result, Tensor};
 
 /// Sizes that all the layers share.
@@ -18,6 +19,8 @@ pub struct DeltaShape {
     pub value: usize,
     /// Tokens that the convolution sees.
     pub kernel: usize,
+    /// The gate of what it gives is a sigmoid, and not SiLU (Qwen4).
+    pub sigmoid: bool,
 }
 
 #[derive(Clone)]
@@ -47,24 +50,31 @@ pub(crate) struct DeltaState {
     pub before: Option<(Tensor, Tensor)>,
     /// The same in the order of `dory/kernels.c`, for the layers that go through it.
     pub kept: Option<Tensor>,
+    /// What the convolution of [`crate::engram`] saw last, and the last tokens, which stay on the host.
+    pub taken: Option<Tensor>,
+    pub words: Option<Tensor>,
+    /// Of the layers with sparse attention instead.
+    pub index: Index,
 }
 
 impl DeltaState {
+    /// Those whose shape does not depend on the length of the text: all but the keys of `index`.
     pub fn tensors(&mut self) -> impl Iterator<Item = &mut Tensor> {
-        self.before.iter_mut().flat_map(|(a, b)| [a, b]).chain(&mut self.kept)
+        let others = [&mut self.kept, &mut self.taken, &mut self.words, &mut self.index.rest];
+        self.before.iter_mut().flat_map(|(a, b)| [a, b]).chain(others.into_iter().flatten())
     }
     pub fn to_device(&self, device: &Device) -> DeltaState {
         let mut new = self.clone();
         new.tensors().for_each(|t| *t = t.to_device(device));
+        new.index.keys = self.index.keys.to_device(device);
         new
     }
 }
 
-/// The convolution of layer `i`, which sees each channel alone: the weights `[1, channels]` of each
+/// A convolution that sees each channel alone: the weights `[1, channels]` of each
 /// token, the oldest first.
-pub(crate) fn taps(w: &Reader, i: usize, channels: usize, kernel: usize) -> Result<Vec<Tensor>> {
-    let name = format!("blk.{i}.ssm_conv1d.weight");
-    let conv = w.tensor(&name)?.to_dtype(DType::F32);
+pub(crate) fn taps(w: &Reader, name: &str, channels: usize, kernel: usize) -> Result<Vec<Tensor>> {
+    let conv = w.tensor(name)?.to_dtype(DType::F32);
     if conv.shape() != [channels, kernel] {
         let got = conv.shape();
         return Err(Error::Format(format!("{name} is {got:?}, expected [{channels}, {kernel}]")));
@@ -72,9 +82,9 @@ pub(crate) fn taps(w: &Reader, i: usize, channels: usize, kernel: usize) -> Resu
     Ok((0..kernel).map(|t| conv.narrow(1, t, 1).reshape(&[1, channels])).collect())
 }
 
-/// What the convolution gives for the last `t` tokens of `seen`.
-pub(crate) fn convolve(conv: &[Tensor], seen: &Tensor, t: usize) -> Tensor {
-    let each = conv.iter().enumerate().map(|(i, w)| &seen.narrow(0, i, t) * w);
+/// What the convolution gives for the last `t` tokens of `seen`, of which it looks at one of every `apart`.
+pub(crate) fn convolve(conv: &[Tensor], seen: &Tensor, t: usize, apart: usize) -> Tensor {
+    let each = conv.iter().enumerate().map(|(i, w)| &seen.narrow(0, i * apart, t) * w);
     each.reduce(|a, b| &a + &b).expect("a convolution sees at least a token")
 }
 
@@ -117,7 +127,7 @@ impl DeltaNet {
             beta,
             alpha,
             out: linear("ssm_out")?,
-            conv: taps(w, i, 2 * c.keys * c.key + c.heads * c.value, c.kernel)?,
+            conv: taps(w, &format!("blk.{i}.ssm_conv1d.weight"), 2 * c.keys * c.key + c.heads * c.value, c.kernel)?,
             dt: vector("ssm_dt.bias", c.heads)?,
             a: vector("ssm_a", c.heads)?,
             unit: Tensor::full(1.0 / (c.key as f32).sqrt(), &[c.key], norm.device()),
@@ -153,7 +163,7 @@ impl DeltaNet {
             None => (Tensor::zeros(&[c.kernel - 1, channels], x.device()), None),
         };
         let seen = Tensor::cat(&[&tail, &x], 0);
-        let mixed = convolve(&self.conv, &seen, t).silu();
+        let mixed = convolve(&self.conv, &seen, t, 1).silu();
 
         // `[heads, time, ...]`, as if the heads were sequences.
         let part = |from: usize, heads: usize, size: usize| {
@@ -191,6 +201,6 @@ impl DeltaNet {
             .rms_norm(&self.norm, eps)
             .permute(&[1, 0, 2])
             .reshape(&[t, c.heads * c.value]);
-        self.out.forward(&(&y * &z.silu()))
+        self.out.forward(&(&y * &if c.sigmoid { z.sigmoid() } else { z.silu() }))
     }
 }

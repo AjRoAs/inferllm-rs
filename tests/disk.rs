@@ -42,7 +42,7 @@ fn ask(batch: &mut Batch, prompt: &[u32], mark: Option<usize>) -> Got {
 #[test]
 fn another_run_goes_on_from_the_files() {
     let mut models = vec![("small", open("disk")), ("one", open_heads("disk-heads", 1, 1))];
-    models.extend(["small-qwen35", "small-mamba", "small-mamba2", "small-rwkv7", "small-granitehybrid", "small-falcon-h1", "small-dory", "small-qwen3moe"].map(|name| (name, kept(name))));
+    models.extend(["small-qwen35", "small-qwen4moe", "small-mamba", "small-mamba2", "small-rwkv7", "small-granitehybrid", "small-falcon-h1", "small-dory", "small-qwen3moe"].map(|name| (name, kept(name))));
     for (name, (model, tokenizer)) in models {
         let text = |n, seed| -> Vec<u32> { tokens(n, seed).iter().map(|t| t % model.vocabulary() as u32).collect() };
         for cache in [None, Some(if name == "one" { DType::Q8_0 } else { DType::F16 })] {

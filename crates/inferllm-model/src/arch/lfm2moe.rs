@@ -8,7 +8,7 @@ use serde_json::json;
 pub(super) const ARCH: Arch = Arch {
     name: "lfm2moe",
     hugging_face: &["lfm2_moe"],
-    outer: None,
+    outer: &[],
     build: |k| {
         let mut c = (lfm2::ARCH.build)(k)?;
         router(&mut c, k, true, true)?;

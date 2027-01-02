@@ -14,7 +14,7 @@ use std::path::Path;
 /// The settings of the text of a model that also reads images.
 pub(super) fn text_config(mut config: Json) -> Json {
     let outer = config["model_type"].as_str().unwrap_or_default().to_string();
-    let Some((_, inner)) = arch::around(&outer).and_then(|a| a.outer) else {
+    let Some((_, inner)) = arch::outer(&outer) else {
         return config;
     };
     if !config["text_config"].is_object() {

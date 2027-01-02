@@ -670,6 +670,31 @@ Contra llama.cpp en la misma CPU, de 4 núcleos, con las cachés en `f32`:
 - **Tokenizador de 35B-A3B:** el de Hugging Face, sin diferencias.
 - **Sin probar:** 35B-A3B entero, su directorio publicado, y una GPU real.
 
+### Qwen4 (`qwen4exp`)
+
+2-1-2027, Qwen4-35B-A3B `UD-Q4_K_M` entero (36 GiB), en una CPU de 20 hilos y una RTX 5060 Ti de 16 GB. llama.cpp, en la misma CPU con las cachés en `f32`.
+
+| Perplejidad | CPU | RTX 5060 Ti + CPU | llama.cpp, CPU |
+|---|---|---|---|
+| 2 trozos de 1024 tokens | 5,293 | sin medir | 5,267 |
+| 3 trozos de 4096, donde ya elige tokens | 5,916 | 5,942 (12 bloques en la GPU) | 5,906 |
+
+| Tokens/s, 8 hilos | Aquí | llama.cpp |
+|---|---|---|
+| CPU, leer 512 | 115 | 65 |
+| CPU, generar 32 | 14,8 | 13,6 |
+
+| Generar, tokens/s (una vez) | CPU, 8 hilos | RTX 5060 Ti + CPU |
+|---|---|---|
+| Tras 1088 tokens | 14,0 | 42,8 |
+| Tras 4134 | 11,0 | 39,8 |
+| Tras 17 858 | sin medir: no acabó en 5 minutos | 39,3 |
+
+- **Leer 17 858 tokens** tarda 48 s con la GPU: crece con el cuadrado del texto.
+- **Modelos pequeños** (`small-qwen4`, `small-qwen4moe`) contra transformers en `f64`, a menos de 1e-4, también token a token y por partes, en CPU, CUDA, Vulkan y OpenCL. El GGUF de `convert` del denso, en llama.cpp: 7e-6 en un rango de 2.
+- **Tokenizador** del GGUF: los mismos tokens que `tokenizers` en 18 textos.
+- **Sin probar:** el directorio publicado, un denso publicado, un adaptador, HIP y Metal.
+
 ### LFM2 (`lfm2` y `lfm2moe`)
 
 - **Modelos pequeños** contra transformers en `f64` (`small-lfm2`, `small-lfm2moe`), en CPU y Vulkan por software, y el GGUF de `convert` contra llama.cpp: 1,6e-5 como mucho en logits que llegan a 35.

@@ -33,6 +33,16 @@ impl Tokenizer {
 
 /// The tokenizer of a directory in the keys of GGUF.
 pub fn tokenizer(dir: &Path, about: &Json, config: &Json) -> Result<Metadata> {
+    // That of Qwen4 is code in Python, and the same as a file is apart.
+    let apart = dir.join("tokenizer-compat");
+    if !dir.join("tokenizer.json").is_file() && apart.join("tokenizer.json").is_file() {
+        let path = apart.join("tokenizer_config.json");
+        let mut about = if path.is_file() { read_json(&path)? } else { about.clone() };
+        if let Ok(template) = std::fs::read_to_string(apart.join("chat_template.jinja")) {
+            about["chat_template"] = template.into();
+        }
+        return tokenizer(&apart, &about, config);
+    }
     let file = tokenizer_json(dir, about)?;
     // `tokenizer.json` has the order in which pieces are joined, but not their scores.
     let path = dir.join("tokenizer.model");
@@ -542,7 +552,13 @@ fn tokenizer_metadata(
         let (_, pre) = split.ok_or_else(|| wrong(format!("words cut by {cuts:?} are not supported")))?;
         put("model", Value::String("gpt2".into()));
         // The same words, and GGUF's only sign of how it joins two texts.
-        put("pre", Value::String(if roberta && *pre == "gpt-2" { "roberta-bpe" } else { pre }.into()));
+        let pre = match *pre {
+            "gpt-2" if roberta => "roberta-bpe",
+            // The same words, and those that are in the vocabulary stay whole.
+            "qwen35" if model["ignore_merges"] == true => "qwen4",
+            pre => pre,
+        };
+        put("pre", Value::String(pre.into()));
         let merges = merges()?.into_iter().map(|(a, b)| Value::String(format!("{a} {b}")));
         put("merges", Value::Array(merges.collect()));
     }

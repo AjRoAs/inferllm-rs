@@ -7,7 +7,7 @@ use serde_json::json;
 pub(super) const ARCH: Arch = Arch {
     name: "mistral3",
     hugging_face: &["ministral3"],
-    outer: Some(("mistral3", "mistral")),
+    outer: &[("mistral3", "mistral")],
     build: llama::with_window,
     interleaved: true,
     defaults: |config| match config["model_type"] == "mistral" {

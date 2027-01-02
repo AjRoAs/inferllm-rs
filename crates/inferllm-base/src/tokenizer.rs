@@ -138,7 +138,7 @@ fn steps(pre: &str) -> forja::Result<&'static [Step]> {
         "gpt-4o" | "llama4" | "kanana2" | "talkie" | "inkling2" | "minimax-m2" | "granite-embed-multi-97m"
         | "gigachat" => &[Step::Words(GPT_4O)],
         "cohere2moe" | "tiny_aya" => &[Step::Thousands, Step::Words(GPT_4O)],
-        "qwen35" => &[Step::Words(Words { marks: true, ..QWEN2 })],
+        "qwen35" | "qwen4" => &[Step::Words(Words { marks: true, ..QWEN2 })],
         "seed-coder" => &[Step::Words(Words { breaks: false, ..QWEN2 })],
         "ufakzeka" => &[Step::Words(Words { contractions: false, ..QWEN2 })],
         "minicpm5" => &[DIGITS, Step::Words(LLAMA3)],
@@ -207,7 +207,7 @@ fn whole_words(pre: &str, tokens: usize) -> bool {
         // Nor that of LFM2, with 65536 tokens. That of LFM2.5-2.6B, LFM2.5-8B-A1B and LFM3, with 128000, does.
         "lfm2" => tokens > 1 << 16,
         "glm4" | "glm5" | "hunyuan" | "grok-2" | "domyn-edge" | "kanana2" | "talkie" | "inkling2"
-        | "granite-embed-multi-97m" => true,
+        | "granite-embed-multi-97m" | "qwen4" => true,
         other => like_llama3(other),
     }
 }

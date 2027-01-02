@@ -169,7 +169,7 @@ impl Product {
         let linear = |s: &str| Linear::load(w, i, s);
         let values = c.heads * c.value;
         let norm = vector(w, &format!("blk.{i}.ssm_norm.weight"), values)?;
-        let conv = taps(w, i, c.channels(), c.kernel)?;
+        let conv = taps(w, &format!("blk.{i}.ssm_conv1d.weight"), c.channels(), c.kernel)?;
         let whole = w.tensor(&format!("blk.{i}.ssm_conv1d.weight"))?.to_dtype(DType::F32);
         let dt = vector(w, &format!("blk.{i}.ssm_dt.bias"), c.heads)?;
         let a = vector(w, &format!("blk.{i}.ssm_a"), c.heads)?;
@@ -233,7 +233,7 @@ impl Product {
             None => (Tensor::zeros(&[c.kernel - 1, x.shape()[1]], x.device()), None),
         };
         let seen = Tensor::cat(&[&tail, &x], 0);
-        let mixed = convolve(&self.conv, &seen, t).silu();
+        let mixed = convolve(&self.conv, &seen, t, 1).silu();
 
         // `[heads, corrections, ...]`: those of a token are one after another, as if they were tokens.
         let part = |from: usize, count: usize, heads: usize, size: usize| {
@@ -392,6 +392,7 @@ impl Looped {
                 Kind::Feed => Mixer::Feed(Box::new([linear("ffn_up")?, linear("ffn_down")?])),
                 Kind::Attention => Mixer::Attention(Box::new(Attention {
                     rotates: true,
+                    sparse: None,
                     q: linear("attn_q")?,
                     k: Some(linear("attn_k")?),
                     v: Some(linear("attn_v")?),

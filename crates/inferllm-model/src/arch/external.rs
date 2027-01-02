@@ -276,7 +276,7 @@ fn read(file: &Json) -> Result<Arch> {
         let Some(all) = h.value.as_array().filter(|a| a.len() <= 16) else { return h.bad("not a list of up to 16 names") };
         let one = |(i, value)| {
             let here = At { value, path: format!("{}[{i}]", h.path) };
-            let taken = |a: &&Arch| a.hugging_face.iter().any(|n| value == n) || a.outer.is_some_and(|(n, _)| value == n);
+            let taken = |a: &&Arch| a.hugging_face.iter().any(|n| value == n) || a.outer.iter().any(|(n, _)| value == n);
             match ALL.iter().any(taken) {
                 true => here.bad(format!("{value} is of a built-in architecture")),
                 false => here.name(),
@@ -356,7 +356,7 @@ fn read(file: &Json) -> Result<Arch> {
     Ok(Arch {
         name,
         hugging_face: Box::leak(hugging_face.unwrap_or_default().into_boxed_slice()),
-        outer: None,
+        outer: &[],
         interleaved: at.maybe("interleaved", At::bool)?.unwrap_or(base.interleaved),
         same_rows: at.maybe("same_rows", At::bool)?.unwrap_or(base.same_rows),
         activations: match activation {

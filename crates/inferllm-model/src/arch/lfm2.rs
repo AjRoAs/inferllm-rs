@@ -12,7 +12,7 @@ use serde_json::{Value as Json, json};
 pub(super) const ARCH: Arch = Arch {
     name: "lfm2",
     hugging_face: &["lfm2"],
-    outer: Some(("lfm2_vl", "lfm2")),
+    outer: &[("lfm2_vl", "lfm2")],
     kv_heads_by_layer: true,
     build: |k| {
         let c = Config::usual(k)?;

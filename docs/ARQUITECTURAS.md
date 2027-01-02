@@ -1,6 +1,6 @@
 # Arquitecturas: un archivo cada una
 
-Es la fase 1 del [plan](PLAN.md). **Hecho:** el registro, un archivo para cada una de las 63 de hoy, el error por tensores que nadie lee y el archivo externo (fase 1b). **Sin hacer:** las piezas que ninguna de esas 63 usa.
+Es la fase 1 del [plan](PLAN.md). **Hecho:** el registro, un archivo para cada una de las 64 de hoy, el error por tensores que nadie lee y el archivo externo (fase 1b). **Sin hacer:** las piezas que ninguna de esas 63 usa.
 
 ## ¿Se puede?
 
@@ -54,6 +54,7 @@ Caben sin campos especiales:
 | `lfm2`, `lfm2moe` | Serie | Convolución corta (3 tokens) entre dos compuertas; en una de cada 2 a 4 capas, atención con normas en `q` y `k` | Compuerta SiLU, o expertos con sigmoide y sesgo | La última norma se llama `token_embd_norm` |
 | `lfm3` | Serie, normas antes y después | Convolución corta (7 tokens) entre dos compuertas; en una de cada 2 capas, atención con normas en `q` y `k` y una compuerta por cabeza, casi siempre con ventana | Compuerta SiLU | Dos RoPE, la global solo en media cabeza, como `gemma4` |
 | `qwen35`, `qwen35moe`, `qwen3next` | Serie | Delta en 3 de cada 4 capas; las demás con compuerta | Compuerta SiLU, o expertos con uno compartido | Un nombre de tensor propio |
+| `qwen4exp` | Varios estados en paralelo en vez de uno: cada bloque lee una mezcla y reparte lo que da (`hyper.rs`) | Delta en la mayoría de capas; las demás atienden solo a los grupos de tokens que elige un índice, y a los últimos (`sparse.rs`) | Como `qwen35` | Una capa lee una tabla con los últimos 2 y 3 tokens, que se queda en la RAM o en el archivo (`engram.rs`) |
 | `phi2` | Paralelo, una norma | `qkv` en una matriz o en tres, RoPE parcial | GELU sin compuerta | LayerNorm con bias, bias de salida |
 | `command-r` | Paralelo, una norma | GQA | Compuerta SiLU | LayerNorm sin bias, escala de salida |
 | `starcoder2` | Serie, norma antes | GQA, ventana | GELU sin compuerta | LayerNorm con bias |
@@ -183,7 +184,7 @@ En **negrita**, las que ya funcionan.
 | 5 | MLA | 5 | **`deepseek2`** (con V3), `deepseek2-ocr`, `minicpm3`, `mistral4`, `plm` |
 | 6 | Estados recurrentes: Mamba 2, RWKV, delta, KDA, convolución corta | 28 | **`mamba`**, **`mamba2`**, **`rwkv7`**, **`granitehybrid`**, **`falcon-h1`**, **`jamba`**, **`qwen35`**, **`qwen35moe`**, **`qwen3next`**, `arwkv7`, `bailingmoe3`, `clef`, `clover_moe`, `inkling2`, `inkling2_loop`, `kimi-linear`, **`lfm2`**, **`lfm2moe`**, **`lfm3`**, `metis16`, `minimax-01`, `nemotron_h`, `nemotron_h_moe`, `plamo2`, `quark`, `rwkv6`, `rwkv6qwen2`, `zaya1` |
 | 7 | Embeddings por capa, capas en bucle | 4 | `gemma-embedding2`, `gemma3n`, **`gemma4`**, `nanbeige` |
-| 8 | Atención dispersa, hiperconexiones, engram | 18 | `clef2`, `deepseek32`, `deepseek4`, `deepseek41`, `dots3note`, `glm-dsa`, `glm-loop`, `glm5-next`, `hy_v4`, `hy_v4_flash`, `kimi-k3`, `kimi-k31`, `limite`, `mistral-large4`, `nemochonk`, `qwen4exp`, `raon1`, `xing4_0` |
+| 8 | Atención dispersa, hiperconexiones, engram | 18 | `clef2`, `deepseek32`, `deepseek4`, `deepseek41`, `dots3note`, `glm-dsa`, `glm-loop`, `glm5-next`, `hy_v4`, `hy_v4_flash`, `kimi-k3`, `kimi-k31`, `limite`, `mistral-large4`, `nemochonk`, **`qwen4exp`**, `raon1`, `xing4_0` |
 | Draft | Fase 8 del plan | 3 | `dflash`, `eagle3`, `gemma4-assistant` |
 | Voz | Fase 9 del plan | 8 | `cohere_asr_v2`, `kokoro`, `moshi`, `pockettts`, `qwen3tts`, `tiny-voca`, `wavtokenizer-dec`, `zonos3` |
 | No aplica | Torre de imagen; nombre sin grafo | 2 | `clip`, `gptj` |

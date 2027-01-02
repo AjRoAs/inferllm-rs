@@ -34,7 +34,7 @@ Igual se leyeron, sin ejecutarlos, los que dicen ser más rápidos: [RustingStra
 | 8 | Decodificación especulativa completa | 3, 4 | Con temperatura 0, el mismo texto que sin ella, también con prompts de más de 512 tokens |
 | 9 | Imagen, audio y vídeo | 1, 4 | Mismos embeddings que la referencia, y el mismo texto greedy |
 | 10 | Memoria y varios dispositivos | 3 | Mismo texto que en uno solo, y medido |
-| 11 | Oleada 8: atención dispersa, hiperconexiones, engram | 7 | Como la 3 |
+| 11 | Empezada: `qwen4exp`. Oleada 8: atención dispersa, hiperconexiones, engram | 7 | Como la 3 |
 
 Las fases 2 y 4 no dependen de la 1. La 3 y la 4 son las que más modelos y más clientes abren.
 

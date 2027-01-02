@@ -15,7 +15,7 @@ use serde_json::json;
 pub(super) const ARCH: Arch = Arch {
     name: "lfm3",
     hugging_face: &["lfm3"],
-    outer: Some(("lfm3_vl", "lfm3")),
+    outer: &[("lfm3_vl", "lfm3")],
     kv_heads_by_layer: true,
     local_rope: true,
     partial_rope: true,

@@ -61,6 +61,7 @@ mod qwen35;
 mod qwen35moe;
 mod qwen3moe;
 mod qwen3next;
+mod qwen4exp;
 mod rwkv7;
 mod seed_oss;
 mod smollm3;
@@ -71,6 +72,7 @@ mod t5encoder;
 
 pub use external::load_architecture;
 pub(crate) use external::Plan;
+pub(crate) use qwen4exp::CONSTANTS;
 pub(crate) use t5::reads_only;
 
 use crate::model::{Config, Masked, NormKind};
@@ -81,7 +83,7 @@ use forja::io::gguf::Value;
 use forja::{DType, Error, Result, Tensor};
 use serde_json::Value as Json;
 
-static ALL: [&Arch; 64] = [
+static ALL: [&Arch; 65] = [
     &llama::ARCH,
     &mistral3::ARCH,
     &qwen2::ARCH,
@@ -91,6 +93,7 @@ static ALL: [&Arch; 64] = [
     &qwen3next::ARCH,
     &qwen35::ARCH,
     &qwen35moe::ARCH,
+    &qwen4exp::ARCH,
     &gemma::ARCH,
     &gemma2::ARCH,
     &gemma3::ARCH,
@@ -157,7 +160,7 @@ pub(crate) struct Arch {
     /// What `model_type` says of it in `config.json`.
     pub hugging_face: &'static [&'static str],
     /// The `model_type` of the models that also read images, and what their text is if they do not say it.
-    pub outer: Option<(&'static str, &'static str)>,
+    pub outer: Names,
 
     /// The settings of a GGUF file.
     pub build: fn(&Keys) -> Result<Config>,
@@ -218,7 +221,7 @@ impl Arch {
     const USUAL: Arch = Arch {
         name: "",
         hugging_face: &[],
-        outer: None,
+        outer: &[],
         build: Config::usual,
         interleaved: false,
         same_rows: false,
@@ -406,12 +409,17 @@ pub(crate) fn named(name: &str) -> Option<&'static Arch> {
 
 /// That of the models that also read images and say that they are `outer`.
 pub(crate) fn around(outer: &str) -> Option<&'static Arch> {
-    ALL.into_iter().find(|a| a.outer.is_some_and(|(o, _)| o == outer))
+    ALL.into_iter().find(|a| a.outer.iter().any(|(o, _)| *o == outer))
+}
+
+/// What [`Arch::outer`] says of one of them.
+pub(crate) fn outer(outer: &str) -> Option<(&'static str, &'static str)> {
+    around(outer)?.outer.iter().copied().find(|(o, _)| *o == outer)
 }
 
 /// By the `model_type` of `config.json`, and that of the whole model if it is a part of another.
 pub(crate) fn of_hugging_face(kind: &str, within: Option<&str>) -> Option<&'static Arch> {
-    let part = within.and_then(around).filter(|a| a.outer.is_some_and(|(_, inner)| inner == kind));
+    let part = within.filter(|w| outer(w).is_some_and(|(_, inner)| inner == kind)).and_then(around);
     part.or_else(|| all().find(|a| a.hugging_face.contains(&kind)))
 }
 

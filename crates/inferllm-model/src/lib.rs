@@ -4,11 +4,14 @@
 mod arch;
 mod delta;
 mod dory;
+mod engram;
+mod hyper;
 mod latent;
 mod mamba;
 pub mod model;
 pub mod quantize;
 mod rwkv;
+mod sparse;
 pub mod source;
 pub mod text;
 

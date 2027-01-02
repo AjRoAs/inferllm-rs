@@ -6,7 +6,7 @@ pub(super) const ARCH: Arch = Arch {
     name: "gemma-embedding",
     // That of Gemma 3, with `use_bidirectional_attention`.
     hugging_face: &[],
-    outer: None,
+    outer: &[],
     both_ways: true,
     ..gemma3::ARCH
 };
