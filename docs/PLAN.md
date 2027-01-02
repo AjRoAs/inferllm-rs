@@ -51,7 +51,7 @@ Las fases 2 y 4 no dependen de la 1. La 3 y la 4 son las que más modelos y más
 
 **Después (2-1-2027):** el motor se partió en `inferllm-base`, `-template`, `-grammar`, `-sampling`, `-model` y `-generate`, y el servidor salió de la raíz a `inferllm-server` ([qué lleva cada uno](../README.md#los-crates)). `inferllm-core` los reexporta con los nombres de siempre, así que `speak-rs` y `view-rs` no cambian.
 
-El repo `translate-rs` está archivado. Sus tareas pendientes están en [TAREAS.md](../crates/inferllm-translate/docs/TAREAS.md).
+El repo `translate-rs` se borró el 2-1-2027, después de traer aquí `translate serve` y `translate list`. Sus tareas pendientes están en [TAREAS.md](../crates/inferllm-translate/docs/TAREAS.md).
 
 **Lo que se gana con translate-rs dentro:** los lotes de Index-Translate y Hy-MT2 (`batch` ya existe aquí), una ruta de traducción en el servidor y el Unigram que pide la fase 2. Son trabajo aparte, después de mover. Marian y T5 siguen con su propio transformer hasta que la oleada 4 traiga la atención cruzada.
 
