@@ -3790,7 +3790,7 @@ mod tests {
         let all = [
             "arcee", "cohere2", "cohere2moe", "cohere2moe-sigmoid", "command-r", "dots1", "ernie4_5", "ernie4_5-moe",
             "exaone4", "gemma", "gemma2", "gemma3", "gemma4", "gemma4-dense", "gemma4-moe", "glm4", "glm4moe", "gpt-oss", "gptneox", "gptneox-serial", "granite",
-            "granitemoe", "granitemoe-shared", "llama", "mistral3", "mixtral", "nemotron", "olmo", "olmo2", "olmo3",
+            "granitemoe", "granitemoe-shared", "llama", "minimax-m2", "mistral3", "mixtral", "nemotron", "olmo", "olmo2", "olmo3",
             "olmoe", "phi2", "phi3", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "seed_oss", "smollm3", "stablelm",
             "stablelm-parallel", "starcoder2",
         ];

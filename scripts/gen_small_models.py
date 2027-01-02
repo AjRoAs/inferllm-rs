@@ -156,6 +156,9 @@ MODELS = {
     # As in the published files, the settings of the experts are a list with one for each layer.
     "hunyuan-moe": (t.HunYuanMoEV1ForCausalLM, lambda: t.HunYuanMoEV1Config(**HUNYUAN | dict(
         head_dim=12, num_experts=6, moe_topk=[3, 3], moe_intermediate_size=[64, 64], num_shared_expert=[1, 1]))),
+    # Half of each head rotates.
+    "minimax-m2": (t.MiniMaxM2ForCausalLM, lambda: t.MiniMaxM2Config(**usual(
+        head_dim=16, rotary_dim=8, num_local_experts=6, num_experts_per_tok=3, scoring_func="sigmoid", rope_theta=10000.0))),
     "mixtral": (t.MixtralForCausalLM, lambda: t.MixtralConfig(**MIXTRAL)),
     "mamba": (t.MambaForCausalLM, lambda: t.MambaConfig(**MAMBA)),
     "mamba2": (t.Mamba2ForCausalLM, lambda: t.Mamba2Config(**MAMBA2)),
@@ -466,7 +469,7 @@ ENCODERS = {
 OUTER = {"lfm2": "lfm2_vl", "lfm3": "lfm3_vl", "qwen35": "qwen3_5", "qwen35-heads": "qwen3_5", "qwen35moe": "qwen3_5_moe", "qwen4": "qwen4", "qwen4moe": "qwen4_moe", "gemma3": "gemma3", "mistral3": "mistral3", "gemma4": "gemma4", "gemma4-moe": "gemma4"}
 # Those whose published files have each expert apart.
 EACH = ["qwen2moe", "qwen3moe", "jamba", "deepseek2", "deepseek3", "glm4moe", "dots1", "olmoe", "ernie4_5-moe", "cohere2moe",
-        "cohere2moe-sigmoid", "lfm2moe", "hunyuan-moe"]
+        "cohere2moe-sigmoid", "lfm2moe", "hunyuan-moe", "minimax-m2"]
 # What the published files call otherwise.
 PUBLISHED = {
     "mlp.gate.moe_statics.": "mlp.moe_statics.",
@@ -616,9 +619,11 @@ def write(name, out):
         tensors = {k.replace(old, new): v for k, v in tensors.items()}
     if name in EACH:
         tensors = by_expert(tensors)
-    if name == "lfm2moe":
+    if name in ("lfm2moe", "minimax-m2"):
         for ours, theirs in [("gate_proj", "w1"), ("up_proj", "w3"), ("down_proj", "w2")]:
             tensors = {re.sub(rf"(experts\.\d+)\.{ours}", rf"\1.{theirs}", k): v for k, v in tensors.items()}
+    if name == "minimax-m2":
+        tensors = {k.replace(".mlp.", ".block_sparse_moe."): v for k, v in tensors.items()}
     if name == "granitehybrid-experts":
         # Those published are older than transformers 5, which writes the other one.
         for new, old in [("experts.gate_up_proj", "input_linear.weight"), ("experts.down_proj", "output_linear.weight"),
@@ -646,6 +651,9 @@ def write(name, out):
     if name.startswith("hunyuan"):
         written |= dict(rope_scaling=dict(type="dynamic", alpha=1000.0, factor=1.0), rope_theta=10000.0)
         del written["rope_parameters"]
+    if name == "minimax-m2":
+        # As those published, which only say how many values rotate.
+        written["rope_theta"] = written.pop("rope_parameters")["rope_theta"]
     save_file(tensors, target / "model.safetensors", metadata={"format": "pt"})
     (target / "config.json").write_text(json.dumps(written, indent=1) + "\n")
     write_tokenizer(name, target)

@@ -11,7 +11,7 @@ use inferllm_rs::{Lora, Passage, Pooling, Sampler, Source, gguf_names};
 use std::path::PathBuf;
 
 /// One of each architecture at least, and Dory 2.0 apart.
-const MODELS: [&str; 62] = [
+const MODELS: [&str; 63] = [
     "small-llama",
     "small-mixtral",
     "small-mistral3",
@@ -33,6 +33,7 @@ const MODELS: [&str; 62] = [
     "small-gemma4-moe",
     "small-hunyuan",
     "small-hunyuan-moe",
+    "small-minimax-m2",
     "small-mamba",
     "small-mamba2",
     "small-granite",
@@ -100,10 +101,11 @@ const ENCODERS: [&str; 16] = [
 const DIFFUSION: [&str; 4] = ["small-dream", "small-llada", "small-llada-moe", "small-rnd1"];
 
 /// Those with experts.
-const EXPERTS: [&str; 20] = [
+const EXPERTS: [&str; 21] = [
     "small-qwen2moe",
     "small-qwen3moe",
     "small-hunyuan-moe",
+    "small-minimax-m2",
     "small-mixtral",
     "small-deepseek2",
     "small-deepseek3",
@@ -524,7 +526,7 @@ fn several_texts_together() {
 #[test]
 fn experts_of_llama_cpp() {
     for (name, arch) in [("small-qwen2moe", "qwen2moe"), ("small-qwen3moe", "qwen3moe"), ("small-mixtral", "llama"),
-        ("small-hunyuan-moe", "hunyuan-moe")] {
+        ("small-hunyuan-moe", "hunyuan-moe"), ("small-minimax-m2", "minimax-m2")] {
         let mut source = Source::open(dir(name), &setup()).unwrap();
         assert!(source.metadata.remove(&format!("{arch}.expert_weights_norm")).is_some());
         let (ids, want) = case(name);
