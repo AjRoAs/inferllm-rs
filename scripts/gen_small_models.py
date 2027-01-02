@@ -153,6 +153,17 @@ MODELS = {
             full_attention=dict(rope_type="linear", rope_theta=1000000.0, factor=2.0),
             sliding_attention=dict(rope_type="default", rope_theta=10000.0))))),
     "hunyuan": (t.HunYuanDenseV1ForCausalLM, lambda: t.HunYuanDenseV1Config(**HUNYUAN)),
+    # As in the published files, the settings of the experts are a list with one for each layer.
+    "hunyuan-moe": (t.HunYuanMoEV1ForCausalLM, lambda: t.HunYuanMoEV1Config(**HUNYUAN | dict(
+        head_dim=12, num_experts=6, moe_topk=[3, 3], moe_intermediate_size=[64, 64], num_shared_expert=[1, 1]))),
+    # Half of each head rotates.
+    "minimax-m2": (t.MiniMaxM2ForCausalLM, lambda: t.MiniMaxM2Config(**usual(
+        head_dim=16, rotary_dim=8, num_local_experts=6, num_experts_per_tok=3, scoring_func="sigmoid", rope_theta=10000.0))),
+    # The first layer without experts, and another after the last one that guesses several tokens at once.
+    "hy_v3": (t.HYV3ForCausalLM, lambda: t.HYV3Config(**usual(
+        num_hidden_layers=3, head_dim=16, moe_intermediate_size=24, num_experts=8, num_experts_per_tok=3, num_shared_experts=2,
+        router_scaling_factor=1.5, first_k_dense_replace=1, num_nextn_predict_layers=1,
+        rope_parameters=dict(rope_type="default", rope_theta=10000.0)))),
     "mixtral": (t.MixtralForCausalLM, lambda: t.MixtralConfig(**MIXTRAL)),
     "mamba": (t.MambaForCausalLM, lambda: t.MambaConfig(**MAMBA)),
     "mamba2": (t.Mamba2ForCausalLM, lambda: t.Mamba2Config(**MAMBA2)),
@@ -463,7 +474,7 @@ ENCODERS = {
 OUTER = {"lfm2": "lfm2_vl", "lfm3": "lfm3_vl", "qwen35": "qwen3_5", "qwen35-heads": "qwen3_5", "qwen35moe": "qwen3_5_moe", "qwen4": "qwen4", "qwen4moe": "qwen4_moe", "gemma3": "gemma3", "mistral3": "mistral3", "gemma4": "gemma4", "gemma4-moe": "gemma4"}
 # Those whose published files have each expert apart.
 EACH = ["qwen2moe", "qwen3moe", "jamba", "deepseek2", "deepseek3", "glm4moe", "dots1", "olmoe", "ernie4_5-moe", "cohere2moe",
-        "cohere2moe-sigmoid", "lfm2moe"]
+        "cohere2moe-sigmoid", "lfm2moe", "hunyuan-moe", "minimax-m2", "hy_v3"]
 # What the published files call otherwise.
 PUBLISHED = {
     "mlp.gate.moe_statics.": "mlp.moe_statics.",
@@ -526,7 +537,7 @@ def fill(name, key, p):
     elif "norm" in key or "LayerNorm" in key:
         zero = name.startswith(("gemma", "nemotron")) and not name.startswith("gemma4") or name.startswith(("qwen35", "qwen3next", "qwen4")) and "linear_attn.norm" not in key
         p.copy_((0.0 if zero else 1.0) + (0.3 if first else 0.2) * torch.randn_like(p))
-    elif "gate" in key and name == "mixtral" or key.endswith(("mlp.gate.weight", "router.weight", "router.layer.weight", "feed_forward.gate.weight")):
+    elif "gate" in key and name == "mixtral" or key.endswith(("mlp.gate.weight", "router.weight", "router.layer.weight", "feed_forward.gate.weight", "mlp.gate.wg.weight")):
         # Well-separated router weights so top-k never ties between f32 and f64.
         p.normal_(0.0, 0.8)
     elif key.endswith(("router.scale", "per_expert_scale")):
@@ -613,9 +624,18 @@ def write(name, out):
         tensors = {k.replace(old, new): v for k, v in tensors.items()}
     if name in EACH:
         tensors = by_expert(tensors)
-    if name == "lfm2moe":
+    if name in ("lfm2moe", "minimax-m2"):
         for ours, theirs in [("gate_proj", "w1"), ("up_proj", "w3"), ("down_proj", "w2")]:
             tensors = {re.sub(rf"(experts\.\d+)\.{ours}", rf"\1.{theirs}", k): v for k, v in tensors.items()}
+    if name == "minimax-m2":
+        tensors = {k.replace(".mlp.", ".block_sparse_moe."): v for k, v in tensors.items()}
+    if name == "hy_v3":
+        for ours, theirs in [("gate.weight", "router.gate.weight"), ("e_score_correction_bias", "expert_bias"), ("shared_experts.", "shared_mlp.")]:
+            tensors = {k.replace(f".mlp.{ours}", f".mlp.{theirs}"): v for k, v in tensors.items()}
+        last = f"model.layers.{config.num_hidden_layers}."
+        tensors |= {k.replace("model.layers.1.", last): v.clone() for k, v in tensors.items() if k.startswith("model.layers.1.")}
+        tensors |= {f"{last}{norm}.weight": torch.ones(48) for norm in ["enorm", "hnorm", "final_layernorm"]}
+        tensors[f"{last}eh_proj.weight"] = torch.zeros(48, 96)
     if name == "granitehybrid-experts":
         # Those published are older than transformers 5, which writes the other one.
         for new, old in [("experts.gate_up_proj", "input_linear.weight"), ("experts.down_proj", "output_linear.weight"),
@@ -640,9 +660,12 @@ def write(name, out):
             del written["per_layer_config"]
             written |= {key: GEMMA4.get(key, SEES_ALL.get(key)) for key in ["global_head_dim", "num_global_key_value_heads"]}
         written = dict(model_type=OUTER[name], text_config=written, tie_word_embeddings=tied, vision_config={})
-    if name == "hunyuan":
+    if name.startswith("hunyuan"):
         written |= dict(rope_scaling=dict(type="dynamic", alpha=1000.0, factor=1.0), rope_theta=10000.0)
         del written["rope_parameters"]
+    if name == "minimax-m2":
+        # As those published, which only say how many values rotate.
+        written["rope_theta"] = written.pop("rope_parameters")["rope_theta"]
     save_file(tensors, target / "model.safetensors", metadata={"format": "pt"})
     (target / "config.json").write_text(json.dumps(written, indent=1) + "\n")
     write_tokenizer(name, target)

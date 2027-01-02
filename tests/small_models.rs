@@ -11,7 +11,7 @@ use inferllm_rs::{Lora, Passage, Pooling, Sampler, Source, gguf_names};
 use std::path::PathBuf;
 
 /// One of each architecture at least, and Dory 2.0 apart.
-const MODELS: [&str; 61] = [
+const MODELS: [&str; 64] = [
     "small-llama",
     "small-mixtral",
     "small-mistral3",
@@ -32,6 +32,9 @@ const MODELS: [&str; 61] = [
     "small-gemma4-dense",
     "small-gemma4-moe",
     "small-hunyuan",
+    "small-hunyuan-moe",
+    "small-minimax-m2",
+    "small-hy_v3",
     "small-mamba",
     "small-mamba2",
     "small-granite",
@@ -99,9 +102,12 @@ const ENCODERS: [&str; 16] = [
 const DIFFUSION: [&str; 4] = ["small-dream", "small-llada", "small-llada-moe", "small-rnd1"];
 
 /// Those with experts.
-const EXPERTS: [&str; 19] = [
+const EXPERTS: [&str; 22] = [
     "small-qwen2moe",
     "small-qwen3moe",
+    "small-hunyuan-moe",
+    "small-minimax-m2",
+    "small-hy_v3",
     "small-mixtral",
     "small-deepseek2",
     "small-deepseek3",
@@ -521,7 +527,8 @@ fn several_texts_together() {
 /// The files for llama.cpp do not say whether the weights of the experts add up to 1: each architecture has its own.
 #[test]
 fn experts_of_llama_cpp() {
-    for (name, arch) in [("small-qwen2moe", "qwen2moe"), ("small-qwen3moe", "qwen3moe"), ("small-mixtral", "llama")] {
+    for (name, arch) in [("small-qwen2moe", "qwen2moe"), ("small-qwen3moe", "qwen3moe"), ("small-mixtral", "llama"),
+        ("small-hunyuan-moe", "hunyuan-moe"), ("small-minimax-m2", "minimax-m2")] {
         let mut source = Source::open(dir(name), &setup()).unwrap();
         assert!(source.metadata.remove(&format!("{arch}.expert_weights_norm")).is_some());
         let (ids, want) = case(name);
@@ -628,6 +635,9 @@ fn converted_models_are_the_same() {
         for (tensor, shape) in asks {
             let info = source.weights.info(&format!("blk.0.{tensor}"));
             assert_eq!(info.expect(tensor).shape, *shape, "{name} {tensor}");
+        }
+        if name == "small-hy_v3" {
+            assert!(source.weights.contains("blk.1.exp_probs_b"), "llama.cpp has no .bias in this one");
         }
         let (model, tokenizer) = (source.load(), source.tokenizer());
         std::fs::remove_file(&path).unwrap();
