@@ -11,7 +11,7 @@ use inferllm_rs::{Lora, Passage, Pooling, Sampler, Source, gguf_names};
 use std::path::PathBuf;
 
 /// One of each architecture at least, and Dory 2.0 apart.
-const MODELS: [&str; 61] = [
+const MODELS: [&str; 64] = [
     "small-llama",
     "small-mixtral",
     "small-mistral3",
@@ -73,6 +73,9 @@ const MODELS: [&str; 61] = [
     "small-cohere2moe",
     "small-cohere2moe-sigmoid",
     "small-gpt-oss",
+    "small-mellum",
+    "small-exaone-moe",
+    "small-flint",
 ];
 
 /// Those that give the vector of a text or the score of a pair.
@@ -99,7 +102,7 @@ const ENCODERS: [&str; 16] = [
 const DIFFUSION: [&str; 4] = ["small-dream", "small-llada", "small-llada-moe", "small-rnd1"];
 
 /// Those with experts.
-const EXPERTS: [&str; 19] = [
+const EXPERTS: [&str; 22] = [
     "small-qwen2moe",
     "small-qwen3moe",
     "small-mixtral",
@@ -119,6 +122,9 @@ const EXPERTS: [&str; 19] = [
     "small-qwen4moe",
     "small-qwen3next",
     "small-lfm2moe",
+    "small-mellum",
+    "small-exaone-moe",
+    "small-flint",
 ];
 
 fn setup() -> Setup {
@@ -521,7 +527,7 @@ fn several_texts_together() {
 /// The files for llama.cpp do not say whether the weights of the experts add up to 1: each architecture has its own.
 #[test]
 fn experts_of_llama_cpp() {
-    for (name, arch) in [("small-qwen2moe", "qwen2moe"), ("small-qwen3moe", "qwen3moe"), ("small-mixtral", "llama")] {
+    for (name, arch) in [("small-qwen2moe", "qwen2moe"), ("small-qwen3moe", "qwen3moe"), ("small-mixtral", "llama"), ("small-mellum", "mellum")] {
         let mut source = Source::open(dir(name), &setup()).unwrap();
         assert!(source.metadata.remove(&format!("{arch}.expert_weights_norm")).is_some());
         let (ids, want) = case(name);

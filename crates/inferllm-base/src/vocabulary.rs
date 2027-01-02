@@ -85,7 +85,7 @@ fn tokenizer_json(dir: &Path, about: &Json) -> Result<Json> {
 
 /// The regular expressions that cut text into words, and llama.cpp's names for them. Where there are
 /// several, one in each line, each one cuts what the ones before left.
-const SPLITS: [(&str, &str); 21] = [
+const SPLITS: [(&str, &str); 23] = [
     (
         r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
         "qwen2",
@@ -191,6 +191,16 @@ const SPLITS: [(&str, &str); 21] = [
         "falcon",
     ),
     (" ?[^(\\s|[.,!?…。，、।۔،])]+", "bloom"),
+    (
+        "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?(?:\\p{L}\\p{M}*(?: \\p{L}\\p{M}*)*)+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]?|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+",
+        "exaone-moe",
+    ),
+    (
+        "\\p{N}{1,3}\n\
+         [一-龥぀-ゟ゠-ヿ]+\n\
+         [^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+        "flint",
+    ),
 ];
 
 /// The regular expression that a step of byte-level BPE cuts text by, as in [`SPLITS`].

@@ -678,6 +678,67 @@ mod tests {
         assert!(modules(&dir, arch).unwrap().0.is_empty());
     }
 
+    /// Mellum 2, K-EXAONE and Flint: what the published files say, and what is refused.
+    #[test]
+    fn experts_with_windows() {
+        let rope = |sliding: Json| json!({"full_attention": {"rope_type": "yarn", "rope_theta": 5e5, "factor": 16.0,
+            "original_max_position_embeddings": 8192, "attention_factor": 1.2772588722239782}, "sliding_attention": sliding});
+        let local = json!({"rope_type": "default", "rope_theta": 2e4});
+        let kinds = ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"];
+        let mellum = json!({"model_type": "mellum", "num_hidden_layers": 4, "layer_types": kinds, "rope_parameters": rope(local.clone())});
+        let exaone = json!({"model_type": "exaone_moe", "num_hidden_layers": 4, "head_dim": 128, "sliding_window": 128,
+            "sliding_window_pattern": "LLLG", "scoring_func": "sigmoid"});
+        let flint = json!({"model_type": "flint", "no_rope_layer_indices": (0..49).filter(|i| i % 4 == 1 || *i == 0 || *i == 48).collect::<Vec<_>>(),
+            "router_score_function": "sigmoid", "softmax_type": "learnable"});
+
+        let c = read(&mellum).unwrap();
+        let (yarn, own) = (c.rope.yarn.unwrap(), c.local_rope.unwrap());
+        assert!((yarn.magnitude - 1.2772589).abs() < 1e-6 && c.rope.scale == 1.0 / 16.0);
+        assert!(own.yarn.is_none() && (own.base, own.scale) == (2e4, 1.0));
+        assert_eq!(c.windows, [Some(1024), Some(1024), Some(1024), None]);
+        let moe = c.moe.unwrap();
+        assert_eq!((moe.experts, moe.top_k, moe.sigmoid, moe.normalize, moe.dense), (64, 8, false, true, 0));
+        // Without windows if the file does not say.
+        assert_eq!(read(&json!({"model_type": "mellum", "num_hidden_layers": 4})).unwrap().windows, [None; 4]);
+
+        let c = read(&exaone).unwrap();
+        assert_eq!((c.windows, c.unrotated), (vec![Some(128), Some(128), Some(128), None], vec![false, false, false, true]));
+        let moe = c.moe.unwrap();
+        assert_eq!((moe.sigmoid, moe.normalize, moe.dense, moe.scale), (true, true, 1, 2.5));
+
+        let c = read(&flint).unwrap();
+        assert!(c.sinks && c.unrotated.iter().zip(&c.windows).all(|(still, w)| *w == (!still).then_some(513)));
+        assert_eq!(c.unrotated.iter().filter(|still| **still).count(), 14);
+        let moe = c.moe.unwrap();
+        assert_eq!((moe.sigmoid, moe.normalize, moe.dense, moe.scale), (true, true, 2, 1.0));
+
+        for (base, key, value) in [
+            (&mellum, "mlp_layer_types", json!(["dense", "sparse", "sparse", "sparse"])),
+            (&mellum, "use_sliding_window", json!(false)),
+            (&mellum, "rope_parameters", rope(json!({"rope_type": "yarn", "rope_theta": 1e4, "factor": 2.0}))),
+            (&mellum, "rope_parameters", rope(json!({"rope_type": "default", "rope_theta": 1e4, "partial_rotary_factor": 0.5}))),
+            (&mellum, "rope_parameters", rope(Json::Null)),
+            (&mellum, "rope_parameters", local.clone()),
+            (&mellum, "rope_scaling", local.clone()),
+            (&exaone, "scoring_func", json!("softmax")),
+            (&exaone, "mlp_layer_types", json!(["sparse", "dense", "sparse", "sparse"])),
+            (&exaone, "mlp_layer_types", json!(["dense", "sparse"])),
+            (&exaone, "sliding_window", Json::Null),
+            (&exaone, "sliding_window_pattern", json!("LLG")),
+            (&flint, "router_score_function", json!("softmax")),
+            (&flint, "softmax_type", json!("fixed")),
+            (&flint, "router_expert_bias", json!(true)),
+            (&flint, "no_rope_layer_indices", json!([0, 1])),
+            (&flint, "mlp_only_layers", json!([0, 2])),
+            (&flint, "decoder_sparse_step", json!(2)),
+            (&flint, "use_sliding_window", json!(false)),
+        ] {
+            let mut config = base.clone();
+            config[key] = value.clone();
+            assert!(read(&config).is_err(), "{key} {value} of {}", base["model_type"]);
+        }
+    }
+
     #[test]
     fn gemma_as_its_files_say() {
         // Only what `config.json` of Gemma 3 4B has.

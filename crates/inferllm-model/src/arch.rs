@@ -15,8 +15,10 @@ mod ernie4_5;
 mod ernie4_5_moe;
 mod eurobert;
 mod exaone4;
+mod exaone_moe;
 mod external;
 mod falcon_h1;
+mod flint;
 mod dream;
 mod llada;
 mod llada_moe;
@@ -43,6 +45,7 @@ mod lfm3;
 mod llama;
 mod mamba;
 mod mamba2;
+mod mellum;
 mod mistral3;
 mod modern_bert;
 mod nemotron;
@@ -83,13 +86,15 @@ use forja::io::gguf::Value;
 use forja::{DType, Error, Result, Tensor};
 use serde_json::Value as Json;
 
-static ALL: [&Arch; 65] = [
+static ALL: [&Arch; 68] = [
     &llama::ARCH,
     &mistral3::ARCH,
     &qwen2::ARCH,
     &qwen3::ARCH,
     &qwen2moe::ARCH,
     &qwen3moe::ARCH,
+    &mellum::ARCH,
+    &flint::ARCH,
     &qwen3next::ARCH,
     &qwen35::ARCH,
     &qwen35moe::ARCH,
@@ -117,6 +122,7 @@ static ALL: [&Arch; 65] = [
     &phi3::ARCH,
     &glm4::ARCH,
     &exaone4::ARCH,
+    &exaone_moe::ARCH,
     &olmo::ARCH,
     &olmo2::ARCH,
     &command_r::ARCH,

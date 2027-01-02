@@ -91,8 +91,11 @@ enum Step {
     Gpt2,
     /// The one of [`words`].
     Words(Words),
-    /// The third one of `hunyuan-dense`: [`hunyuan_words`].
+    /// The third one of `hunyuan-dense`, and that of `flint`: [`sign_words`].
     Hunyuan,
+    Flint,
+    /// The one of `exaone-moe`: [`exaone_words`].
+    Exaone,
     /// `[0-9][0-9][0-9]`.
     Threes,
     /// `\d{1,3}(?=(?:\d{3})*\b)`: [`thousands`].
@@ -145,6 +148,8 @@ fn steps(pre: &str) -> forja::Result<&'static [Step]> {
         "hunyuan-dense" | "deepseek-v3" | "joyai-llm" | "hy_v4" => {
             &[DIGITS, Step::Run(None, is_cjk, usize::MAX), Step::Hunyuan]
         }
+        "flint" => &[DIGITS, Step::Run(None, is_cjk, usize::MAX), Step::Flint],
+        "exaone-moe" => &[Step::Exaone],
         "gpt-2" | "mpt" | "olmo" | "mellum" | "a.x-4.0" | "trillion" | "phi-2" | "jina-es" | "jina-de" | "jina-v2-es"
         | "jina-v2-de" | "jina-v2-code" | "roberta-bpe" | "exaone4" | "granite-docling" | "modern-bert" | "jais" => {
             &[Step::Gpt2]
@@ -220,11 +225,12 @@ enum Form {
     Nfkc,
 }
 
-/// What the original of a pre-tokenizer asks for, for files that do not say. llama.cpp never does it.
+/// What the original of a pre-tokenizer asks for, for files that do not say. Of these, llama.cpp only does it for
+/// `exaone-moe`.
 fn form_of(pre: &str) -> Form {
     match pre {
         "qwen2" | "deepseek-r1-qwen" | "megrez" | "f2llmv2" | "qwen35" | "seed-coder" | "mpt" | "olmo" | "kormo"
-        | "bailingmoe" | "bailingmoe2" | "llada-moe" | "minimax-m2" | "modern-bert" => Form::Nfc,
+        | "bailingmoe" | "bailingmoe2" | "llada-moe" | "minimax-m2" | "modern-bert" | "exaone-moe" => Form::Nfc,
         "exaone" | "minerva-7b" => Form::Nfkc,
         _ => Form::AsIs,
     }
@@ -631,12 +637,15 @@ impl Tokenizer {
         });
         let mask = MASKS.iter().filter(|_| takes).find_map(|&t| ids.get(t).copied());
         special.sort_by_key(|&i| std::cmp::Reverse(tokens[i as usize].len()));
+        // What starts the turn of another ends that of the model.
+        let others = ["<|user|>", "<|observation|>", "<|developer|>"].iter().filter(|_| is_one("tokenizer.ggml.pre", &["flint"]));
         let turns = ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"];
         // What comes after the middle: llama.cpp ends the text there too.
         let ends = named
             .into_iter()
             .chain([repository, file, pad].into_iter().flatten())
             .chain(eos)
+            .chain(others.filter_map(|&t| ids.get(t).copied()))
             .chain(turns.into_iter().filter_map(id));
         Ok(Tokenizer {
             ends: ends.collect(),
@@ -853,7 +862,9 @@ fn cut<'a>(text: &'a str, steps: &[Step]) -> Vec<&'a str> {
             }
             Step::Gpt2 => gpt2_words(part),
             Step::Words(how) => words(part, how),
-            Step::Hunyuan => hunyuan_words(part),
+            Step::Hunyuan => sign_words(part, false),
+            Step::Flint => sign_words(part, true),
+            Step::Exaone => exaone_words(part),
             Step::Threes => threes(part),
             Step::Thousands => thousands(part),
         }).collect();
@@ -951,15 +962,7 @@ fn words(text: &str, how: Words) -> Vec<&str> {
     while i < n {
         let start = i;
         let c = at(i);
-        let contraction = |i: usize| {
-            let lower = |k: usize| at(i + k).map(|c| c.to_ascii_lowercase());
-            match (lower(0), lower(1), lower(2)) {
-                _ if !how.contractions => 0,
-                (Some('\''), Some('r' | 'v'), Some('e')) | (Some('\''), Some('l'), Some('l')) => 3,
-                (Some('\''), Some('s' | 't' | 'm' | 'd'), _) => 2,
-                _ => 0,
-            }
-        };
+        let contraction = |i: usize| if how.contractions { contraction(&chars, i) } else { 0 };
         if !how.cased {
             i += contraction(i);
         } else if let Some(end) = tekken_word(&chars, i) {
@@ -1013,8 +1016,8 @@ fn words(text: &str, how: Words) -> Vec<&str> {
 }
 
 /// `P[A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
-/// with `P` the punctuation of ASCII.
-fn hunyuan_words(text: &str) -> Vec<&str> {
+/// with `P` the punctuation of ASCII. If `cased`, those of [`tekken_word`] with their contraction in place of the first two.
+fn sign_words(text: &str, cased: bool) -> Vec<&str> {
     use GeneralCategoryGroup as G;
     let mut out = Vec::new();
     let chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -1031,11 +1034,15 @@ fn hunyuan_words(text: &str) -> Vec<&str> {
     let space = |i: usize| is(i, &char::is_whitespace);
     let newline = |i: usize| is(i, &|c| matches!(c, '\r' | '\n'));
     let word = |i: usize| -> Option<usize> {
-        if is(i, &|c| c.is_ascii_punctuation()) && is(i + 1, &|c| c.is_ascii_alphabetic()) {
+        if cased {
+            if let Some(end) = tekken_word(&chars, i) {
+                return Some(end + contraction(&chars, end));
+            }
+        } else if is(i, &|c| c.is_ascii_punctuation()) && is(i + 1, &|c| c.is_ascii_alphabetic()) {
             return Some(many(i + 1, &|k| is(k, &|c| c.is_ascii_alphabetic())));
         }
         let prefix = !newline(i) && !sign(i) && group(i) != Some(G::Letter);
-        if letter(i) || (prefix && letter(i + 1)) {
+        if !cased && (letter(i) || (prefix && letter(i + 1))) {
             return Some(many(i + 1, &letter));
         }
         let signs = i + is(i, &|c| c == ' ') as usize;
@@ -1067,6 +1074,71 @@ fn hunyuan_words(text: &str) -> Vec<&str> {
     }
     if start < i {
         out.push(&text[at(start)..]);
+    }
+    out
+}
+
+/// How many characters `(?i:'s|'t|'re|'ve|'m|'ll|'d)` takes at `i`.
+fn contraction(chars: &[(usize, char)], i: usize) -> usize {
+    let lower = |k: usize| chars.get(i + k).map(|c| c.1.to_ascii_lowercase());
+    match (lower(0), lower(1), lower(2)) {
+        (Some('\''), Some('r' | 'v'), Some('e')) | (Some('\''), Some('l'), Some('l')) => 3,
+        (Some('\''), Some('s' | 't' | 'm' | 'd'), _) => 2,
+        _ => 0,
+    }
+}
+
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?(?:\p{L}\p{M}*(?: \p{L}\p{M}*)*)+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]?|\s*[\r\n]|\s+(?!\S)|\s+`:
+/// words with a space between them go together.
+fn exaone_words(text: &str) -> Vec<&str> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let is = |i: usize, f: fn(char) -> bool| chars.get(i).is_some_and(|c| f(c.1));
+    let letter = |i: usize| is(i, is_letter);
+    let mark = |i: usize| is(i, |c| c.general_category_group() == GeneralCategoryGroup::Mark);
+    let sign = |i: usize| is(i, |c| !c.is_whitespace() && !is_letter(c) && !is_number(c));
+    let space = |i: usize| is(i, |c| c == ' ') as usize;
+    let word = |start: usize| -> usize {
+        let short = contraction(&chars, start);
+        if short > 0 {
+            return start + short;
+        }
+        let first = if letter(start) || is(start, is_break) || is(start, is_number) { start } else { start + 1 };
+        if letter(first) {
+            let mut i = first + 1;
+            loop {
+                match i + space(i) {
+                    next if letter(next) => i = next + 1,
+                    _ if mark(i) => i += 1,
+                    _ => return i,
+                }
+            }
+        }
+        if is(start, is_number) {
+            return start + 1;
+        }
+        let mut i = start + space(start);
+        if sign(i) {
+            while sign(i) {
+                i += 1;
+            }
+            return i + is(i, is_break) as usize;
+        }
+        // As in `words`.
+        let mut end = start;
+        while is(end, char::is_whitespace) {
+            end += 1;
+        }
+        match (start..end).rev().find(|&k| is(k, is_break)) {
+            Some(last) => last + 1,
+            None if end < chars.len() && end - start > 1 => end - 1,
+            None => end,
+        }
+    };
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < chars.len() {
+        let end = word(i);
+        out.push(&text[chars[i].0..chars.get(end).map_or(text.len(), |c| c.0)]);
+        i = end;
     }
     out
 }
@@ -1813,11 +1885,59 @@ mod tests {
         ("bloom", "(hola) .config --flag ¡Eh! #1a \u{200B}\u{200B} x\u{200B}\u{200B}5\u{0001}", &["(", "hola", ") .", "config", " --flag", " ¡Eh", "!", " #1a", " \u{200B}\u{200B}", " x\u{200B}\u{200B}5\u{0001}"]),
         ("bloom", "a  12345 b   \n 6\n\n7 …«sí»", &["a", " ", " 12345", " b", "   \n", " 6", "\n\n", "7", " …", "«sí»"]),
         ("bloom", "カ・カ゛", &["カ・カ゛"]),
+        ("exaone-moe", "Hello world's end, I'M here; they'LL see", &["Hello world", "'s", " end", ",", " I", "'M", " here", ";", " they", "'LL", " see"]),
+        ("exaone-moe", "1234567 numbers 3.14159 and 2026-12-22", &["1", "2", "3", "4", "5", "6", "7", " numbers", " ", "3", ".", "1", "4", "1", "5", "9", " and", " ", "2", "0", "2", "6", "-", "1", "2", "-", "2", "2"]),
+        ("exaone-moe", "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading spaces", "\n\n", " ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        ("exaone-moe", "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\tand", "\r\n", "windows", "\r\n\r\n", "lines", " \n"]),
+        ("exaone-moe", "¿Qué tal? ¡Ñandú! café naïve", &["¿Qué tal", "?", " ¡", "Ñandú", "!", " café naïve"]),
+        ("exaone-moe", "日本語のテキスト、句読点。", &["日本語のテキスト", "、句読点", "。"]),
+        ("exaone-moe", "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"]),
+        ("exaone-moe", "a\n\n\nb \t\n c", &["a", "\n\n\n", "b", " \t\n", " c"]),
+        ("exaone-moe", "x'y 'tis 'Re 'vE", &["x", "'y", " '", "tis", " '", "Re", " '", "vE"]),
+        ("exaone-moe", "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
+        ("exaone-moe", "   ", &["   "]),
+        ("exaone-moe", "trailing space ", &["trailing space", " "]),
+        ("exaone-moe", "e\u{0301}te\u{0301} \u{0301}A \u{0301}\u{0301}b 5\u{0301} !\u{0301}", &["e\u{0301}te\u{0301}", " \u{0301}", "A", " \u{0301}\u{0301}", "b", " ", "5", "\u{0301}", " !\u{0301}"]),
+        ("exaone-moe", "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、abc漢字", "1", "2", "3", "kana カナ", " ", " ", "5", " ", " x"]),
+        ("exaone-moe", "(hola) .config --flag ¡Eh! #1a \u{200b}\u{200b} x\u{200b}\u{200b}5\u{0001}", &["(hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " \u{200b}\u{200b}", " x", "\u{200b}\u{200b}", "5", "\u{0001}"]),
+        ("exaone-moe", "a  12345 b   \n 6\n\n7 …«sí»", &["a", " ", " ", "1", "2", "3", "4", "5", " b", "   \n", " ", "6", "\n\n", "7", " …«", "sí", "»"]),
+        ("exaone-moe", "カ・カ゛", &["カ", "・カ", "゛"]),
+        ("exaone-moe", "I'LLbe It'Sx don't HTTP're 'RE x's/y", &["I", "'LL", "be It", "'S", "x don", "'t", " HTTP", "'re", " '", "RE x", "'s", "/y"]),
+        ("exaone-moe", "camelCase HTTPServer parseJSONFast ABC aB Ab", &["camelCase HTTPServer parseJSONFast ABC aB Ab"]),
+        ("exaone-moe", "AB日C 日AB ʰAB ABʰ ǅx", &["AB日C 日AB ʰAB ABʰ ǅx"]),
+        ("exaone-moe", "https://a.b/c//d\n/e //\r\n/", &["https", "://", "a", ".b", "/c", "//", "d", "\n", "/e", " //\r", "\n", "/"]),
+        ("flint", "Hello world's end, I'M here; they'LL see", &["Hello", " world's", " end", ",", " I'M", " here", ";", " they'LL", " see"]),
+        ("flint", "1234567 numbers 3.14159 and 2026-12-22", &["123", "456", "7", " numbers", " ", "3", ".", "141", "59", " and", " ", "202", "6", "-", "12", "-", "22"]),
+        ("flint", "  leading spaces\n\n  and   inner   gaps  ", &[" ", " leading", " spaces", "\n\n", " ", " and", "  ", " inner", "  ", " gaps", "  "]),
+        ("flint", "tabs\tand\r\nwindows\r\n\r\nlines \n", &["tabs", "\tand", "\r\n", "windows", "\r\n\r\n", "lines", " \n"]),
+        ("flint", "¿Qué tal? ¡Ñandú! café naïve", &["¿Qué", " tal", "?", " ¡", "Ñandú", "!", " café", " naïve"]),
+        ("flint", "日本語のテキスト、句読点。", &["日本語のテキスト", "、", "句読点", "。"]),
+        ("flint", "emoji 🦀🔥 mixed!!! ... ---", &["emoji", " 🦀🔥", " mixed", "!!!", " ...", " ---"]),
+        ("flint", "a\n\n\nb \t\n c", &["a", "\n\n\n", "b", " \t\n", " c"]),
+        ("flint", "x'y 'tis 'Re 'vE", &["x", "'y", " '", "tis", " '", "Re", " '", "v", "E"]),
+        ("flint", "Ⅻ ½ ٣ numbers", &["Ⅻ", " ", "½", " ", "٣", " numbers"]),
+        ("flint", "   ", &["   "]),
+        ("flint", "trailing space ", &["trailing", " space", " "]),
+        ("flint", "e\u{0301}te\u{0301} \u{0301}A \u{0301}\u{0301}b 5\u{0301} !\u{0301}", &["e\u{0301}te\u{0301}", " \u{0301}", "A", " \u{0301}\u{0301}b", " ", "5", "\u{0301}", " !", "\u{0301}"]),
+        ("flint", "日本語のテキスト、abc漢字123kana カナ  5  x", &["日本語のテキスト", "、abc", "漢字", "123", "kana", " ", "カナ", "  ", "5", " ", " x"]),
+        ("flint", "(hola) .config --flag ¡Eh! #1a \u{200b}\u{200b} x\u{200b}\u{200b}5\u{0001}", &["(hola", ")", " .", "config", " --", "flag", " ¡", "Eh", "!", " #", "1", "a", " ", "\u{200b}\u{200b}", " x", "\u{200b}\u{200b}", "5", "\u{0001}"]),
+        ("flint", "a  12345 b   \n 6\n\n7 …«sí»", &["a", "  ", "123", "45", " b", "   \n", " ", "6", "\n\n", "7", " …«", "sí", "»"]),
+        ("flint", "カ・カ゛", &["カ", "・カ", "゛"]),
+        ("flint", "I'LLbe It'Sx don't HTTP're 'RE x's/y", &["I'LL", "be", " It'S", "x", " don't", " HTTP're", " '", "RE", " x's", "/y"]),
+        ("flint", "camelCase HTTPServer parseJSONFast ABC aB Ab", &["camel", "Case", " HTTPServer", " parse", "JSONFast", " ABC", " a", "B", " Ab"]),
+        ("flint", "AB日C 日AB ʰAB ABʰ ǅx", &["AB", "日", "C", " ", "日", "AB", " ʰ", "AB", " ABʰ", " ǅx"]),
+        ("flint", "https://a.b/c//d\n/e //\r\n/", &["https", "://", "a", ".b", "/c", "//", "d", "\n", "/e", " //\r\n", "/"]),
     ];
 
     #[test]
     fn the_two_vocabularies_of_lfm2_take_whole_words_or_not() {
         assert_eq!([65536, 128000].map(|tokens| whole_words("lfm2", tokens)), [false, true]);
+    }
+
+    /// Of files that do not say it.
+    #[test]
+    fn the_form_of_a_pre_tokenizer() {
+        assert!(matches!(["exaone-moe", "flint", "mellum2"].map(form_of), [Form::Nfc, Form::AsIs, Form::AsIs]));
     }
 
     #[test]
@@ -1840,6 +1960,20 @@ mod tests {
         assert_eq!(of(&["a", "<|end|>", "<|return|>"]), ([1, 2].into(), false));
         let all = ["<|end|>", "<|return|>", "<|call|>", "<|channel|>", "<|message|>"];
         assert_eq!(of(&all), ([1, 2].into(), true));
+    }
+
+    /// Flint ends its turn with the mark of the next one, which in others only starts it.
+    #[test]
+    fn the_turn_of_another_is_an_end() {
+        let tokens = ["a", "<|user|>", "<|assistant|>", "<|observation|>", "<|developer|>", "<|end_of_text|>"];
+        let of = |pre: &str| {
+            let tokens = tokens.iter().map(|t| Value::String(t.to_string())).collect();
+            let entries = [("model", Value::String("gpt2".into())), ("pre", Value::String(pre.into())),
+                ("tokens", Value::Array(tokens)), ("merges", Value::Array(Vec::new()))];
+            let t = Tokenizer::from_metadata(&entries.map(|(k, v)| (format!("tokenizer.ggml.{k}"), v)).into()).unwrap();
+            t.ends().collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!((of("flint"), of("qwen2")), ([1, 3, 4, 5].into(), [5].into()));
     }
 
     /// Pieces of short words merge in an order drawn at random.
