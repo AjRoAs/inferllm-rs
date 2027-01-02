@@ -114,6 +114,10 @@ def yarn(scale):
 GRANITE = dict(
     embedding_multiplier=3.0, residual_multiplier=0.4, attention_multiplier=0.2, logits_scaling=2.5,
     num_local_experts=6, num_experts_per_tok=3)
+# Windows where the published ones have them.
+SWASH = dict(
+    num_hidden_layers=5, sliding_window=9, layer_types=["full_attention", "sliding_attention", "sliding_attention", "full_attention",
+                                                        "sliding_attention"])
 # The first layer without experts and the last one without a window.
 COHERE_MOE = dict(
     tie_word_embeddings=True, head_dim=16, logit_scale=0.5, num_hidden_layers=5, sliding_window=9, num_experts=6,
@@ -219,6 +223,9 @@ MODELS = {
         **LATENT, q_lora_rank=None, rope_parameters=yarn(0.707)))),
     "deepseek3": (t.DeepseekV3ForCausalLM, lambda: t.DeepseekV3Config(**usual(
         **LATENT, q_lora_rank=12, n_group=4, topk_group=2, rope_parameters=yarn(1.0)))),
+    # The text passes several times the positions that it was trained with, and its queries grow each time.
+    "mistral4": (t.Mistral4ForCausalLM, lambda: t.Mistral4Config(**usual(
+        **LATENT, q_lora_rank=12, rope_parameters=yarn(1.0) | dict(original_max_position_embeddings=7, llama_4_scaling_beta=0.1)))),
     "glm4moe": (t.Glm4MoeForCausalLM, lambda: t.Glm4MoeConfig(**usual(
         **APART, head_dim=16, attention_bias=True, use_qk_norm=True, n_group=4, topk_group=2))),
     "dots1": (t.Dots1ForCausalLM, lambda: t.Dots1Config(**usual(**APART, head_dim=16, norm_topk_prob=True))),
@@ -226,6 +233,12 @@ MODELS = {
     "granitemoe": (t.GraniteMoeForCausalLM, lambda: t.GraniteMoeConfig(**usual(**GRANITE))),
     "granitemoe-shared": (t.GraniteMoeSharedForCausalLM, lambda: t.GraniteMoeSharedConfig(**usual(
         **GRANITE, shared_intermediate_size=40))),
+    # Layers of both kinds that do not rotate, and another base in the others.
+    "granite_swa": (t.GraniteSWAForCausalLM, lambda: t.GraniteSWAConfig(**usual(
+        **SWASH, tie_word_embeddings=True, embedding_multiplier=3.0, residual_multiplier=0.4, attention_multiplier=0.2,
+        logits_scaling=2.5, layer_rope_theta=[5000.0, 0, 5000.0, 0, 5000.0]))),
+    "granitemoe_swa": (t.GraniteMoeSWAForCausalLM, lambda: t.GraniteMoeSWAConfig(**usual(
+        **SWASH, **GRANITE, tie_word_embeddings=True, shared_intermediate_size=40))),
     # Experts in layers 1 and 3 of 4.
     "ernie4_5-moe": (t.Ernie4_5_MoeForCausalLM, lambda: t.Ernie4_5_MoeConfig(**usual(
         num_hidden_layers=4, moe_intermediate_size=24, moe_num_experts=8, moe_k=3, moe_num_shared_experts=2,
@@ -486,7 +499,7 @@ ENCODERS = {
     "qwen3-score": (t.Qwen3ForSequenceClassification, lambda: t.Qwen3Config(**encoder(num_key_value_heads=2, head_dim=16))),
 }
 # Those whose text is a part of a model that also reads images, with the parts that a text does not use.
-OUTER = {"lfm2": "lfm2_vl", "lfm3": "lfm3_vl", "qwen35": "qwen3_5", "qwen35-heads": "qwen3_5", "qwen35moe": "qwen3_5_moe", "qwen4": "qwen4", "qwen4moe": "qwen4_moe", "gemma3": "gemma3", "mistral3": "mistral3", "gemma4": "gemma4", "gemma4-moe": "gemma4"}
+OUTER = {"lfm2": "lfm2_vl", "lfm3": "lfm3_vl", "qwen35": "qwen3_5", "qwen35-heads": "qwen3_5", "qwen35moe": "qwen3_5_moe", "qwen4": "qwen4", "qwen4moe": "qwen4_moe", "gemma3": "gemma3", "mistral3": "mistral3", "mistral4": "mistral3", "gemma4": "gemma4", "gemma4-moe": "gemma4"}
 # Those whose published files have each expert apart.
 EACH = ["qwen2moe", "qwen3moe", "jamba", "deepseek2", "deepseek3", "glm4moe", "dots1", "olmoe", "ernie4_5-moe", "cohere2moe",
         "cohere2moe-sigmoid", "lfm2moe", "hunyuan-moe", "minimax-m2", "hy_v3", "mellum", "exaone-moe", "flint"]
@@ -655,7 +668,8 @@ def write(name, out):
     target = out / f"small-{name}"
     target.mkdir(parents=True, exist_ok=True)
     written = config.to_dict() | SAID.get(name, {})
-    for old, new in PUBLISHED.items():
+    # The published ones of this are of transformers 5.
+    for old, new in PUBLISHED.items() if name != "granitemoe_swa" else []:
         tensors = {k.replace(old, new): v for k, v in tensors.items()}
     if name in EACH:
         tensors = by_expert(tensors)
@@ -692,6 +706,9 @@ def write(name, out):
                 tensors[key.replace("weight", f"shard_{i}.weight")] = part.clone()
     if name in OUTER:
         tensors = {k.replace("model.", "model.language_model.", 1): v for k, v in tensors.items()}
+        if name == "mistral4":
+            # As those published.
+            tensors = {re.sub("^model.language_model.", "language_model.model.", k).replace("lm_head.", "language_model.lm_head."): v for k, v in tensors.items()}
         tensors["model.visual.patch_embed.proj.weight"] = torch.zeros(2, 2)
         tensors["mtp.norm.weight"] = torch.zeros(2)
         tied = config.tie_word_embeddings

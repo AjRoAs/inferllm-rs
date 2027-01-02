@@ -1,45 +1,18 @@
 //! DeepSeek V2, V3 and R1: multi-head latent attention, and experts after some usual layers. V3 and R1 choose them with a
 //! sigmoid and a bias.
 
-use super::{Arch, BIAS, COMMON, EXPERTS, experts, routed, router};
+use super::{Arch, BIAS, COMMON, EXPERTS, Keys, experts, routed, router};
 use crate::latent::LatentShape;
 use crate::model::Config;
-use crate::source::config::{self, fill};
+use crate::source::config::{self, Pairs, Settings, fill};
 use forja::io::gguf::Value;
-use forja::Error;
+use forja::{Error, Result};
 use serde_json::json;
 
 pub(super) const ARCH: Arch = Arch {
     name: "deepseek2",
     hugging_face: &["deepseek_v2", "deepseek_v3"],
-    build: |k| {
-        let mut c = Config::usual(k)?;
-        let no = |what: &str| Err(Error::Format(format!("deepseek2 {what} is not supported")));
-        let Some(rank) = k.num("attention.kv_lora_rank") else { return no("without attention.kv_lora_rank") };
-        // The first files have the sizes of a head where the later ones have those of the cache.
-        let of = |key: &str| k.int(&format!("{key}_mla")).or_else(|_| k.int(key));
-        (c.head_dim, c.kv_heads) = (of("attention.key_length")?, 1);
-        if c.rope.dims >= c.head_dim {
-            return no(&format!("with {} of the {} values of a head that rotate", c.rope.dims, c.head_dim));
-        }
-        if c.query_growth.is_some() {
-            return no("with queries that grow");
-        }
-        // The files say a tenth of it.
-        let growth = k.num("rope.scaling.yarn_log_multiplier").unwrap_or(0.0) as f32 * 10.0;
-        if c.rope.yarn.is_some() && growth == 0.0 {
-            return no("with YaRN and without yarn_log_multiplier");
-        }
-        // Only the scores grow: `mscale` and `mscale_all_dim` are the same in these models, and in cos and sin one goes with
-        // the other.
-        c.yarn_weight = 1.0;
-        if let Some(yarn) = &mut c.rope.yarn {
-            yarn.magnitude = 1.0;
-        }
-        router(&mut c, k, false, false)?;
-        c.latent = Some(LatentShape { rank: rank as usize, value: of("attention.value_length")?, growth });
-        Ok(c)
-    },
+    build: latent,
     interleaved: true,
     same_rows: true,
     defaults: |config| {
@@ -69,28 +42,11 @@ pub(super) const ARCH: Arch = Arch {
     },
     extra: |s| {
         let c = s.config;
-        // transformers fixes that of the latents.
-        if c["rms_norm_eps"] != 1e-6 || c["rope_interleave"] == false {
-            return config::refuse("rms_norm_eps other than 1e-6, or rope_interleave = false,");
-        }
         let v2 = c["model_type"] == "deepseek_v2";
         if v2 && (c["norm_topk_prob"] == true || c["topk_method"].as_str().is_some_and(|m| m != "greedy")) {
             return config::refuse("norm_topk_prob = true, or a topk_method other than greedy,");
         }
-        let (rank, turned, value) = (s.need("kv_lora_rank")?, s.need("qk_rope_head_dim")?, s.need("v_head_dim")?);
-        let mut out = experts(s, !v2)?;
-        let sizes = [
-            ("attention.head_count_kv", 1),
-            ("attention.kv_lora_rank", rank),
-            ("attention.key_length", rank + turned),
-            ("attention.value_length", rank),
-            ("attention.key_length_mla", s.need("qk_nope_head_dim")? + turned),
-            ("attention.value_length_mla", value),
-            ("rope.dimension_count", turned),
-        ];
-        out.extend(sizes.map(|(key, v)| (key, Value::U32(v))));
-        out.extend(config::int(c, "q_lora_rank").map(|rank| ("attention.q_lora_rank", Value::U32(rank))));
-        Ok(out)
+        sizes(s, !v2)
     },
     layer: &[
         EXPERTS,
@@ -108,3 +64,59 @@ pub(super) const ARCH: Arch = Arch {
     alone: BIAS,
     ..Arch::USUAL
 };
+
+/// [`Config::usual`] with latent attention and experts.
+pub(super) fn latent(k: &Keys) -> Result<Config> {
+    let mut c = Config::usual(k)?;
+    let no = |what: &str| Err(Error::Format(format!("{} {what} is not supported", k.arch.name)));
+    let Some(rank) = k.num("attention.kv_lora_rank") else { return no("without attention.kv_lora_rank") };
+    // The first files have the sizes of a head where the later ones have those of the cache.
+    let of = |key: &str| k.int(&format!("{key}_mla")).or_else(|_| k.int(key));
+    (c.head_dim, c.kv_heads) = (of("attention.key_length")?, 1);
+    if c.rope.dims >= c.head_dim {
+        return no(&format!("with {} of the {} values of a head that rotate", c.rope.dims, c.head_dim));
+    }
+    if let Some((_, length)) = &mut c.query_growth {
+        *length = k.num("attention.temperature_length").map_or(*length, |n| n as usize);
+        if *length == 0 {
+            return no("with queries that grow every 0 positions");
+        }
+    }
+    // The files say a tenth of it.
+    let growth = k.num("rope.scaling.yarn_log_multiplier").unwrap_or(0.0) as f32 * 10.0;
+    if c.rope.yarn.is_some() && growth == 0.0 {
+        return no("with YaRN and without yarn_log_multiplier");
+    }
+    // Only the scores grow: `mscale` and `mscale_all_dim` are the same in these models, and in cos and sin one goes with
+    // the other.
+    c.yarn_weight = 1.0;
+    if let Some(yarn) = &mut c.rope.yarn {
+        yarn.magnitude = 1.0;
+    }
+    router(&mut c, k, false, false)?;
+    c.latent = Some(LatentShape { rank: rank as usize, value: of("attention.value_length")?, growth });
+    Ok(c)
+}
+
+/// The sizes of the latents and the settings of the experts.
+pub(super) fn sizes(s: &Settings, sigmoid: bool) -> Result<Pairs> {
+    let c = s.config;
+    // transformers fixes that of the latents.
+    if c["rms_norm_eps"] != 1e-6 || c["rope_interleave"] == false {
+        return config::refuse("rms_norm_eps other than 1e-6, or rope_interleave = false,");
+    }
+    let (rank, turned, value) = (s.need("kv_lora_rank")?, s.need("qk_rope_head_dim")?, s.need("v_head_dim")?);
+    let mut out = experts(s, sigmoid)?;
+    let sizes = [
+        ("attention.head_count_kv", 1),
+        ("attention.kv_lora_rank", rank),
+        ("attention.key_length", rank + turned),
+        ("attention.value_length", rank),
+        ("attention.key_length_mla", s.need("qk_nope_head_dim")? + turned),
+        ("attention.value_length_mla", value),
+        ("rope.dimension_count", turned),
+    ];
+    out.extend(sizes.map(|(key, v)| (key, Value::U32(v))));
+    out.extend(config::int(c, "q_lora_rank").map(|rank| ("attention.q_lora_rank", Value::U32(rank))));
+    Ok(out)
+}

@@ -11,10 +11,11 @@ use inferllm_rs::{Lora, Passage, Pooling, Sampler, Source, gguf_names};
 use std::path::PathBuf;
 
 /// One of each architecture at least, and Dory 2.0 apart.
-const MODELS: [&str; 67] = [
+const MODELS: [&str; 70] = [
     "small-llama",
     "small-mixtral",
     "small-mistral3",
+    "small-mistral4",
     "small-qwen2",
     "small-qwen3",
     "small-qwen2moe",
@@ -72,6 +73,8 @@ const MODELS: [&str; 67] = [
     "small-olmoe",
     "small-granitemoe",
     "small-granitemoe-shared",
+    "small-granite_swa",
+    "small-granitemoe_swa",
     "small-ernie4_5-moe",
     "small-cohere2moe",
     "small-cohere2moe-sigmoid",
@@ -105,7 +108,7 @@ const ENCODERS: [&str; 16] = [
 const DIFFUSION: [&str; 4] = ["small-dream", "small-llada", "small-llada-moe", "small-rnd1"];
 
 /// Those with experts.
-const EXPERTS: [&str; 25] = [
+const EXPERTS: [&str; 27] = [
     "small-qwen2moe",
     "small-qwen3moe",
     "small-hunyuan-moe",
@@ -114,11 +117,13 @@ const EXPERTS: [&str; 25] = [
     "small-mixtral",
     "small-deepseek2",
     "small-deepseek3",
+    "small-mistral4",
     "small-glm4moe",
     "small-dots1",
     "small-olmoe",
     "small-granitemoe",
     "small-granitemoe-shared",
+    "small-granitemoe_swa",
     "small-ernie4_5-moe",
     "small-cohere2moe",
     "small-cohere2moe-sigmoid",
@@ -544,6 +549,24 @@ fn experts_of_llama_cpp() {
     }
 }
 
+/// The published files of Mistral 4 do not say that its queries grow. Those made from its first format say it, and have the name of
+/// DeepSeek 2.
+#[test]
+fn queries_grow_in_the_files_of_mistral_4() {
+    let (ids, want) = case("small-mistral4");
+    let mut source = Source::open(dir("small-mistral4"), &setup()).unwrap();
+    let own = source.metadata.clone();
+    for key in ["scale", "length"] {
+        source.metadata.remove(&format!("mistral4.attention.temperature_{key}")).unwrap();
+    }
+    close(&source.load().unwrap().logits(&ids, 0, ids.len()).to_vec(), &want.concat(), "mistral4, without its growth");
+    source.metadata = own.into_iter().map(|(key, v)| (key.replace("mistral4.", "deepseek2."), v)).collect();
+    source.metadata.insert("general.architecture".into(), gguf::Value::String("deepseek2".into()));
+    close(&source.load().unwrap().logits(&ids, 0, ids.len()).to_vec(), &want.concat(), "mistral4, as deepseek2");
+    source.metadata.insert("deepseek2.attention.temperature_length".into(), gguf::Value::U32(0));
+    assert!(source.load().is_err());
+}
+
 /// The present converter of llama.cpp writes in one the matrices of Qwen3.5 that have the same input.
 #[test]
 fn matrices_in_one() {
@@ -635,6 +658,7 @@ fn converted_models_are_the_same() {
         let asks: &[(&str, &[usize])] = match name {
             "small-mamba2" => &[("ssm_a", &[6, 1]), ("ssm_d", &[6, 1]), ("ssm_norm.weight", &[2, 48])],
             "small-granitehybrid" => &[("ssm_a", &[6, 1]), ("ffn_gate.weight", &[64, 48]), ("ffn_up.weight", &[64, 48])],
+            "small-granitemoe_swa" => &[("ffn_up_shexp.weight", &[80, 48]), ("attn_sinks.weight", &[4])],
             "small-falcon-h1" => &[("ssm_d", &[6, 1]), ("ffn_norm", &[48])],
             _ => &[],
         };

@@ -767,7 +767,8 @@ impl Source {
             // What llama.cpp has in two: the gate and what it multiplies.
             let axis = match name.rsplit_once('.').map_or("", |(module, _)| module) {
                 module if module.ends_with(".ffn_gate_up_exps") => Some((1, "ffn_gate_up_exps", "exps")),
-                module if module.ends_with(".ffn_up_shexp") && !weights.contains(&name.replace("_up_", "_gate_")) => {
+                // The newer graph of Granite has them in one.
+                module if module.ends_with(".ffn_up_shexp") && arch.name != "granite_swa" && !weights.contains(&name.replace("_up_", "_gate_")) => {
                     Some((0, "ffn_up_shexp", "shexp"))
                 }
                 _ => None,

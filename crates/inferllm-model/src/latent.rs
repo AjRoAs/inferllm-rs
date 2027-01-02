@@ -1,4 +1,4 @@
-//! Multi-head latent attention, that of DeepSeek V2, V3 and R1: see [`crate::arch`] for the names and
+//! Multi-head latent attention, that of DeepSeek V2, V3 and R1 and of Mistral 4: see [`crate::arch`] for the names and
 //! `forja::nn::LatentAttention` for the layer to train.
 //!
 //! Keys and values of all the heads come from a small latent, which is all that the cache has. Each query goes down to the
@@ -78,8 +78,8 @@ impl Latent {
         Ok(Latent { down, q, kv, norm: norm("attn_kv_a_norm")?, keys, values, out: Linear::load(w, i, "attn_output")? })
     }
 
-    /// What the heads give, `[rows, heads * value]`, before the last product.
-    pub fn heads(&self, c: &Config, h: &Tensor, tables: &Tables, shares: &mut Shares) -> Tensor {
+    /// What the heads give, `[rows, heads * value]`, before the last product. `growth` is that of the query of each row.
+    pub fn heads(&self, c: &Config, h: &Tensor, tables: &Tables, growth: Option<&Tensor>, shares: &mut Shares) -> Tensor {
         let l = c.latent.expect("it has latent attention");
         let (t, turned) = (h.shape()[0], c.rope.dims);
         let plain = c.head_dim - turned;
@@ -91,7 +91,10 @@ impl Latent {
         let (cos, sin) = &**tables;
         let q = q.reshape(&[1, t, c.heads, c.head_dim]).permute(&[0, 2, 1, 3]);
         let down = each(&self.keys, &q.narrow(3, 0, plain).reshape(&[c.heads, t, plain]));
-        let q = Tensor::cat(&[&down, &c.rope.rotate(&q.narrow(3, plain, turned), cos, sin)], 3);
+        let mut q = Tensor::cat(&[&down, &c.rope.rotate(&q.narrow(3, plain, turned), cos, sin)], 3);
+        if let Some(growth) = growth {
+            q = &q * growth;
+        }
         let latent = kv.narrow(3, 0, l.rank).rms_norm(&self.norm, c.eps);
         let k = Tensor::cat(&[&latent, &c.rope.rotate(&kv.narrow(3, l.rank, turned), cos, sin)], 3);
         let growth = if c.rope.yarn.is_some() { Yarn::magnitude(1.0 / c.rope.scale, l.growth) } else { 1.0 };

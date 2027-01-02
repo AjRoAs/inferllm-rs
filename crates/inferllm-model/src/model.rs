@@ -272,7 +272,7 @@ pub struct Config {
     pub clamp: Option<f32>,
     /// The layers whose queries and keys do not rotate (SmolLM3).
     pub unrotated: Vec<bool>,
-    /// Queries grow by `1 + beta * ln(1 + floor(position / length))` (Mistral 3).
+    /// Queries grow by `1 + beta * ln(1 + floor(position / length))` (Mistral 3 and 4).
     pub query_growth: Option<(f32, usize)>,
     /// Queries and keys are normalized after they are rotated, and not before (Hy-MT2).
     pub rotate_first: bool,
@@ -291,7 +291,7 @@ pub struct Config {
     /// The multi-head latent attention of DeepSeek, whose heads share keys and values. `head_dim` is then the size of a
     /// query.
     pub latent: Option<LatentShape>,
-    /// Each head can also attend to nothing, with a score of its own (gpt-oss).
+    /// Each head can also attend to nothing, with a score of its own (gpt-oss, Granite Swash).
     pub sinks: bool,
     /// What each head gives is multiplied by a number from 0 to 1 that depends on the state (LFM3).
     pub head_gates: bool,
@@ -2314,7 +2314,7 @@ impl Config {
                 })
             }
             (Mixer::Latent(l), _) => {
-                let seen = l.heads(self, &h, &places.global, shares);
+                let seen = l.heads(self, &h, &places.global, places.growth.as_ref(), shares);
                 (!wanted.is_empty()).then(|| l.out.forward(&pick(&seen)))
             }
             (Mixer::Delta(d), Some((shape, _))) => {
@@ -3792,8 +3792,9 @@ mod tests {
         let all = [
             "arcee", "cohere2", "cohere2moe", "cohere2moe-sigmoid", "command-r", "dots1", "ernie4_5", "ernie4_5-moe",
             "exaone-moe", "exaone4", "flint", "gemma", "gemma2", "gemma3", "gemma4", "gemma4-dense", "gemma4-moe", "glm4",
-            "glm4moe", "gpt-oss", "gptneox", "gptneox-serial", "granite", "granitemoe", "granitemoe-shared", "hy_v3", "llama",
-            "mellum", "minimax-m2", "mistral3", "mixtral", "nemotron", "olmo", "olmo2", "olmo3",
+            "glm4moe", "gpt-oss", "gptneox", "gptneox-serial", "granite", "granite_swa", "granitemoe", "granitemoe-shared",
+            "granitemoe_swa", "hy_v3", "llama", "mellum", "minimax-m2", "mistral3", "mixtral", "nemotron", "olmo", "olmo2",
+            "olmo3",
             "olmoe", "phi2", "phi3", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "seed_oss", "smollm3", "stablelm",
             "stablelm-parallel", "starcoder2",
         ];
