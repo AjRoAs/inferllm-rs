@@ -239,6 +239,21 @@ MODELS = {
         num_hidden_layers=3, head_dim=16, sliding_window=9, num_local_experts=6, num_experts_per_tok=3,
         rope_parameters=dict(rope_type="yarn", rope_theta=150000.0, factor=32.0, beta_fast=32.0, beta_slow=1.0,
                              truncate=False, original_max_position_embeddings=16)))),
+    "exaone-moe": (t.ExaoneMoeForCausalLM, lambda: t.ExaoneMoeConfig(**usual(
+        num_hidden_layers=5, head_dim=16, sliding_window=9, moe_intermediate_size=24, num_experts=8, num_experts_per_tok=3,
+        num_shared_experts=2, routed_scaling_factor=2.5))),
+    # Two layers without experts, and two with them and a window before the last one.
+    "flint": (t.FlintForCausalLM, lambda: t.FlintConfig(**usual(
+        num_hidden_layers=5, head_dim=16, sliding_window=9, moe_intermediate_size=24, shared_expert_intermediate_size=48,
+        num_experts=8, num_experts_per_tok=3))),
+    # The text passes the positions that it was trained with and the window, which are of other layers than usual.
+    "mellum": (t.MellumForCausalLM, lambda: t.MellumConfig(**usual(
+        num_hidden_layers=4, head_dim=16, sliding_window=9, moe_intermediate_size=32, num_experts=6, num_experts_per_tok=3,
+        layer_types=["sliding_attention", "full_attention", "sliding_attention", "sliding_attention"], num_mtp_layers=1,
+        rope_parameters=dict(
+            full_attention=dict(rope_type="yarn", rope_theta=500000.0, factor=16.0, original_max_position_embeddings=16,
+                                beta_fast=32.0, beta_slow=1.0, attention_factor=1.2772588722239782),
+            sliding_attention=dict(rope_type="default", rope_theta=10000.0))))),
     "nemotron": (t.NemotronForCausalLM, lambda: t.NemotronConfig(**usual(head_dim=16, attention_bias=True))),
 }
 # The text passes the window. In the first one the last three layers read the keys and values of the first three, and each
@@ -474,7 +489,16 @@ ENCODERS = {
 OUTER = {"lfm2": "lfm2_vl", "lfm3": "lfm3_vl", "qwen35": "qwen3_5", "qwen35-heads": "qwen3_5", "qwen35moe": "qwen3_5_moe", "qwen4": "qwen4", "qwen4moe": "qwen4_moe", "gemma3": "gemma3", "mistral3": "mistral3", "gemma4": "gemma4", "gemma4-moe": "gemma4"}
 # Those whose published files have each expert apart.
 EACH = ["qwen2moe", "qwen3moe", "jamba", "deepseek2", "deepseek3", "glm4moe", "dots1", "olmoe", "ernie4_5-moe", "cohere2moe",
-        "cohere2moe-sigmoid", "lfm2moe", "hunyuan-moe", "minimax-m2", "hy_v3"]
+        "cohere2moe-sigmoid", "lfm2moe", "hunyuan-moe", "minimax-m2", "hy_v3", "mellum", "exaone-moe", "flint"]
+# Those whose files also have a layer that guesses a token more, which transformers leaves out: here, the first one again.
+GUESSES = ["mellum", "exaone-moe"]
+# What the published files of one of them call otherwise.
+RENAMED = {"exaone-moe": ("mlp.gate.e_score_", "mlp.e_score_"), "flint": ("self_attn.sinks", "self_attn.softmax_offset")}
+# What their `config.json` also says, for llama.cpp's converter.
+SAID = {
+    "exaone-moe": dict(num_nextn_predict_layers=1, mtp_layer_types=["full_attention"], scoring_func="sigmoid"),
+    "flint": dict(router_score_function="sigmoid", softmax_type="learnable", no_rope_layer_indices=[0, 1, 4]),
+}
 # What the published files call otherwise.
 PUBLISHED = {
     "mlp.gate.moe_statics.": "mlp.moe_statics.",
@@ -495,7 +519,18 @@ SPLITS = {
         "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
         "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+"
         "| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+",
-    ]
+    ],
+    "exaone-moe": [
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?(?:\p{L}\p{M}*(?: \p{L}\p{M}*)*)+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]?"
+        r"|\s*[\r\n]|\s+(?!\S)|\s+",
+    ],
+    "flint": [
+        r"\p{N}{1,3}",
+        "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+        r"| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+    ],
 }
 
 
@@ -619,11 +654,18 @@ def write(name, out):
 
     target = out / f"small-{name}"
     target.mkdir(parents=True, exist_ok=True)
-    written = config.to_dict()
+    written = config.to_dict() | SAID.get(name, {})
     for old, new in PUBLISHED.items():
         tensors = {k.replace(old, new): v for k, v in tensors.items()}
     if name in EACH:
         tensors = by_expert(tensors)
+    if name in RENAMED:
+        tensors = {k.replace(*RENAMED[name]): v for k, v in tensors.items()}
+    if name in GUESSES:
+        first = "model.layers.0."
+        tensors |= {k.replace(first, "mtp.layers.0."): v.clone() for k, v in tensors.items() if k.startswith(first)}
+        tensors |= {f"mtp.{k}.weight": torch.ones(48) for k in ["norm", "pre_fc_norm_embedding", "pre_fc_norm_hidden"]}
+        tensors["mtp.fc.weight"] = torch.eye(48, 96)
     if name in ("lfm2moe", "minimax-m2"):
         for ours, theirs in [("gate_proj", "w1"), ("up_proj", "w3"), ("down_proj", "w2")]:
             tensors = {re.sub(rf"(experts\.\d+)\.{ours}", rf"\1.{theirs}", k): v for k, v in tensors.items()}

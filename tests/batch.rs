@@ -286,6 +286,7 @@ fn other_kinds_of_layers() {
         "small-gptneox", "small-olmo", "small-olmo3", "small-phi3", "small-smollm3", "small-mamba2",
         "small-rwkv7/model.gguf", "small-granitehybrid", "small-granitehybrid-experts",
         "small-falcon-h1", "small-jamba", "small-lfm2", "small-lfm2moe", "small-lfm3", "small-gemma4", "small-gemma4-moe",
+        "small-mellum", "small-exaone-moe", "small-flint",
     ];
     for name in names {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
