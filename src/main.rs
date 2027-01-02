@@ -87,7 +87,7 @@ use forja::{DType, Setup};
 use inferllm_rs::batch::{Batch, Event, Request, can_draft, goes_back};
 use inferllm_rs::diffusion::{self, diffuse};
 use inferllm_rs::quantize::{Method, quantize};
-use inferllm_rs::server::Wish;
+use inferllm_rs::server::{REASONING_FORMATS, Wish};
 use inferllm_rs::{
     Chat, Grammar, Model, Passage, RopeScaling, Sampler, Source, Template, TextStream, Thinking, Tokenizer, generate_until,
     normalize, sample, server, text,
@@ -442,6 +442,12 @@ fn defaults(args: &Args, vars: Map<String, Json>) -> Result<Map<String, Json>, B
     }
     if let Some(text) = args.get("--reasoning-budget-message") {
         out.insert("reasoning_budget_message".into(), text.into());
+    }
+    if let Some(name) = args.get("--reasoning-format") {
+        if !REASONING_FORMATS.contains(&name) {
+            return Err(format!("--reasoning-format must be one of {}", REASONING_FORMATS.join(", ")).into());
+        }
+        out.insert("reasoning_format".into(), name.into());
     }
     let stops = stops(args, args.llama);
     if !stops.is_empty() {

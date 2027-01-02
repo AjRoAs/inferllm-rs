@@ -395,6 +395,7 @@ impl Server<'_> {
             ask: Ask {
                 mark: None,
                 chat: false,
+                apart: false,
                 prompts,
                 n,
                 // The model has to run once to read the prompt, and that writes a token.

@@ -219,6 +219,7 @@ Para los archivos que no traen la suya, o la traen mal. Son las 54 de llama.cpp 
 | `--parallel` (`-np`) | 4 | Textos a la vez; el resto espera. En `bench`, cuántos medir |
 | `--cache-ram` (`-cram`) | 8192, o un cuarto de la RAM si es menos | MiB de RAM para las [conversaciones que pierden su hueco](API.md#conversaciones-que-pierden-su-hueco); 0 no guarda ninguna y -1 no pone límite |
 | `--cache-disk` | | Carpeta para [seguir las conversaciones al reiniciar](API.md#conversaciones-en-disco). Se crea si no está. Sin ella no se escribe nada |
+| `--reasoning-format` | `auto` | Dónde va lo que el modelo [piensa](API.md#lo-que-piensa) en las conversaciones: `auto`, `deepseek`, `deepseek-legacy` o `none` |
 | `--cache-reuse` | 0 | Tokens como mínimo de los [trozos del medio del prompt](API.md#trozos-del-medio-del-prompt) que no se vuelven a leer; 0 lo apaga. La respuesta puede cambiar |
 | `--cache-disk-max` | 10240 | MiB que pueden ocupar sus archivos, los de todos los modelos; -1 no pone límite |
 | `--api-key`, `--api-key-file` | | Una sola clave. Mejor en `INFERLLM_API_KEY` o `LLAMA_API_KEY`: la línea de comandos la ven otros usuarios de la máquina |

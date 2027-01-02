@@ -600,19 +600,20 @@ pub(super) fn object(input: Json) -> Option<Json> {
     input.is_object().then_some(input)
 }
 
-/// The same for OpenAI's conversations, whose answers have the thinking inside as the model wrote it. Those of gpt-oss
-/// and Cohere go apart: their templates put marks of their own around an answer.
+/// The same for OpenAI's conversations, whose answers can have the thinking inside as the model wrote it. Those of
+/// gpt-oss and Cohere always go apart: their templates put marks of their own around an answer.
 pub(super) struct Mixed<'a> {
     parts: Parts<'a>,
+    apart: bool,
     /// How much of the text before the answer has come out.
     told: usize,
 }
 
 impl Mixed<'_> {
-    /// As [`Parts::take`], without [`Piece::Thinking`].
+    /// As [`Parts::take`], without [`Piece::Thinking`] unless it goes apart.
     pub fn take(&mut self, text: &str, end: bool) -> Vec<Piece> {
         let mut pieces = self.parts.take(text, end);
-        if matches!(self.parts.stage, Stage::Messages(_) | Stage::Sections(_)) {
+        if self.apart || matches!(self.parts.stage, Stage::Messages(_) | Stage::Sections(_)) {
             return pieces;
         }
         pieces.retain(|piece| !matches!(piece, Piece::Thinking(_)));
@@ -641,7 +642,7 @@ pub(super) fn line(event: Json) -> String {
 
 impl Server<'_> {
     pub(super) fn mixed_parts<'a>(&self, ask: &'a Ask) -> Mixed<'a> {
-        Mixed { parts: self.parts(ask, false), told: 0 }
+        Mixed { parts: self.parts(ask, false), apart: ask.apart, told: 0 }
     }
 
     /// For the text that comes after the prompt of `ask`. `one`: no more than a call to a tool.
@@ -651,7 +652,7 @@ impl Server<'_> {
         // A grammar does not let the model go on thinking, unless it waits.
         let free = ask.grammar.as_ref().is_none_or(Grammar::is_lazy);
         let open = THINKING.iter().find(|(open, _)| free && tail.trim_end().ends_with(open.trim_end())).map(|(_, close)| *close);
-        let tools = (ask.tool_choice != ToolChoice::None).then_some((&ask.tools[..], one));
+        let tools = (ask.tool_choice != ToolChoice::None && !ask.tools.is_empty()).then_some((&ask.tools[..], one));
         Parts::new(open, tools, matches!(ask.tool_choice, ToolChoice::Required | ToolChoice::Named(_)), ask.stream)
     }
 }
@@ -746,7 +747,7 @@ mod tests {
                         assert_eq!(joined(all), want, "{text} at {cut}");
                         assert_eq!(parts.called(), calls, "{text} at {cut}");
                         // With the thinking inside, it is the text without the calls.
-                        let mut mixed = Mixed { parts: of(), told: 0 };
+                        let mut mixed = Mixed { parts: of(), apart: false, told: 0 };
                         let mut all: Vec<_> = steps.iter().flat_map(|&to| mixed.take(&text[..to], false)).collect();
                         all.extend(mixed.take(&text, true));
                         let got = joined(all);
@@ -837,12 +838,12 @@ mod tests {
                 let short = &text[..cut];
                 let some = calls(&run(&[], short, false).0);
                 assert_eq!(some[..], case["calls"].as_array().unwrap()[..some.len()], "{name} at {cut}");
-                let mut mixed = Mixed { parts: Parts::new(open, Some((&defs[..], false)), false, false), told: 0 };
+                let mut mixed = Mixed { parts: Parts::new(open, Some((&defs[..], false)), false, false), apart: false, told: 0 };
                 if some.is_empty() && cut > 0 && !channels {
                     assert_eq!(joined(mixed.take(short, true)), [format!("={short}")], "{name}");
                 }
             }
-            let mut mixed = Mixed { parts: Parts::new(open, Some((&other[..], false)), false, false), told: 0 };
+            let mut mixed = Mixed { parts: Parts::new(open, Some((&other[..], false)), false, false), apart: false, told: 0 };
             if !channels {
                 assert_eq!(joined(mixed.take(text, true)), [format!("={text}")], "{name}");
             }
@@ -878,7 +879,7 @@ mod tests {
             for (n, &cut) in ends.iter().enumerate() {
                 for steps in [&[cut][..], &ends[n..]] {
                     let parts = Parts::new(open.then_some("<|END_THINKING|>"), Some((&defs[..], false)), false, true);
-                    let mut mixed = Mixed { parts, told: 0 };
+                    let mut mixed = Mixed { parts, apart: false, told: 0 };
                     let mut all: Vec<_> = steps.iter().flat_map(|&to| mixed.take(&text[..to], false)).collect();
                     all.extend(mixed.take(&text, true));
                     assert_eq!(joined(all), want, "{text} at {cut}");
@@ -909,7 +910,7 @@ mod tests {
             let ends: Vec<usize> = (0..=text.len()).filter(|&i| text.is_char_boundary(i)).collect();
             for (n, &cut) in ends.iter().enumerate() {
                 for steps in [&[cut][..], &ends[n..]] {
-                    let mut mixed = Mixed { parts: Parts::new(None, Some((&defs[..], false)), false, true), told: 0 };
+                    let mut mixed = Mixed { parts: Parts::new(None, Some((&defs[..], false)), false, true), apart: false, told: 0 };
                     let mut all: Vec<_> = steps.iter().flat_map(|&to| mixed.take(&text[..to], false)).collect();
                     all.extend(mixed.take(&text, true));
                     assert_eq!(joined(all), want, "{text} at {cut}");

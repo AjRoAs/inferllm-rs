@@ -1483,6 +1483,36 @@ fn probabilities_after_the_steps() {
     }
 }
 
+/// What the model thinks goes apart in a conversation, unless it is asked for as it is.
+#[test]
+fn thinking_goes_apart() {
+    let (address, _) = start("apart", 2, None);
+    let written = "<think>\nwhy</think>\n\nyes";
+    let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]);
+    let apart = (Some("why"), "yes");
+    for (format, whole, stream) in [
+        (Json::Null, apart, apart),
+        (json!("deepseek"), apart, apart),
+        (json!("deepseek-legacy"), apart, (None, written)),
+        (json!("none"), (None, written), (None, written)),
+    ] {
+        for tools in [json!([]), tools.clone()] {
+            let mut body = json!({"messages": [{"role": "user", "content": "a"}], "max_tokens": 99, "logprobs": true,
+                "grammar": format!("root ::= {}", json!(written)), "tools": tools, "reasoning_format": format});
+            let one = post(address, "/v1/chat/completions", body.clone()).json()["choices"][0].clone();
+            assert_eq!((one["message"]["reasoning_content"].as_str(), one["message"]["content"].as_str().unwrap()), whole, "{format}: {one}");
+            body["stream"] = true.into();
+            let events = post(address, "/v1/chat/completions", body).events();
+            let all = |key: &str| events.iter().filter_map(|e| e["choices"][0]["delta"][key].as_str()).collect::<String>();
+            assert_eq!((Some(&all("reasoning_content")[..]).filter(|t| !t.is_empty()), &all("content")[..]), stream, "{format}");
+            let logprobs: Vec<Json> = events.iter().filter_map(|e| e["choices"][0]["logprobs"]["content"].as_array()).flatten().cloned().collect();
+            assert_eq!(json!(logprobs), one["logprobs"]["content"], "{format}");
+        }
+    }
+    let wrong = json!({"messages": [{"role": "user", "content": "a"}], "reasoning_format": "x"});
+    assert_eq!(post(address, "/v1/chat/completions", wrong).status, 400);
+}
+
 /// The thinking ends after so many tokens, in each path. The small model has no token for `<think>`, but several.
 #[test]
 fn reasoning_budget() {

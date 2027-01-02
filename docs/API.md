@@ -281,10 +281,25 @@ Además de las comunes:
 | `logprobs`, `top_logprobs` | `true`, y de 0 a 20 alternativas |
 | `tools`, `tool_choice` | Funciones. `none`, `auto`, `required` o `{"type": "function", "function": {"name": ...}}`. Las dos últimas obligan con una gramática |
 | `chat_template_kwargs` | Variables de la plantilla: `{"enable_thinking": false}` |
+| `reasoning_format` | `auto` por defecto, o el de `--reasoning-format`. Dónde va [lo que piensa](#lo-que-piensa) |
 | `add_generation_prompt` | `true` por defecto |
 | `stream_options` | `{"include_usage": true}` |
 
-La respuesta es la de OpenAI: `choices[].message.content`, o `tool_calls` con `finish_reason: "tool_calls"`; `finish_reason` `stop` o `length`; y `usage`, con los tokens que ya estaban en la caché en `prompt_tokens_details.cached_tokens`. En streaming, el texto y los [argumentos de las llamadas](#llamadas-en-streaming) salen según se escriben. Lo que hay entre `<think>` y `</think>` sale dentro de `content`, y una llamada escrita ahí es texto.
+La respuesta es la de OpenAI: `choices[].message.content`, o `tool_calls` con `finish_reason: "tool_calls"`; `finish_reason` `stop` o `length`; y `usage`, con los tokens que ya estaban en la caché en `prompt_tokens_details.cached_tokens`. En streaming, el texto y los [argumentos de las llamadas](#llamadas-en-streaming) salen según se escriben.
+
+### Lo que piensa
+
+Lo que el modelo escribe entre `<think>` y `</think>`, o entre las marcas de Ministral 3 y Gemma 4, va en `reasoning_content`, sin las marcas, y el resto en `content`. Una llamada escrita ahí no es una llamada. `reasoning_format` lo cambia, con los nombres de llama.cpp:
+
+| | |
+|---|---|
+| `auto`, `deepseek` | Aparte |
+| `none` | Dentro de `content`, como lo escribe el modelo |
+| `deepseek-legacy` | Aparte, y en streaming dentro de `content` |
+
+- **Si los tokens se acaban mientras piensa,** `content` queda vacío. Dale más, limita lo que [piensa](#límite-para-pensar) o apágalo con `enable_thinking`.
+- **Con una gramática** que no espera, lo que el modelo escribe tras un `<think>` que abre la plantilla es todo `content`.
+- **Hasta el 2-1-2027** iba siempre dentro de `content`: `--reasoning-format none` lo deja así.
 
 **gpt-oss** escribe en canales, y sus marcas no salen nunca en la respuesta. `analysis` va en `reasoning_content`, aparte; `final` y los avisos antes de una llamada, en `content`. Devuelve los dos en el mensaje siguiente si sigue a una llamada. Su plantilla no admite a la vez un pensamiento y un texto junto a una llamada: se queda el pensamiento, como en llama.cpp.
 

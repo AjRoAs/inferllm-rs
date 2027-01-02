@@ -46,6 +46,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const MAX_CONNECTIONS: usize = 512;
 /// Texts that one request can ask for.
 const MAX_CHOICES: usize = 128;
+/// Where the thinking of a conversation goes, by llama.cpp's names.
+pub const REASONING_FORMATS: [&str; 4] = ["auto", "deepseek", "deepseek-legacy", "none"];
 const MAX_STOPS: usize = 16;
 /// How long nobody has to ask for anything to write the conversations to the disk.
 const QUIET: Duration = Duration::from_secs(2);
@@ -386,6 +388,8 @@ enum ToolChoice {
 struct Ask {
     extra: Extra,
     chat: bool,
+    /// Whether the thinking goes in `reasoning_content`, and not as it is written.
+    apart: bool,
     prompts: Vec<Vec<u32>>,
     /// Texts for each prompt.
     n: usize,
@@ -1116,10 +1120,18 @@ impl Server<'_> {
         if flag(given("post_sampling_probs"), "post_sampling_probs")? && logprobs.is_some() {
             return bad("post_sampling_probs is only supported on /completion");
         }
+        let stream = flag(given("stream"), "stream")?;
+        let apart = match given("reasoning_format").map(|v| v.as_str().unwrap_or_default()) {
+            None | Some("auto" | "deepseek") => true,
+            Some("deepseek-legacy") => !stream,
+            Some("none") => false,
+            Some(_) => return bad(format!("reasoning_format must be one of {}", REASONING_FORMATS.join(", "))),
+        };
         let called = tool_choice != ToolChoice::None;
         self.suits(&prompts, &sampler, grammar.is_some())?;
         Ok(Ask {
             chat,
+            apart,
             prompts,
             n,
             max,
@@ -1131,7 +1143,7 @@ impl Server<'_> {
             seed,
             stops,
             ignore_end: flag(given("ignore_eos"), "ignore_eos")?,
-            stream: flag(given("stream"), "stream")?,
+            stream,
             usage: flag(given("stream_options").and_then(|o| o.get("include_usage")), "include_usage")?,
             strengths: self.adapted(tuned.strengths),
             mark,
@@ -1397,9 +1409,6 @@ impl Server<'_> {
                 "prompt_tokens_details": {"cached_tokens": cached}})
         };
 
-        let channels = self.tokenizer.has_channels();
-        let tools_active = ask.chat && (channels || !ask.tools.is_empty() && ask.tool_choice != ToolChoice::None);
-
         if !ask.stream {
             let mut failed = None;
             while let Some((index, event)) = events.next(&choices.0, &|| c.gone())? {
@@ -1419,45 +1428,36 @@ impl Server<'_> {
                 };
                 if ask.chat {
                     let mut mixed = self.mixed_parts(&ask);
-                    let pieces = if tools_active { mixed.take(&c.text, true) } else { Vec::new() };
-                    if mixed.called() || channels {
-                        let (mut content, mut thinking, mut tool_calls) = (String::new(), String::new(), Vec::new());
-                        for piece in pieces {
-                            match piece {
-                                Piece::Text(text) => content += &text,
-                                Piece::Call(name) => tool_calls.push(tool_call(&id, i, tool_calls.len(), &name)),
-                                Piece::Arguments(all) => {
-                                    if let Some(call) = tool_calls.last_mut() {
-                                        call["function"]["arguments"] = all.into();
-                                    }
+                    let (mut content, mut thinking, mut tool_calls) = (String::new(), String::new(), Vec::new());
+                    for piece in mixed.take(&c.text, true) {
+                        match piece {
+                            Piece::Text(text) => content += &text,
+                            Piece::Call(name) => tool_calls.push(tool_call(&id, i, tool_calls.len(), &name)),
+                            Piece::Arguments(all) => {
+                                if let Some(call) = tool_calls.last_mut() {
+                                    call["function"]["arguments"] = all.into();
                                 }
-                                Piece::Thinking(text) => thinking += &text,
-                                Piece::End => {}
                             }
+                            Piece::Thinking(text) => thinking += &text,
+                            Piece::End => {}
                         }
-                        let called = mixed.called();
-                        let mut msg = json!({
-                            "role": "assistant",
-                            "content": if called { Some(content.trim()).filter(|t| !t.is_empty()) } else { Some(&content[..]) },
-                        });
-                        if called {
-                            msg["tool_calls"] = tool_calls.into();
-                        }
-                        if !thinking.is_empty() {
-                            msg["reasoning_content"] = thinking.into();
-                        }
-                        return json!({
-                            "index": i,
-                            "message": msg,
-                            "logprobs": logprobs,
-                            "finish_reason": if called { Some("tool_calls") } else { c.finish },
-                        });
+                    }
+                    let called = mixed.called();
+                    let mut msg = json!({
+                        "role": "assistant",
+                        "content": if called { Some(content.trim()).filter(|t| !t.is_empty()) } else { Some(&content[..]) },
+                    });
+                    if called {
+                        msg["tool_calls"] = tool_calls.into();
+                    }
+                    if !thinking.is_empty() {
+                        msg["reasoning_content"] = thinking.into();
                     }
                     json!({
                         "index": i,
-                        "message": {"role": "assistant", "content": c.text},
+                        "message": msg,
                         "logprobs": logprobs,
-                        "finish_reason": c.finish,
+                        "finish_reason": if called { Some("tool_calls") } else { c.finish },
                     })
                 } else {
                     json!({
@@ -1518,7 +1518,7 @@ impl Server<'_> {
             out.send(&all)?;
         }
         // With how many logprobs and calls have been sent.
-        let mut mixed: Vec<_> = choices.0.iter().filter(|_| tools_active).map(|_| (self.mixed_parts(&ask), 0, 0)).collect();
+        let mut mixed: Vec<_> = choices.0.iter().filter(|_| ask.chat).map(|_| (self.mixed_parts(&ask), 0, 0)).collect();
         while let Some((index, event)) = events.next(&choices.0, &|| out.gone())? {
             let choice = &mut choices.0[index];
             let (before, known) = (choice.finish, choice.logprobs.len());
@@ -1529,7 +1529,7 @@ impl Server<'_> {
                     return out.end();
                 }
             };
-            if tools_active {
+            if ask.chat {
                 let (mixed, told, calls) = &mut mixed[index];
                 let end = before.is_none() && choice.finish.is_some();
                 // Those of the tokens that wait go with the next piece.
@@ -1582,7 +1582,6 @@ impl Server<'_> {
             let mut lines = String::new();
             let lp_json = match (&choice.logprobs[known..], ask.logprobs) {
                 ([], _) | (_, None) => Json::Null,
-                (new, Some(_)) if ask.chat => chat_logprobs(new, self.tokenizer),
                 (new, Some(k)) => completion_logprobs(new, &choice.offsets[known..][..new.len()], k, self.tokenizer),
             };
             if !text.is_empty() || !lp_json.is_null() {
