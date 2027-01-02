@@ -51,7 +51,7 @@ pub(super) const ARCH: Arch = Arch {
 };
 
 /// What Tencent calls the expert that every token goes through.
-const SHARED: Names = &[
+pub(super) const SHARED: Names = &[
     ("mlp.shared_mlp.gate_proj", "ffn_gate_shexp"),
     ("mlp.shared_mlp.up_proj", "ffn_up_shexp"),
     ("mlp.shared_mlp.down_proj", "ffn_down_shexp"),

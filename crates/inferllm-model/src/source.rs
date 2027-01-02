@@ -167,10 +167,10 @@ const TABLE_OF_READER: &str = "table_of_reader";
 /// the output matrix is left out. `heads` are those of the queries, and `config` is `config.json`.
 fn names(tied: bool, arch: &Arch, moe: bool, heads: usize, config: &Json) -> Result<Remap> {
     let mut remap = Remap::new();
-    // Layers that guess several tokens at once come after the others.
+    // Layers that guess several tokens at once come after the others. What is left out goes by its new name, if it has one.
     let (layers, more) = (config["num_hidden_layers"].as_u64().unwrap_or(0), config["num_nextn_predict_layers"].as_u64());
     for i in layers..layers + more.unwrap_or(0).min(8) {
-        remap = remap.exclude(&format!("^model\\.layers\\.{i}\\."))?;
+        remap = remap.exclude(&format!("^(model\\.layers|blk)\\.{i}\\."))?;
     }
     if config[TABLE_OF_READER] == true {
         remap = remap.rename("^encoder\\.embed_tokens\\.", "shared.")?;
@@ -297,7 +297,8 @@ fn check(weights: &Weights, config: &Json, arch: &str) -> Result<()> {
             || name.ends_with(".scale")
             || name.ends_with(".ssm_a")
             || name.ends_with(".ssm_d")
-            || name.ends_with(".ffn_norm"))
+            || name.ends_with(".ffn_norm")
+            || name.ends_with(".exp_probs_b"))
             && (hugging_face_name(arch, name).is_some() || name == INPUTS || engram::is_piece(name));
         if !known {
             return Err(bad(format!("tensor {name} is not supported{method}")));

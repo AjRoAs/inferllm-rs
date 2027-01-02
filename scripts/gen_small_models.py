@@ -159,6 +159,11 @@ MODELS = {
     # Half of each head rotates.
     "minimax-m2": (t.MiniMaxM2ForCausalLM, lambda: t.MiniMaxM2Config(**usual(
         head_dim=16, rotary_dim=8, num_local_experts=6, num_experts_per_tok=3, scoring_func="sigmoid", rope_theta=10000.0))),
+    # The first layer without experts, and another after the last one that guesses several tokens at once.
+    "hy_v3": (t.HYV3ForCausalLM, lambda: t.HYV3Config(**usual(
+        num_hidden_layers=3, head_dim=16, moe_intermediate_size=24, num_experts=8, num_experts_per_tok=3, num_shared_experts=2,
+        router_scaling_factor=1.5, first_k_dense_replace=1, num_nextn_predict_layers=1,
+        rope_parameters=dict(rope_type="default", rope_theta=10000.0)))),
     "mixtral": (t.MixtralForCausalLM, lambda: t.MixtralConfig(**MIXTRAL)),
     "mamba": (t.MambaForCausalLM, lambda: t.MambaConfig(**MAMBA)),
     "mamba2": (t.Mamba2ForCausalLM, lambda: t.Mamba2Config(**MAMBA2)),
@@ -469,7 +474,7 @@ ENCODERS = {
 OUTER = {"lfm2": "lfm2_vl", "lfm3": "lfm3_vl", "qwen35": "qwen3_5", "qwen35-heads": "qwen3_5", "qwen35moe": "qwen3_5_moe", "qwen4": "qwen4", "qwen4moe": "qwen4_moe", "gemma3": "gemma3", "mistral3": "mistral3", "gemma4": "gemma4", "gemma4-moe": "gemma4"}
 # Those whose published files have each expert apart.
 EACH = ["qwen2moe", "qwen3moe", "jamba", "deepseek2", "deepseek3", "glm4moe", "dots1", "olmoe", "ernie4_5-moe", "cohere2moe",
-        "cohere2moe-sigmoid", "lfm2moe", "hunyuan-moe", "minimax-m2"]
+        "cohere2moe-sigmoid", "lfm2moe", "hunyuan-moe", "minimax-m2", "hy_v3"]
 # What the published files call otherwise.
 PUBLISHED = {
     "mlp.gate.moe_statics.": "mlp.moe_statics.",
@@ -624,6 +629,13 @@ def write(name, out):
             tensors = {re.sub(rf"(experts\.\d+)\.{ours}", rf"\1.{theirs}", k): v for k, v in tensors.items()}
     if name == "minimax-m2":
         tensors = {k.replace(".mlp.", ".block_sparse_moe."): v for k, v in tensors.items()}
+    if name == "hy_v3":
+        for ours, theirs in [("gate.weight", "router.gate.weight"), ("e_score_correction_bias", "expert_bias"), ("shared_experts.", "shared_mlp.")]:
+            tensors = {k.replace(f".mlp.{ours}", f".mlp.{theirs}"): v for k, v in tensors.items()}
+        last = f"model.layers.{config.num_hidden_layers}."
+        tensors |= {k.replace("model.layers.1.", last): v.clone() for k, v in tensors.items() if k.startswith("model.layers.1.")}
+        tensors |= {f"{last}{norm}.weight": torch.ones(48) for norm in ["enorm", "hnorm", "final_layernorm"]}
+        tensors[f"{last}eh_proj.weight"] = torch.zeros(48, 96)
     if name == "granitehybrid-experts":
         # Those published are older than transformers 5, which writes the other one.
         for new, old in [("experts.gate_up_proj", "input_linear.weight"), ("experts.down_proj", "output_linear.weight"),
