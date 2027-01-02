@@ -1,4 +1,4 @@
-"""Compiles src/dory/kernels.c of inferllm-core for CUDA, after a change in it: writes assets/dory.ptx there.
+"""Compiles src/dory/kernels.c of inferllm-model for CUDA, after a change in it: writes assets/dory.ptx there.
 
     python scripts/build_ptx.py FOLDER_OF_NVRTC_12 [../forja-rs]
 
@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CORE = ROOT / "crates/inferllm-core"
+MODEL = ROOT / "crates/inferllm-model"
 
 
 def fnv(data):
@@ -26,7 +26,7 @@ def main():
     folder = Path(sys.argv[1]).resolve()
     forja = Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT.parent / "forja-rs"
     prelude = (forja / "src/backend/native/kernels.c").read_bytes().split(b"// ---- end of the prelude")[0]
-    own = (CORE / "src/dory/kernels.c").read_bytes()
+    own = (MODEL / "src/dory/kernels.c").read_bytes()
     if os.name == "nt":
         # The library looks for its other one there.
         os.environ["PATH"] = f"{folder};{os.environ['PATH']}"
@@ -47,7 +47,7 @@ def main():
     assert rtc.nvrtcGetPTXSize(program, ctypes.byref(size)) == 0
     ptx = ctypes.create_string_buffer(size.value)
     assert rtc.nvrtcGetPTX(program, ptx) == 0
-    (CORE / "assets/dory.ptx").write_bytes(b"// kernels.c %016x\n" % fnv(own) + ptx.value)
+    (MODEL / "assets/dory.ptx").write_bytes(b"// kernels.c %016x\n" % fnv(own) + ptx.value)
 
 
 main()

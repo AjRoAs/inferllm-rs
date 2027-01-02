@@ -1,0 +1,11 @@
+[package]
+name = "inferllm-base"
+version = "0.1.0"
+edition = "2024"
+description = "Tokenizers of language models, and the metadata that they are read from"
+
+[dependencies]
+forja = { package = "forja-rs", path = "../../../forja-rs" }
+serde_json = { version = "1", features = ["preserve_order"] }
+spm = { path = "../spm" }
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }

@@ -2,11 +2,12 @@
 name = "inferllm-core"
 version = "0.1.0"
 edition = "2024"
-description = "Language models on forja: weights, tokenizers, chat templates and sampling"
+description = "Language models on forja: the whole engine under one name"
 
 [dependencies]
-forja = { package = "forja-rs", path = "../../../forja-rs" }
-jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
-spm = { path = "../spm" }
-serde_json = { version = "1", features = ["preserve_order"] }
-unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+inferllm-base = { path = "../inferllm-base" }
+inferllm-generate = { path = "../inferllm-generate" }
+inferllm-grammar = { path = "../inferllm-grammar" }
+inferllm-model = { path = "../inferllm-model" }
+inferllm-sampling = { path = "../inferllm-sampling" }
+inferllm-template = { path = "../inferllm-template" }

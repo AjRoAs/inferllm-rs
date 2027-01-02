@@ -29,7 +29,7 @@ Con pesos convertidos o cuantizados y redistribuidos hay que cambiar «Sin cambi
 
 ## Dependencias de Rust
 
-Todas permisivas: MIT, Apache-2.0, Zlib, ISC, BSD-2-Clause, Unlicense y Unicode-3.0 (`cargo tree -e normal --prefix none -f '{l} {p}'`). `forja` e `inferllm-core` son propias. `crates/spm` está escrito para este proyecto y no contiene código de Google.
+Todas permisivas: MIT, Apache-2.0, Zlib, ISC, BSD-2-Clause, Unlicense y Unicode-3.0 (`cargo tree -e normal --prefix none -f '{l} {p}'`). `forja` y los `inferllm-*` son propias. `crates/spm` está escrito para este proyecto y no contiene código de Google.
 
 ## Solo para pruebas
 

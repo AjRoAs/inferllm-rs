@@ -1,0 +1,11 @@
+[package]
+name = "inferllm-model"
+version = "0.1.0"
+edition = "2024"
+description = "Language models on forja: architectures, weights and quantization"
+
+[dependencies]
+forja = { package = "forja-rs", path = "../../../forja-rs" }
+inferllm-base = { path = "../inferllm-base" }
+inferllm-template = { path = "../inferllm-template" }
+serde_json = { version = "1", features = ["preserve_order"] }

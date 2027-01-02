@@ -17,8 +17,8 @@ Un archivo de llama.cpp tiene una mediana de 200 líneas porque repite el grafo 
 ## Diseño
 
 ```text
-crates/inferllm-core/src/arch.rs         el descriptor y la lista de todas
-crates/inferllm-core/src/arch/gemma2.rs  una arquitectura
+crates/inferllm-model/src/arch.rs         el descriptor y la lista de todas
+crates/inferllm-model/src/arch/gemma2.rs  una arquitectura
 ```
 
 El resto del motor no pregunta nunca de qué arquitectura es un modelo: lee los campos del descriptor, o lo que este puso en `Config`. Un descriptor (`Arch`) dice en qué se aparta de LLaMA:
@@ -95,7 +95,7 @@ Para lo demás está el archivo externo.
 
 ## Arquitectura externa, sin tocar el código
 
-Con `--arch ARCHIVO.json` se define una arquitectura sin recompilar (`crates/inferllm-core/src/arch/external.rs`). El archivo se convierte en un `Arch` como los de Rust y cambia el mismo `Config`, así que hay un solo motor y la velocidad es la misma.
+Con `--arch ARCHIVO.json` se define una arquitectura sin recompilar (`crates/inferllm-model/src/arch/external.rs`). El archivo se convierte en un `Arch` como los de Rust y cambia el mismo `Config`, así que hay un solo motor y la velocidad es la misma.
 
 ```sh
 inferllm-rs generate -m modelo.gguf --arch mi-arch.json -p "Hola"
@@ -162,7 +162,7 @@ Un archivo externo puede cargar bien y dar textos malos: por ejemplo, con otra a
 ## Añadir una de serie
 
 1. Leer su grafo en transformers y en llama.cpp. Si pide una pieza que no hay, primero la pieza: el núcleo en forja, y aquí su variante.
-2. Escribir `crates/inferllm-core/src/arch/NOMBRE.rs` y su línea en `ALL`, en `arch.rs`.
+2. Escribir `crates/inferllm-model/src/arch/NOMBRE.rs` y su línea en `ALL`, en `arch.rs`.
 3. Añadir su configuración a `MODELS`, en `scripts/gen_small_models.py`, ejecutarlo con su nombre y apuntarla en `tests/small_models.rs`.
 4. Compararla: logits de la referencia en `f64`, la caché contra el texto de una vez y varios textos a la vez.
 5. Comprobar su `pre` y su plantilla de chat.

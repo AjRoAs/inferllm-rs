@@ -1,0 +1,12 @@
+[package]
+name = "inferllm-sampling"
+version = "0.1.0"
+edition = "2024"
+description = "How the next token is chosen: the samplers of llama.cpp"
+
+[dependencies]
+forja = { package = "forja-rs", path = "../../../forja-rs" }
+inferllm-base = { path = "../inferllm-base" }
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }

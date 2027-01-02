@@ -1,6 +1,5 @@
-//! The server of language models. What runs them is in inferllm-core, which speak-rs and view-rs use without it.
-
-mod http;
-pub mod server;
+//! The engine and the server of language models under one name: what runs the models is in inferllm-core, which speak-rs
+//! and view-rs use without the server, in inferllm-server.
 
 pub use inferllm_core::*;
+pub use inferllm_server as server;

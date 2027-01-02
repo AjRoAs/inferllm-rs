@@ -3,9 +3,12 @@
 inferllm-rs runs language models (GGUF files and Hugging Face directories) on forja-rs, which must be checked
 out at `../forja-rs`.
 
-`crates/inferllm-core` has the models, tokenizers, templates and sampling; `crates/inferllm-translate`, the translation
-and its command, with its own README, docs and scripts; `crates/spm`, SentencePiece; the package at the root, the server
-and the rest of the command line. `speak-rs` and `view-rs` depend on the first one by path: check that they still build after changing its API.
+The engine is in `crates/inferllm-base` (tokenizers), `-template`, `-grammar`, `-sampling`, `-model` (architectures, weights,
+quantization) and `-generate` (batches, conversations, diffusion). `crates/inferllm-core` only puts them together: it has
+no code, and what is new and public has to be added there too if it is not inside a module that it already gives.
+`crates/inferllm-server` is the server; `crates/inferllm-translate`, the translation and its command, with its own README,
+docs and scripts; `crates/spm`, SentencePiece; the package at the root, the command line. `README.md` says which depends on
+which. `speak-rs` and `view-rs` depend on `inferllm-core` by path: check that they still build after changing its API.
 
 ## Rules
 
@@ -13,8 +16,8 @@ and the rest of the command line. `speak-rs` and `view-rs` depend on the first o
    the server. Kernels, weight readers, quantizers and generic layers belong in forja: look there first.
 2. **An error, not bad text.** Whatever a model file or a request asks for and is not supported must fail.
 3. **Compare with a reference** (llama.cpp or transformers). Never loosen a tolerance to pass: find the cause.
-4. **Model files, templates and requests are untrusted.** Keep the budgets and depth limits of `crates/inferllm-core/src/jinja.rs` and
-   the size limits of `src/http.rs`.
+4. **Model files, templates and requests are untrusted.** Keep the budgets and depth limits of `crates/inferllm-template/src/jinja.rs` and
+   the size limits of `crates/inferllm-server/src/http.rs`.
 5. **No new dependencies** without asking.
 
 Code, comments and commit messages are in English. `README.md` and `docs/` are in Spanish.
@@ -35,7 +38,7 @@ cargo test --profile quick                         # everything that needs no do
   `tests/hugging_face_tokenizer.rs` needs its own variables, given in its first lines.
 - Never measure speed with `quick`: use `--release`.
 - `tests/data` is written by `scripts/gen_*.py`. Change the script, not the data.
-- `crates/inferllm-core/assets/dory.ptx` is written by `scripts/build_ptx.py`, which needs NVRTC 12, after any change in `crates/inferllm-core/src/dory/kernels.c`.
+- `crates/inferllm-model/assets/dory.ptx` is written by `scripts/build_ptx.py`, which needs NVRTC 12, after any change in `crates/inferllm-model/src/dory/kernels.c`.
   That file is also compiled as OpenCL C: test it on `opencl:0` too.
 
 ## Traps

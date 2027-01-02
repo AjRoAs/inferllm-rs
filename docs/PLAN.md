@@ -49,6 +49,8 @@ Las fases 2 y 4 no dependen de la 1. La 3 y la 4 son las que más modelos y más
 
 **Hecho (30-12-2026):** `inferllm-core`, que `speak-rs` y `view-rs` usan sin el servidor, y `translate-rs` entero, con su historia: es la orden `inferllm-rs translate`. `TRANSLATE_RS_MODELS` y la carpeta de modelos no cambian.
 
+**Después (2-1-2027):** el motor se partió en `inferllm-base`, `-template`, `-grammar`, `-sampling`, `-model` y `-generate`, y el servidor salió de la raíz a `inferllm-server` ([qué lleva cada uno](../README.md#los-crates)). `inferllm-core` los reexporta con los nombres de siempre, así que `speak-rs` y `view-rs` no cambian.
+
 El repo `translate-rs` está archivado. Sus tareas pendientes están en [TAREAS.md](../crates/inferllm-translate/docs/TAREAS.md).
 
 **Lo que se gana con translate-rs dentro:** los lotes de Index-Translate y Hy-MT2 (`batch` ya existe aquí), una ruta de traducción en el servidor y el Unigram que pide la fase 2. Son trabajo aparte, después de mover. Marian y T5 siguen con su propio transformer hasta que la oleada 4 traiga la atención cruzada.
@@ -66,7 +68,7 @@ El repo `translate-rs` está archivado. Sus tareas pendientes están en [TAREAS.
 
 - `speak-rs`, `view-rs` e `inferllm-translate` dependen del motor: usan `Config::from_hugging_face`, `Model::with_config`, `gguf_names`, `advance`, `advance_at`, `output`, `Session`, `Sampler`, `Source`, `Template` y `Tokenizer`, y los tests de `inferllm-translate` leen `tests/data`. Hay que compilar los tres.
 - El camino rápido, `attention_of` y `Weight::swiglu` en una pasada. Se mide con `--release` antes y después.
-- Dory sigue con su grafo propio en `crates/inferllm-core/src/dory.rs`. El registro solo lo nombra.
+- Dory sigue con su grafo propio en `crates/inferllm-model/src/dory.rs`. El registro solo lo nombra.
 
 ## Fase 1b: arquitectura externa
 
@@ -84,14 +86,14 @@ El `pre` del tokenizador tiene que ser uno conocido: es cosa de la fase 2. Las p
 
 Bloquea más modelos que el grafo: con un `tokenizer.ggml.pre` desconocido no se puede abrir el archivo.
 
-- **Pre-tokenizadores de BPE:** llama.cpp conoce 104 nombres, repartidos en 66 casos. Aquí hay 79, en la tabla `steps` de `crates/inferllm-core/src/tokenizer.rs`.
+- **Pre-tokenizadores de BPE:** llama.cpp conoce 104 nombres, repartidos en 66 casos. Aquí hay 79, en la tabla `steps` de `crates/inferllm-base/src/tokenizer.rs`.
   - **Comprobados con su `tokenizer.json`:** todos menos los del punto siguiente.
   - **Solo con la expresión regular de llama.cpp:** `default`, `command-r`, `dbrx`, `chatglm-bpe`, `llama4`, `jina-v5-nano`, `jina-es`, `jina-de` y `tiny_aya` (el mismo que `cohere2moe`, que sí está comprobado). Su `tokenizer.json` pide permiso o no existe.
   - **Faltan, porque necesitan una división propia y ninguna arquitectura admitida los usa:** `afmoe`, `chameleon`, `exaone-moe`, `flint`, `jais-2`, `k2-horizon`, `kimi-k2`, `laguna`, `nemotron-3.5-embed`, `soprano`, `spark2_5`, `superbpe`, `tekken-num3`, `youtu` y `zonos3`. Y los de BPE sobre UTF-8 (`mmbert`, `sarvam-moe`, `domyn-small`, `granite-embed-multi-311m`), que en GGUF son otro tipo de vocabulario. Cada uno, con su arquitectura.
   - **`jina-v1-en`** pide pasar a minúsculas y cortar por palabras. llama.cpp no lo hace.
 - **Tipos de vocabulario:** hechos el BPE sobre caracteres de Gemma 4, WordPiece (BERT), Unigram (T5), BPE por palabras (`whitespace`, de Jina v2 en chino) y RWKV. Faltan PLaMo 2 y 3. Con BERT se sigue a `tokenizers`, no a llama.cpp, que quita también las vocales del hindi o del coreano. Con Unigram, a SentencePiece y llama.cpp: `tokenizers` da otros tokens con U+0085 y con algunas letras hechas de varios caracteres. Los caracteres de las últimas versiones de Unicode pueden cortarse distinto que en `tokenizers`, que tiene tablas viejas.
 - **Plantillas:** hecho, con `call` y los bucles recursivos. `include`, `import` y la herencia nombran otro archivo, y un modelo trae una sola plantilla: son un error.
-- **Llamadas a herramientas y razonamiento por familia** (`src/server/formats.rs`): hechas Qwen3-Coder, Qwen3.5 y LFM3, GLM 4.6 y 4.7, DeepSeek R1, V3.1 y V3.2, Kimi K2, MiniMax M2, Mistral Small 3.2, Ministral 3, Gemma 4, LLaMA 3, gpt-oss, Cohere (North Mini Code y Command R7B) y LFM2, contra sus plantillas oficiales. llama.cpp lee algunas más.
+- **Llamadas a herramientas y razonamiento por familia** (`crates/inferllm-server/src/formats.rs`): hechas Qwen3-Coder, Qwen3.5 y LFM3, GLM 4.6 y 4.7, DeepSeek R1, V3.1 y V3.2, Kimi K2, MiniMax M2, Mistral Small 3.2, Ministral 3, Gemma 4, LLaMA 3, gpt-oss, Cohere (North Mini Code y Command R7B) y LFM2, contra sus plantillas oficiales. llama.cpp lee algunas más.
 
 ## Fase 4: servidor
 

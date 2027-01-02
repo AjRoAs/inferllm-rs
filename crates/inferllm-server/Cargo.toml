@@ -1,0 +1,11 @@
+[package]
+name = "inferllm-server"
+version = "0.1.0"
+edition = "2024"
+description = "HTTP server of language models, with the APIs of OpenAI, Anthropic and llama.cpp"
+
+[dependencies]
+forja = { package = "forja-rs", path = "../../../forja-rs" }
+httparse = "1"
+inferllm-core = { path = "../inferllm-core" }
+serde_json = { version = "1", features = ["preserve_order"] }

@@ -1,0 +1,10 @@
+[package]
+name = "inferllm-grammar"
+version = "0.1.0"
+edition = "2024"
+description = "Grammars that restrict what a language model writes: GBNF, JSON Schema and regular expressions"
+
+[dependencies]
+forja = { package = "forja-rs", path = "../../../forja-rs" }
+inferllm-base = { path = "../inferllm-base" }
+serde_json = { version = "1", features = ["preserve_order"] }

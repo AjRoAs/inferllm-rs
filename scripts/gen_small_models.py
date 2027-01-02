@@ -1,4 +1,4 @@
-"""Writes tests/data/small-*: a tiny model with random weights for each architecture of crates/inferllm-core/src/arch,
+"""Writes tests/data/small-*: a tiny model with random weights for each architecture of crates/inferllm-model/src/arch,
 stored like the published ones, and the logits that transformers gives with it in f64: in f32 it is off by 1.4e-4.
 That of Dory 2.0 is of gen_small_dory.py.
 

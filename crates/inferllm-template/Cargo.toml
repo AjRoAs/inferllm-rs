@@ -1,0 +1,11 @@
+[package]
+name = "inferllm-template"
+version = "0.1.0"
+edition = "2024"
+description = "Chat templates: a Jinja of its own, closed to the outside"
+
+[dependencies]
+forja = { package = "forja-rs", path = "../../../forja-rs" }
+inferllm-base = { path = "../inferllm-base" }
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+serde_json = { version = "1", features = ["preserve_order"] }

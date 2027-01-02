@@ -546,14 +546,57 @@ dependencies = [
 ]
 
 [[package]]
-name = "inferllm-core"
+name = "inferllm-base"
 version = "0.1.0"
 dependencies = [
  "forja-rs",
- "jiff",
  "serde_json",
  "spm",
  "unicode-properties",
+]
+
+[[package]]
+name = "inferllm-core"
+version = "0.1.0"
+dependencies = [
+ "inferllm-base",
+ "inferllm-generate",
+ "inferllm-grammar",
+ "inferllm-model",
+ "inferllm-sampling",
+ "inferllm-template",
+]
+
+[[package]]
+name = "inferllm-generate"
+version = "0.1.0"
+dependencies = [
+ "forja-rs",
+ "inferllm-base",
+ "inferllm-grammar",
+ "inferllm-model",
+ "inferllm-sampling",
+ "inferllm-template",
+ "serde_json",
+]
+
+[[package]]
+name = "inferllm-grammar"
+version = "0.1.0"
+dependencies = [
+ "forja-rs",
+ "inferllm-base",
+ "serde_json",
+]
+
+[[package]]
+name = "inferllm-model"
+version = "0.1.0"
+dependencies = [
+ "forja-rs",
+ "inferllm-base",
+ "inferllm-template",
+ "serde_json",
 ]
 
 [[package]]
@@ -561,9 +604,38 @@ name = "inferllm-rs"
 version = "0.1.0"
 dependencies = [
  "forja-rs",
+ "inferllm-core",
+ "inferllm-server",
+ "inferllm-translate",
+ "serde_json",
+]
+
+[[package]]
+name = "inferllm-sampling"
+version = "0.1.0"
+dependencies = [
+ "forja-rs",
+ "inferllm-base",
+ "serde_json",
+]
+
+[[package]]
+name = "inferllm-server"
+version = "0.1.0"
+dependencies = [
+ "forja-rs",
  "httparse",
  "inferllm-core",
- "inferllm-translate",
+ "serde_json",
+]
+
+[[package]]
+name = "inferllm-template"
+version = "0.1.0"
+dependencies = [
+ "forja-rs",
+ "inferllm-base",
+ "jiff",
  "serde_json",
 ]
 

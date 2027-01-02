@@ -1,0 +1,14 @@
+[package]
+name = "inferllm-generate"
+version = "0.1.0"
+edition = "2024"
+description = "Writing with a language model: batches, speculation, conversations and diffusion"
+
+[dependencies]
+forja = { package = "forja-rs", path = "../../../forja-rs" }
+inferllm-base = { path = "../inferllm-base" }
+inferllm-grammar = { path = "../inferllm-grammar" }
+inferllm-model = { path = "../inferllm-model" }
+inferllm-sampling = { path = "../inferllm-sampling" }
+inferllm-template = { path = "../inferllm-template" }
+serde_json = { version = "1", features = ["preserve_order"] }

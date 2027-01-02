@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-const app = readFileSync(new URL("../src/server/page/app.js", import.meta.url), "utf8");
+const app = readFileSync(new URL("../crates/inferllm-server/src/page/app.js", import.meta.url), "utf8");
 const start = app.indexOf("// Markdown, the part");
 const code = app.slice(start, app.indexOf("// -----", start));
 assert.ok(start > 0 && code.length > 1000);

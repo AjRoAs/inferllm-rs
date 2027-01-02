@@ -942,7 +942,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             !printer.0.stopped() && !ends.contains(&id)
         };
         if let Some(how) = model.config.diffusion {
-            how.check(&sampler, grammar.is_some(), &ids)?;
+            diffusion::check(how, &sampler, grammar.is_some(), &ids)?;
             setup.run(|| diffuse(&model, &tokenizer, &sampler, &ids, n, &painted.unwrap_or_default(), each))?
         } else {
             session.reserve(reserved);
