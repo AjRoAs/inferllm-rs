@@ -939,12 +939,22 @@ mod tests {
         ] {
             assert_eq!(run(&call(key, value)), [format!(":f{{\"{key}\":{want}}}")], "{key} {value}");
         }
+        for (value, want) in [
+            ("'a\\'b \"c\" \\\\ \\n \\d\n'", r#""a'b \"c\" \\ \n \\d\n""#), (r#""it's \u00f1""#, "\"it's ñ\""), ("True", "true"), ("None", "null"),
+            ("false", "false"), ("-1.5", "-1.5"), ("['x', 2, {'k': []}]", r#"["x",2,{"k":[]}]"#), ("{}", "{}"), ("'),]'", r#""),]""#),
+        ] {
+            let text = format!("<|tool_call_start|>[f(a={value}), f()]<|tool_call_end|>");
+            assert_eq!(run(&text), [format!(":f{{\"a\":{want}}}"), ":f{}".into()], "{value}");
+        }
+        let deeper = format!("<|tool_call_start|>[f(a={}1{})]<|tool_call_end|>", "[".repeat(100), "]".repeat(100));
         let deep = format!("<|tool_call>call:f{{a:{}1{}}}<tool_call|>", "[".repeat(100), "]".repeat(100));
         for text in [
             "<tool_call>f x</tool_call>", "<tool_call>\n<function=g>\n</function>\n</tool_call>", "[TOOL_CALLS]f[ARGS][1]", "[TOOL_CALLS]f{}",
             "<|tool_call>call:f{a:x}<tool_call|>", "<|tool_call>call:f{a:1", "<|tool_call>call:f{a:1,}<tool_call|> b:1}", "<minimax:tool_call></minimax:tool_call>", "<minimax:tool_call>f",
             "<|tool_calls_section_begin|><|tool_call_begin|>functions.f:0<|tool_call_argument_begin|>{\"a\": }<|tool_call_end|>", &deep,
-            r#"{"name": "f", "description": "d", "parameters": {"type": "object"}}"#,
+            r#"{"name": "f", "description": "d", "parameters": {"type": "object"}}"#, &deeper,
+            "<|tool_call_start|>[]<|tool_call_end|>", "<|tool_call_start|>[f(1)]<|tool_call_end|>", "<|tool_call_start|>[f(a=b)]<|tool_call_end|>",
+            "<|tool_call_start|>[g()]<|tool_call_end|>", "<|tool_call_start|>[f(a='x", "<|tool_call_start|>[f({1: 2}=3)]<|tool_call_end|>",
         ] {
             assert_eq!(run(text), [format!("={text}")]);
         }

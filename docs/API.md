@@ -485,7 +485,7 @@ Las peticiones que no caben en `--parallel` no fallan: esperan su turno.
 
 ## Caché de los modelos recurrentes
 
-Qwen3.5, Qwen3-Next, Dory 2.0, Mamba 1 y 2, RWKV 7, Granite 4 H, Falcon-H1 y Jamba resumen lo leído en un estado y no pueden volver a cualquier posición. El servidor guarda copias del estado y sigue desde la última que valga:
+Qwen3.5, Qwen3-Next, Dory 2.0, Mamba 1 y 2, RWKV 7, Granite 4 H, Falcon-H1, Jamba y LFM2 resumen lo leído en un estado y no pueden volver a cualquier posición. El servidor guarda copias del estado y sigue desde la última que valga:
 
 - **Al final de la conversación recibida,** antes de lo que abre la respuesta. Así no se relee aunque la plantilla quite el razonamiento de la respuesta en el turno siguiente. Vale en las tres formas de conversación.
 - **Al final del sistema y las herramientas,** en las tres formas de conversación, si son 16 tokens o más. Así otra conversación con los mismos sigue desde ahí.
@@ -520,8 +520,9 @@ Con herramientas, el nombre de la función sale en cuanto empiezan sus argumento
 
 - **Una llamada puede quedar a medias:** si se acaban los tokens o el modelo escribe un JSON roto, el cliente ya ha recibido el principio. El final no es entonces `tool_calls` ni `tool_use`, sino `length`, `stop` o el que toque, y en `/v1/responses` el elemento queda `incomplete`. No la ejecutes. Sin streaming, eso sale como texto.
 - **Salen enteras de una vez** las llamadas que ponen los argumentos antes del nombre o como un texto, y las que no llevan `<tool_call>` ni `[TOOL_CALLS]` cuando `tool_choice` es `auto`: hasta el final no se sabe si son una llamada.
-- **También salen enteras** las que no van en JSON con su nombre, sino como las escribe cada familia: Qwen3-Coder y Qwen3.5, GLM, DeepSeek, Kimi K2, MiniMax M2, Mistral, Ministral 3, Gemma 4, gpt-oss y Cohere (North, Command R7B y A). Si no se pueden leer, son texto.
+- **También salen enteras** las que no van en JSON con su nombre, sino como las escribe cada familia: Qwen3-Coder y Qwen3.5, GLM, DeepSeek, Kimi K2, MiniMax M2, Mistral, Ministral 3, Gemma 4, gpt-oss, Cohere (North, Command R7B y A) y LFM2. Si no se pueden leer, son texto.
 - **Los argumentos sin comillas** de Qwen, GLM y MiniMax toman el tipo que dice el esquema de la herramienta: `0042` es un texto si pide `string`.
+- **LFM2:** la plantilla de muchos de sus GGUF olvida las llamadas ya hechas. Se añaden al texto de la respuesta, como las escriben las plantillas nuevas de Liquid AI.
 - **Una marca citada como texto** (`usa <tool_call> para...`) no detiene lo que sigue.
 
 ## Conversaciones en disco

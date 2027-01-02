@@ -285,7 +285,7 @@ fn other_kinds_of_layers() {
         "small-qwen35", "small-qwen35moe", "small-qwen3next", "small-hunyuan", "small-mixtral", "small-qwen2moe", "small-mamba", "small-dory/model.gguf", "small-cohere2",
         "small-gptneox", "small-olmo", "small-olmo3", "small-phi3", "small-smollm3", "small-mamba2",
         "small-rwkv7/model.gguf", "small-granitehybrid", "small-granitehybrid-experts",
-        "small-falcon-h1", "small-jamba", "small-gemma4", "small-gemma4-moe",
+        "small-falcon-h1", "small-jamba", "small-lfm2", "small-lfm2moe", "small-gemma4", "small-gemma4-moe",
     ];
     for name in names {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
@@ -333,9 +333,9 @@ fn other_kinds_of_layers() {
 }
 
 /// Models whose state is a summary of what was read, which cannot go back to any position.
-const LINEAR: [&str; 11] = [
+const LINEAR: [&str; 13] = [
     "small-qwen35", "small-qwen35moe", "small-qwen3next", "small-mamba", "small-mamba2", "small-rwkv7/model.gguf", "small-dory/model.gguf", "small-granitehybrid",
-    "small-granitehybrid-experts", "small-falcon-h1", "small-jamba",
+    "small-granitehybrid-experts", "small-falcon-h1", "small-jamba", "small-lfm2", "small-lfm2moe",
 ];
 
 fn linear(name: &str) -> (Model, Tokenizer) {

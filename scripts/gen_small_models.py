@@ -10,6 +10,7 @@ To add one, write its line in MODELS. Its weights depend only on it, so the othe
 import argparse
 import json
 import pathlib
+import re
 
 import torch
 import transformers as t
@@ -28,6 +29,11 @@ def usual(**more):
     return sizes | more
 
 
+LFM2 = dict(
+    vocab_size=VOCABULARY, hidden_size=48, num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2, conv_L_cache=3,
+    layer_types=["conv", "full_attention", "conv", "conv"], max_position_embeddings=512, norm_eps=1e-5, eos_token_id=300,
+    rope_parameters=dict(rope_type="default", rope_theta=10000.0),
+)
 QWEN35 = dict(
     vocab_size=VOCABULARY, hidden_size=48, intermediate_size=64, num_hidden_layers=4, num_attention_heads=2,
     num_key_value_heads=1, head_dim=32, linear_conv_kernel_dim=4, linear_key_head_dim=12, linear_value_head_dim=20,
@@ -149,6 +155,10 @@ MODELS = {
     "falcon-h1-tied": (t.FalconH1ForCausalLM, lambda: t.FalconH1Config(**{
         **usual(**FALCON_H1), "mamba_rms_norm": True, "tie_word_embeddings": True, "key_multiplier": 1.0})),
     # Layers 1 and 3 have experts, and layer 2 attention.
+    "lfm2": (t.Lfm2ForCausalLM, lambda: t.Lfm2Config(**LFM2, intermediate_size=90, block_multiple_of=8)),
+    # As in the published files, each expert apart, and the first layer without them.
+    "lfm2moe": (t.Lfm2MoeForCausalLM, lambda: t.Lfm2MoeConfig(**LFM2, intermediate_size=64, moe_intermediate_size=32, num_dense_layers=1,
+        num_experts=6, num_experts_per_tok=3)),
     "jamba": (t.JambaForCausalLM, lambda: t.JambaConfig(**usual(
         num_hidden_layers=4, num_experts=4, num_experts_per_tok=2, attn_layer_period=4, attn_layer_offset=2,
         mamba_d_state=8, mamba_d_conv=4, mamba_expand=2, mamba_dt_rank=3))),
@@ -434,10 +444,10 @@ ENCODERS = {
     "qwen3-score": (t.Qwen3ForSequenceClassification, lambda: t.Qwen3Config(**encoder(num_key_value_heads=2, head_dim=16))),
 }
 # Those whose text is a part of a model that also reads images, with the parts that a text does not use.
-OUTER = {"qwen35": "qwen3_5", "qwen35-heads": "qwen3_5", "qwen35moe": "qwen3_5_moe", "gemma3": "gemma3", "mistral3": "mistral3", "gemma4": "gemma4", "gemma4-moe": "gemma4"}
+OUTER = {"lfm2": "lfm2_vl", "qwen35": "qwen3_5", "qwen35-heads": "qwen3_5", "qwen35moe": "qwen3_5_moe", "gemma3": "gemma3", "mistral3": "mistral3", "gemma4": "gemma4", "gemma4-moe": "gemma4"}
 # Those whose published files have each expert apart.
 EACH = ["qwen2moe", "qwen3moe", "jamba", "deepseek2", "deepseek3", "glm4moe", "dots1", "olmoe", "ernie4_5-moe", "cohere2moe",
-        "cohere2moe-sigmoid"]
+        "cohere2moe-sigmoid", "lfm2moe"]
 # What the published files call otherwise.
 PUBLISHED = {
     "mlp.gate.moe_statics.": "mlp.moe_statics.",
@@ -500,7 +510,7 @@ def fill(name, key, p):
     elif "norm" in key or "LayerNorm" in key:
         zero = name.startswith(("gemma", "nemotron")) and not name.startswith("gemma4") or name.startswith(("qwen35", "qwen3next")) and "linear_attn.norm" not in key
         p.copy_((0.0 if zero else 1.0) + (0.3 if first else 0.2) * torch.randn_like(p))
-    elif "gate" in key and name == "mixtral" or key.endswith(("mlp.gate.weight", "router.weight", "router.layer.weight")):
+    elif "gate" in key and name == "mixtral" or key.endswith(("mlp.gate.weight", "router.weight", "router.layer.weight", "feed_forward.gate.weight")):
         # Well-separated router weights so top-k never ties between f32 and f64.
         p.normal_(0.0, 0.8)
     elif key.endswith(("router.scale", "per_expert_scale")):
@@ -512,11 +522,11 @@ def fill(name, key, p):
     elif name == "gpt-oss" and ".experts." in key:
         # So that some values pass the limits of the gate.
         p.normal_(0.0, 0.6)
-    elif key.endswith("e_score_correction_bias"):
+    elif key.endswith(("e_score_correction_bias", "expert_bias")):
         p.normal_(0.0, 0.3)
     else:
         convolution = 0.5 if first else 0.4
-        p.normal_(0.0, convolution if "conv1d" in key else 0.15 if "embed" not in key else 1.0)
+        p.normal_(0.0, convolution if "conv1d" in key or "conv.conv" in key else 0.15 if "embed" not in key else 1.0)
 
 
 def by_expert(tensors):
@@ -584,6 +594,9 @@ def write(name, out):
         tensors = {k.replace(old, new): v for k, v in tensors.items()}
     if name in EACH:
         tensors = by_expert(tensors)
+    if name == "lfm2moe":
+        for ours, theirs in [("gate_proj", "w1"), ("up_proj", "w3"), ("down_proj", "w2")]:
+            tensors = {re.sub(rf"(experts\.\d+)\.{ours}", rf"\1.{theirs}", k): v for k, v in tensors.items()}
     if name == "granitehybrid-experts":
         # Those published are older than transformers 5, which writes the other one.
         for new, old in [("experts.gate_up_proj", "input_linear.weight"), ("experts.down_proj", "output_linear.weight"),

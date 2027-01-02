@@ -35,6 +35,19 @@ fn calls_of_gpt_oss_keep_the_thought() {
     assert_eq!(text, "|b;a|;");
 }
 
+/// The first templates of LFM2 write only the content.
+#[test]
+fn calls_of_lfm_go_in_the_text() {
+    let source = "{# List of tools: #}{% for m in messages %}{{ m.content }};{% endfor %}";
+    let call = |name: &str, input: Json| json!({"function": {"name": name, "arguments": input}});
+    let messages = json!([{"role": "user", "content": "a"},
+        {"role": "assistant", "content": null, "tool_calls": [call("f", json!({"a": "it's\n", "b": [1, null], "c": true})), call("g", json!({}))]},
+        {"role": "assistant", "content": "b", "tool_calls": [call("g", json!({}))]}]);
+    let text = Template::new(source, Vec::new()).unwrap().render(&messages, &Map::new(), true).unwrap();
+    let calls = r#"<|tool_call_start|>[f(a='it\'s\n', b=[1, null], c=True), g()]<|tool_call_end|>"#;
+    assert_eq!(text, format!("a;{calls};b<|tool_call_start|>[g()]<|tool_call_end|>;"));
+}
+
 #[test]
 fn errors_name_the_line() {
     let e = render("a\nb\n{% if true %}\n{{ raise_exception('no system role') }}{% endif %}");

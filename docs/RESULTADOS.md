@@ -670,6 +670,29 @@ Contra llama.cpp en la misma CPU, de 4 núcleos, con las cachés en `f32`:
 - **Tokenizador de 35B-A3B:** el de Hugging Face, sin diferencias.
 - **Sin probar:** 35B-A3B entero, su directorio publicado, y una GPU real.
 
+### LFM2 (`lfm2` y `lfm2moe`)
+
+- **Modelos pequeños** contra transformers en `f64` (`small-lfm2`, `small-lfm2moe`), en CPU y Vulkan por software, y el GGUF de `convert` contra llama.cpp: 1,6e-5 como mucho en logits que llegan a 35.
+- **LFM2.5-350M `F16`, entero:** los 10 primeros tokens de 5 textos, a 1,2e-5 de llama.cpp en el logaritmo de la probabilidad. Su directorio y el de LFM2-350M dan lo mismo que sus GGUF, a 1e-5.
+- **LFM2-8B-A1B `F16`, sus 5 primeras capas** (3 con expertos): 3,8e-6 con llama.cpp.
+- **Cuantizados `Q4_K_M`:** llama.cpp redondea también las entradas de cada producto y aquí no, así que no son iguales. En LFM2.5-1.2B la diferencia llega a 0,78 en tokens improbables; en LFM2-8B-A1B, a 1,7, y en uno de los 5 textos cambia el primer token.
+
+| Perplejidad, 4 fragmentos de 1024 tokens | Aquí | llama.cpp |
+|---|---|---|
+| LFM2.5-350M `F16` | 132,618 | 132,619 |
+| LFM2.5-1.2B-Instruct `Q4_K_M` | 17,420 | 17,419 |
+| LFM2-8B-A1B `Q4_K_M` | 20,37 | 20,74 |
+
+| Tokens/s en CPU, 4 hilos (dos veces) | Prompt, aquí | Prompt, llama.cpp | Generar, aquí | Generar, llama.cpp |
+|---|---|---|---|---|
+| LFM2.5-1.2B-Instruct `Q4_K_M` | 379 y 384 | 244 y 226 | 30,8 y 29,8 | 31,0 y 30,9 |
+| LFM2-8B-A1B `Q4_K_M` | 200 y 196 | 116 y 114 | 22,3 y 22,4 | 25,5 y 24,2 |
+
+- **Adaptador:** LFM2.5-1.2B-Instruct-smoltalk-LoRA, que cambia también las matrices de las convoluciones, da lo mismo que PEFT, a 1e-5.
+- **Tokenizador:** igual que el de Hugging Face en LFM2-350M, LFM2-8B-A1B, LFM2.5-350M, LFM2.5-1.2B y LFM2.5-2.6B.
+- **Herramientas:** LFM2.5-1.2B-Instruct y LFM2-8B-A1B llaman a una en el servidor y se lee. Las llamadas de turnos anteriores se escriben como con la plantilla nueva de Liquid AI en Jinja2, también con la del GGUF de 1.2B, que las olvida.
+- **Sin probar:** una GPU real, y 24B-A2B, 2.6B y 230M enteros.
+
 ### Qwen3-Next (`qwen3next`)
 
 - **Qwen3-Next-80B-A3B-Instruct `Q2_K`, sus 5 primeras capas,** contra llama.cpp en CPU: el mismo primer token en 4 de 5 textos. En el otro, los dos primeros están a 0,05 y a 0,16 entre sí, y cambian de orden. La diferencia máxima en el logaritmo de la probabilidad de los 10 primeros es de 0,20, con una desviación de los logits de 1,2 a 1,5. Perplejidad, 511 tokens: 15 853 contra 15 909; así cortado no predice texto.

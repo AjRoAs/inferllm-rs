@@ -246,6 +246,8 @@ pub struct Config {
     pub distance: Option<Distance>,
     /// What the names of the layers and of the last norm start with in the file: T5 has those that read apart.
     pub(crate) within: &'static str,
+    /// What the files call the last norm.
+    pub(crate) last_norm: &'static str,
     /// The layers that answer a text read whole.
     pub(crate) writer: Option<Writer>,
     /// Whether each token sees only those before it. Otherwise the model does not write, and [`Config::windows`] are half to
@@ -405,6 +407,7 @@ impl Config {
             learned_positions: false,
             distance: None,
             within: "",
+            last_norm: "output_norm",
             writer: None,
             causal: true,
             pooling: None,
@@ -2436,7 +2439,7 @@ impl Model {
         let norm = match config.norm_last {
             // NeoBERT has it there and the rest outside.
             true if w.contains("enc.output_norm.weight") => Norm::load(w, "enc.output_norm", &config, device)?,
-            true => Norm::load(&w.within(config.within), "output_norm", &config, device)?,
+            true => Norm::load(&w.within(config.within), config.last_norm, &config, device)?,
             // Only for its device.
             false => Norm { scale: Tensor::ones(&[1], device), shift: None },
         };
@@ -2456,7 +2459,7 @@ impl Model {
             let layers = Model::stack(w, &mut config, writer.layers)?;
             Ok(Box::new(Model {
                 embd: embd.clone(),
-                norm: Norm::load(&w.within(config.within), "output_norm", &config, norm.scale.device())?,
+                norm: Norm::load(&w.within(config.within), config.last_norm, &config, norm.scale.device())?,
                 output: output.clone(),
                 first: First::default(),
                 inputs: None,

@@ -9,10 +9,11 @@ const DEEPSEEK_3_2: &str = "<｜DSML｜function_calls>";
 const KIMI: &str = "<|tool_calls_section_begin|>";
 const MINIMAX: &str = "<minimax:tool_call>";
 const GEMMA: &str = "<|tool_call>";
+const LFM: &str = "<|tool_call_start|>";
 const QUOTE: &str = "<|\"|>";
 
 /// What announces calls.
-pub(super) const MARKS: [&str; 7] = [TOOL_CALL, TOOL_CALLS, DEEPSEEK, DEEPSEEK_3_2, KIMI, MINIMAX, GEMMA];
+pub(super) const MARKS: [&str; 8] = [TOOL_CALL, TOOL_CALLS, DEEPSEEK, DEEPSEEK_3_2, KIMI, MINIMAX, GEMMA, LFM];
 /// What goes around the thinking.
 pub(super) const THINKING: [(&str, &str); 4] =
     [("<think>", "</think>"), ("[THINK]", "[/THINK]"), ("<|channel>thought\n", "<channel|>"), (SECTIONS[0].0, SECTIONS[0].1)];
@@ -137,6 +138,18 @@ pub(super) fn read(mark: &str, text: &str, defs: &[ToolDef], end: bool) -> Read<
             let input = left.gemma_object(0)?;
             left.close("<tool_call|>")?;
             vec![(name, input)]
+        }
+        LFM => {
+            left.word("[")?;
+            let mut calls = Vec::new();
+            loop {
+                calls.push(left.python_call(defs)?);
+                if left.next(&[",", "]"])?.ok_or(Stop::No)? == 1 {
+                    break;
+                }
+            }
+            left.close("<|tool_call_end|>")?;
+            calls
         }
         _ => return Err(Stop::No),
     };
@@ -347,6 +360,100 @@ impl<'a> Left<'a> {
                 }
             }
         }
+    }
+
+    /// A call as in Python, all of whose arguments have a name: `f(a=1, b='text')`.
+    fn python_call(&mut self, defs: &[ToolDef]) -> Read<(String, Json)> {
+        let (name, _) = self.name(&["("], defs)?;
+        let mut input = Map::new();
+        if self.next(&[")"])?.is_some() {
+            return Ok((name, input.into()));
+        }
+        loop {
+            let key = self.until("=")?.trim();
+            if key.is_empty() || key.contains(|c: char| c.is_whitespace() || "'\"()[]{},:".contains(c)) {
+                return Err(Stop::No);
+            }
+            input.insert(key.into(), self.python_value(0)?);
+            if self.next(&[",", ")"])?.ok_or(Stop::No)? == 1 {
+                return Ok((name, input.into()));
+            }
+        }
+    }
+
+    /// A literal of Python, or of JSON.
+    fn python_value(&mut self, depth: usize) -> Read<Json> {
+        if depth > MAX_DEPTH {
+            return Err(Stop::No);
+        }
+        match self.next(&["'", "\"", "[", "{"])? {
+            Some(0) => self.python_text('\''),
+            Some(1) => self.python_text('"'),
+            Some(2) => {
+                let mut all = Vec::new();
+                if self.next(&["]"])?.is_some() {
+                    return Ok(all.into());
+                }
+                loop {
+                    all.push(self.python_value(depth + 1)?);
+                    if self.next(&[",", "]"])?.ok_or(Stop::No)? == 1 {
+                        return Ok(all.into());
+                    }
+                }
+            }
+            Some(_) => {
+                let mut all = Map::new();
+                if self.next(&["}"])?.is_some() {
+                    return Ok(all.into());
+                }
+                loop {
+                    let Json::String(key) = self.python_value(depth + 1)? else { return Err(Stop::No) };
+                    self.word(":")?;
+                    all.insert(key, self.python_value(depth + 1)?);
+                    if self.next(&[",", "}"])?.ok_or(Stop::No)? == 1 {
+                        return Ok(all.into());
+                    }
+                }
+            }
+            None => {
+                let Some(end) = self.0.find([',', ')', ']', '}']) else { return self.no_more() };
+                let (text, rest) = self.0.split_at(end);
+                self.0 = rest;
+                match text.trim() {
+                    "None" => Ok(Json::Null),
+                    "True" => Ok(true.into()),
+                    "False" => Ok(false.into()),
+                    text => serde_json::from_str(text).map_err(|_| Stop::No),
+                }
+            }
+        }
+    }
+
+    /// The rest of a text until its `quote`, read as one of JSON.
+    fn python_text(&mut self, quote: char) -> Read<Json> {
+        let mut json = String::from("\"");
+        let mut chars = self.0.char_indices();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '\\' => match chars.next() {
+                    Some((_, '\'')) => json.push('\''),
+                    Some((_, c)) => {
+                        // Python leaves the sign in front of what means nothing.
+                        json.push_str(if "\"\\/bfnrtu".contains(c) { "\\" } else { "\\\\" });
+                        json.push(c);
+                    }
+                    None => break,
+                },
+                c if c == quote => {
+                    self.0 = &self.0[i + c.len_utf8()..];
+                    return serde_json::from_str(&(json + "\"")).map_err(|_| Stop::No);
+                }
+                '"' => json.push_str("\\\""),
+                c if c.is_control() => json.push_str(&format!("\\u{:04x}", c as u32)),
+                c => json.push(c),
+            }
+        }
+        self.no_more()
     }
 }
 

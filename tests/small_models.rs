@@ -11,7 +11,7 @@ use inferllm_rs::{Lora, Passage, Pooling, Sampler, Source, gguf_names};
 use std::path::PathBuf;
 
 /// One of each architecture at least, and Dory 2.0 apart.
-const MODELS: [&str; 56] = [
+const MODELS: [&str; 58] = [
     "small-llama",
     "small-mixtral",
     "small-mistral3",
@@ -38,6 +38,8 @@ const MODELS: [&str; 56] = [
     "small-falcon-h1",
     "small-falcon-h1-tied",
     "small-jamba",
+    "small-lfm2",
+    "small-lfm2moe",
     "small-smollm3",
     "small-ernie4_5",
     "small-seed_oss",
@@ -94,7 +96,7 @@ const ENCODERS: [&str; 16] = [
 const DIFFUSION: [&str; 4] = ["small-dream", "small-llada", "small-llada-moe", "small-rnd1"];
 
 /// Those with experts.
-const EXPERTS: [&str; 17] = [
+const EXPERTS: [&str; 18] = [
     "small-qwen2moe",
     "small-qwen3moe",
     "small-mixtral",
@@ -112,6 +114,7 @@ const EXPERTS: [&str; 17] = [
     "small-gemma4-moe",
     "small-qwen35moe",
     "small-qwen3next",
+    "small-lfm2moe",
 ];
 
 fn setup() -> Setup {
@@ -326,7 +329,7 @@ fn logits_are_those_of_transformers() {
         // Back to an earlier position, or to the start if the model cannot go there.
         let mut fork = session.clone();
         let kept = fork.truncate(17);
-        let states = ["small-qwen35", "small-qwen3next", "small-mamba", "small-rwkv7", "small-granitehybrid", "small-falcon-h1", "small-jamba"];
+        let states = ["small-qwen35", "small-qwen3next", "small-mamba", "small-rwkv7", "small-granitehybrid", "small-falcon-h1", "small-jamba", "small-lfm2"];
         let linear = states.iter().any(|start| name.starts_with(start));
         assert_eq!(kept, if linear { 0 } else { 17 });
         assert_eq!(fork.len(), kept);

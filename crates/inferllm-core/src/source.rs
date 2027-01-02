@@ -573,7 +573,7 @@ impl Source {
             return Err(bad(format!("{} cannot be shared out among devices: choose one", config.arch)));
         }
         let mut blocks = Blocks::new("blk.")
-            .output(["output.", "output_norm."])
+            .output(["output.".to_string(), format!("{}.", config.last_norm)])
             .state(each);
         // The CPU reads the rows of these tables.
         let mut host = vec![INPUTS];

@@ -44,6 +44,7 @@ pub enum RecurrentKind {
     Mamba(MambaShape),
     Mamba2(Mamba2Shape),
     Rwkv7(Rwkv7Shape),
+    ShortConv(ShortConvShape),
 }
 
 /// Where the layers of a model have them.
@@ -62,6 +63,7 @@ pub(crate) enum RecurrentLayer {
     Mamba(Box<MambaLayer>),
     Mamba2(Box<Mamba2Layer>),
     Rwkv7(Box<Rwkv7Layer>),
+    ShortConv(Box<ShortConvLayer>),
 }
 
 impl RecurrentLayer {
@@ -70,6 +72,7 @@ impl RecurrentLayer {
             RecurrentKind::Mamba(shape) => RecurrentLayer::Mamba(Box::new(MambaLayer::load(w, i, shape)?)),
             RecurrentKind::Mamba2(shape) => RecurrentLayer::Mamba2(Box::new(Mamba2Layer::load(w, i, shape)?)),
             RecurrentKind::Rwkv7(shape) => RecurrentLayer::Rwkv7(Box::new(Rwkv7Layer::load(w, i, shape)?)),
+            RecurrentKind::ShortConv(shape) => RecurrentLayer::ShortConv(Box::new(ShortConvLayer::load(w, i, shape)?)),
         })
     }
 
@@ -84,6 +87,7 @@ impl RecurrentLayer {
             RecurrentLayer::Mamba(m) => m.forward(h, state),
             RecurrentLayer::Mamba2(m) => m.forward(h, state),
             RecurrentLayer::Rwkv7(m) => m.forward(h, state),
+            RecurrentLayer::ShortConv(m) => m.forward(h, state),
         }
     }
 
@@ -93,6 +97,7 @@ impl RecurrentLayer {
             RecurrentLayer::Mamba(m) => &m.out_proj,
             RecurrentLayer::Mamba2(m) => &m.out_proj,
             RecurrentLayer::Rwkv7(m) => &m.output,
+            RecurrentLayer::ShortConv(m) => &m.out_proj,
         }
     }
 
@@ -101,6 +106,7 @@ impl RecurrentLayer {
             RecurrentLayer::Mamba(m) => vec![&m.in_proj, &m.x_proj, &m.dt_proj, &m.out_proj],
             RecurrentLayer::Mamba2(m) => vec![&m.in_proj, &m.out_proj],
             RecurrentLayer::Rwkv7(m) => m.linears(),
+            RecurrentLayer::ShortConv(m) => vec![&m.in_proj, &m.out_proj],
         }
     }
 
@@ -109,6 +115,7 @@ impl RecurrentLayer {
             RecurrentLayer::Mamba(m) => vec![&mut m.in_proj, &mut m.x_proj, &mut m.dt_proj, &mut m.out_proj],
             RecurrentLayer::Mamba2(m) => vec![&mut m.in_proj, &mut m.out_proj],
             RecurrentLayer::Rwkv7(m) => m.linears_mut(),
+            RecurrentLayer::ShortConv(m) => vec![&mut m.in_proj, &mut m.out_proj],
         }
     }
 
@@ -121,6 +128,7 @@ impl RecurrentLayer {
                 some.chain(&mut m.conv_bias).chain(&mut m.norm).collect()
             }
             RecurrentLayer::Rwkv7(m) => m.rest.iter_mut().collect(),
+            RecurrentLayer::ShortConv(m) => vec![&mut m.conv],
         }
     }
 }
@@ -174,7 +182,8 @@ pub(crate) struct MambaLayer {
 pub(crate) struct MambaState {
     /// Last `conv - 1` inputs of the depthwise convolution (`[conv - 1, channels]`) and the SSM hidden state
     /// (`[1, inner, state]`, or `[1, heads, inner / heads, state]` in Mamba 2). Of RWKV 7, the last input of its two
-    /// mixes (`[2, embd]`) and the state of the heads (`[1, heads, head_dim, head_dim]`).
+    /// mixes (`[2, embd]`) and the state of the heads (`[1, heads, head_dim, head_dim]`). A short convolution has only the
+    /// first one, and one value that nobody reads.
     pub before: Option<(Tensor, Tensor)>,
 }
 
@@ -190,13 +199,13 @@ impl MambaState {
 }
 
 /// The depthwise convolution of layer `i`, `[taps, channels]` with those of the oldest input first, and its bias.
-fn convolution(w: &Reader, i: usize, channels: usize, taps: usize) -> Result<(Tensor, Option<Tensor>)> {
-    let name = format!("blk.{i}.ssm_conv1d.weight");
+fn convolution(w: &Reader, i: usize, name: &str, channels: usize, taps: usize) -> Result<(Tensor, Option<Tensor>)> {
+    let bias = w.find(&format!("blk.{i}.{name}.bias"))?;
+    let name = format!("blk.{i}.{name}.weight");
     let conv = w.tensor(&name)?.to_dtype(DType::F32);
     if conv.shape() != [channels, 1, taps] && conv.shape() != [channels, taps] {
         return Err(Error::Format(format!("{name} is {:?}, expected [{channels}, {taps}]", conv.shape())));
     }
-    let bias = w.find(&format!("blk.{i}.ssm_conv1d.bias"))?;
     let bias = bias.map(|t| t.to_dtype(DType::F32).reshape(&[1, channels]));
     Ok((conv.reshape(&[channels, taps]).transpose(0, 1), bias))
 }
@@ -220,11 +229,49 @@ fn convolve(x: &Tensor, conv: &Tensor, bias: Option<&Tensor>, tail: Option<Tenso
     (mixed, next)
 }
 
+/// Sizes of the short convolutions of LFM2.
+#[derive(Clone, Copy, Debug)]
+pub struct ShortConvShape {
+    pub channels: usize,
+    /// Tokens that it sees.
+    pub taps: usize,
+}
+
+#[derive(Clone)]
+pub(crate) struct ShortConvLayer {
+    /// What multiplies the input before the convolution, what multiplies its result, and the input.
+    in_proj: Linear,
+    out_proj: Linear,
+    /// `[taps, channels]`, those of the oldest input first.
+    conv: Tensor,
+}
+
+impl ShortConvLayer {
+    fn load(w: &Reader, i: usize, c: &ShortConvShape) -> Result<ShortConvLayer> {
+        if c.taps == 0 {
+            return Err(Error::Format("a convolution that sees no token".into()));
+        }
+        let (conv, _) = convolution(w, i, "shortconv.conv", c.channels, c.taps)?;
+        let linear = |s: &str| Linear::load(w, i, s);
+        Ok(ShortConvLayer { in_proj: linear("shortconv.in_proj")?, out_proj: linear("shortconv.out_proj")?, conv })
+    }
+
+    fn forward(&self, h: &Tensor, state: &mut MambaState) -> Tensor {
+        let all = self.in_proj.forward(h).to_dtype(DType::F32);
+        let channels = self.conv.shape()[1];
+        let [before, after, x] = [0, 1, 2].map(|part| all.narrow(1, part * channels, channels));
+        let (tail, none) = state.before.take().unzip();
+        let (mixed, tail) = convolve(&(&before * &x), &self.conv, None, tail);
+        state.before = Some((tail, none.unwrap_or_else(|| Tensor::zeros(&[1], h.device()))));
+        self.out_proj.forward(&(&after * &mixed))
+    }
+}
+
 impl MambaLayer {
     fn load(w: &Reader, i: usize, c: &MambaShape) -> Result<MambaLayer> {
         let linear = |s: &str| Linear::load(w, i, s);
         let p = |s: &str| format!("blk.{i}.{s}");
-        let (conv, conv_bias) = convolution(w, i, c.inner, c.conv)?;
+        let (conv, conv_bias) = convolution(w, i, "ssm_conv1d", c.inner, c.conv)?;
         let a_name = p("ssm_a");
         let a = w.tensor(&a_name)?.to_dtype(DType::F32);
         if a.shape() != [c.inner, c.state] {
@@ -333,7 +380,7 @@ impl Mamba2Layer {
         };
         // ggml has the last two with an axis of 1 more.
         let each = |name: &str| sized(name, w.tensor(&format!("blk.{i}.{name}"))?, &[c.heads]);
-        let (conv, conv_bias) = convolution(w, i, c.inner + 2 * c.groups * c.state, c.conv)?;
+        let (conv, conv_bias) = convolution(w, i, "ssm_conv1d", c.inner + 2 * c.groups * c.state, c.conv)?;
         let name = format!("blk.{i}.ssm_norm.weight");
         let norm = if c.normed { Some(w.tensor(&name)?) } else { w.find(&name)? };
         Ok(Mamba2Layer {

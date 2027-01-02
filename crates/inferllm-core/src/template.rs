@@ -76,10 +76,32 @@ impl Template {
             let both = |m: &&mut Json| m["tool_calls"].as_array().is_some_and(|c| !c.is_empty()) && m["thinking"].is_string();
             messages.iter_mut().filter(both).filter_map(Json::as_object_mut).for_each(|m| drop(m.remove("content")));
         }
+        if self.source.contains("List of tools: ") && !self.source.contains("tool_calls") {
+            for m in &mut messages {
+                lfm_calls(m)?;
+            }
+        }
         vars.insert("messages".into(), Json::Array(messages));
         vars.insert("add_generation_prompt".into(), answer.into());
         self.jinja.render(&vars).map_err(err)
     }
+}
+
+/// The first templates of LFM2, which most of its GGUF files have, forget the calls of an answer. They go in its text, as the
+/// later ones write them.
+fn lfm_calls(message: &mut Json) -> Result<()> {
+    const CALLS: &str = r#"{{ content }}<|tool_call_start|>[{% for c in tool_calls %}{% set f = c.function or c %}{{ f.name }}(
+        {%- for k, v in (f.arguments or {}).items() %}{{ k }}=
+        {%- if v is string %}'{{ v | replace("\\", "\\\\") | replace("'", "\\'") | replace("\n", "\\n") | replace("\r", "\\r") }}'
+        {%- elif v is mapping or v is iterable %}{{ v | tojson }}{% else %}{{ v }}{% endif %}
+        {%- if not loop.last %}, {% endif %}{% endfor %}){% if not loop.last %}, {% endif %}{% endfor %}]<|tool_call_end|>"#;
+    if message["tool_calls"].as_array().is_none_or(Vec::is_empty) {
+        return Ok(());
+    }
+    let mut vars = message.as_object().cloned().unwrap_or_default();
+    vars.entry("content").or_insert_with(|| "".into());
+    message["content"] = Jinja::new(CALLS).and_then(|j| j.render(&vars)).map_err(err)?.into();
+    Ok(())
 }
 
 /// What transformers does to a message first: fields without a value go away, because many templates

@@ -15,7 +15,8 @@ NAMES = ["deepseek-ai-DeepSeek-R1-Distill-Qwen-32B", "deepseek-ai-DeepSeek-V3.1"
          "Kimi-K2-Thinking", "MiniMax-M2", "mistralai-Ministral-3-14B-Reasoning-2512", "Mistral-Small-3.2-24B-Instruct-2506",
          "google-gemma-4-31B-it", "Qwen3.5-4B", "Qwen3-Coder", "GLM-4.6", "GLM-4.7-Flash", "Qwen-Qwen3-0.6B",
          "meta-llama-Llama-3.1-8B-Instruct", "mistralai-Mistral-Nemo-Instruct-2407", "openai-gpt-oss-120b",
-         "Cohere2MoE", "CohereForAI-c4ai-command-r7b-12-2024-tool_use"]
+         "Cohere2MoE", "CohereForAI-c4ai-command-r7b-12-2024-tool_use",
+         "LFM2.5-8B-A1B"]
 # What the model writes last, which ends the text.
 ENDS = ["<|im_end|>", "<EOS>", "<｜end▁of▁sentence｜>", "[e~[", "<|tool_response>", "<|eot_id|>", "<|user|>", "<|call|>",
         "<|END_OF_TURN_TOKEN|>"]
@@ -50,7 +51,7 @@ def answer(name, template, calls, said):
     numbered = [{"type": "function", "id": f"functions.{f}:{i}" if "Kimi" in name else f"abcdefgh{i}",
                  "function": {"name": f, "arguments": a}} for i, (f, a) in enumerate(calls)]
     message = {"role": "assistant", "content": said, "reasoning_content": "Pienso.", "reasoning": "Pienso.", "tool_calls": numbered}
-    if "gpt-oss" in name:
+    if re.search("gpt-oss|LFM", name):
         message["thinking"] = "Pienso."
     if "Ministral" in name:
         message["content"] = [{"type": "thinking", "thinking": "Pienso."}] + ([{"type": "text", "text": said}] if said else [])
@@ -69,7 +70,9 @@ def answer(name, template, calls, said):
 
 out = []
 for name in NAMES:
-    template = environment().from_string((Path(sys.argv[1]) / f"{name}.jinja").read_text(encoding="utf-8"))
+    source = (Path(sys.argv[1]) / f"{name}.jinja").read_text(encoding="utf-8")
+    # A tag of transformers, to train, that writes nothing.
+    template = environment().from_string(re.sub(r"(end)?generation -%", "set _ = 0 -%", source))
     calls = [("weather", GIVEN), ("now", {})]
     # It can only call one.
     for some in (calls[:1], calls) if "Llama-3.1" not in name and "gpt-oss" not in name else (calls[:1],):
