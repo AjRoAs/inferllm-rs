@@ -485,7 +485,7 @@ Las peticiones que no caben en `--parallel` no fallan: esperan su turno.
 
 ## Caché de los modelos recurrentes
 
-Qwen3.5, Dory 2.0, Mamba 1 y 2, RWKV 7, Granite 4 H, Falcon-H1 y Jamba resumen lo leído en un estado y no pueden volver a cualquier posición. El servidor guarda copias del estado y sigue desde la última que valga:
+Qwen3.5, Qwen3-Next, Dory 2.0, Mamba 1 y 2, RWKV 7, Granite 4 H, Falcon-H1 y Jamba resumen lo leído en un estado y no pueden volver a cualquier posición. El servidor guarda copias del estado y sigue desde la última que valga:
 
 - **Al final de la conversación recibida,** antes de lo que abre la respuesta. Así no se relee aunque la plantilla quite el razonamiento de la respuesta en el turno siguiente. Vale en las tres formas de conversación.
 - **Al final del sistema y las herramientas,** en las tres formas de conversación, si son 16 tokens o más. Así otra conversación con los mismos sigue desde ahí.

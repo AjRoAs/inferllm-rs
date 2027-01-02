@@ -740,7 +740,7 @@ impl Linear {
     }
 
     /// The matrix `name` of layer `i`, and its bias, as several: what each one is called and how many rows it has.
-    fn split<const N: usize>(w: &Reader, i: usize, name: &str, parts: [(&str, usize); N]) -> Result<[Linear; N]> {
+    pub(crate) fn split<const N: usize>(w: &Reader, i: usize, name: &str, parts: [(&str, usize); N]) -> Result<[Linear; N]> {
         let whole = Linear::load(w, i, name)?;
         let (rows, want) = (whole.weight.shape()[0], parts.iter().map(|p| p.1).sum::<usize>());
         if rows != want {
@@ -1508,7 +1508,7 @@ impl Layer {
     pub fn linears(&self) -> Vec<&Linear> {
         let mut all = match &self.mixer {
             Mixer::Attention(a) => [Some(&a.q), a.k.as_ref(), a.v.as_ref(), Some(&a.out)].into_iter().flatten().collect(),
-            Mixer::Delta(d) => vec![&d.qkv, &d.gate, &d.alpha, &d.beta, &d.out],
+            Mixer::Delta(d) => [Some(&d.qkv), d.gate.as_ref(), Some(&d.beta), d.alpha.as_ref(), Some(&d.out)].into_iter().flatten().collect(),
             Mixer::Recurrent(m) => m.linears(),
             Mixer::Latent(l) => l.linears(),
         };
@@ -1536,7 +1536,7 @@ impl Layer {
         let mut all = match &mut self.mixer {
             Mixer::Attention(a) => [Some(&mut a.q), a.k.as_mut(), a.v.as_mut(), Some(&mut a.out)].into_iter().flatten().collect(),
             Mixer::Delta(d) => {
-                vec![&mut d.qkv, &mut d.gate, &mut d.alpha, &mut d.beta, &mut d.out]
+                [Some(&mut d.qkv), d.gate.as_mut(), Some(&mut d.beta), d.alpha.as_mut(), Some(&mut d.out)].into_iter().flatten().collect()
             }
             Mixer::Recurrent(m) => m.linears_mut(),
             Mixer::Latent(l) => l.linears_mut(),

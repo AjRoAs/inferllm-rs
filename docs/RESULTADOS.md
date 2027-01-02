@@ -670,6 +670,13 @@ Contra llama.cpp en la misma CPU, de 4 núcleos, con las cachés en `f32`:
 - **Tokenizador de 35B-A3B:** el de Hugging Face, sin diferencias.
 - **Sin probar:** 35B-A3B entero, su directorio publicado, y una GPU real.
 
+### Qwen3-Next (`qwen3next`)
+
+- **Qwen3-Next-80B-A3B-Instruct `Q2_K`, sus 5 primeras capas,** contra llama.cpp en CPU: el mismo primer token en 4 de 5 textos. En el otro, los dos primeros están a 0,05 y a 0,16 entre sí, y cambian de orden. La diferencia máxima en el logaritmo de la probabilidad de los 10 primeros es de 0,20, con una desviación de los logits de 1,2 a 1,5. Perplejidad, 511 tokens: 15 853 contra 15 909; así cortado no predice texto.
+- **Modelo pequeño al azar:** los logits de `transformers` desde un directorio, también con un adaptador de PEFT, y los de llama.cpp con el GGUF que escribe `convert` (diferencia máxima de 9e-6 en un rango de 4).
+- **Tokenizador:** el de Hugging Face, sin diferencias.
+- **Sin probar:** el modelo entero, su directorio publicado, su velocidad y una GPU real.
+
 ### North Mini Code (`cohere2moe`)
 
 1-1-2027, en CPU. El modelo entero no cabe en esta máquina.

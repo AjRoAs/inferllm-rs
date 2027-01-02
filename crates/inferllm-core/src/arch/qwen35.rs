@@ -10,6 +10,17 @@ use forja::io::gguf::Value;
 use forja::{Error, Result, Tensor};
 use serde_json::Value as Json;
 
+/// All the norms but that of the linear attention: they are stored as what is added to 1.
+pub(super) const NORMS: &str = "(^output|_q|_k|attn|attention)_norm\\.weight$";
+
+pub(super) const LINEAR: &[(&str, &str)] = &[
+    // Its files call the norm before the feed-forward layer by the place it has.
+    ("post_attention_layernorm", "post_attention_norm"),
+    ("linear_attn.out_proj", "ssm_out"),
+    ("linear_attn.conv1d", "ssm_conv1d"),
+    ("linear_attn.norm", "ssm_norm"),
+];
+
 pub(super) const ARCH: Arch = Arch {
     name: "qwen35",
     hugging_face: &["qwen3_5_text"],
@@ -34,21 +45,16 @@ pub(super) const ARCH: Arch = Arch {
     layer: &[
         COMMON,
         &[
-            // Its files call the norm before the feed-forward layer by the place it has.
-            ("post_attention_layernorm", "post_attention_norm"),
             ("linear_attn.in_proj_qkv", "attn_qkv"),
             ("linear_attn.in_proj_z", "attn_gate"),
             ("linear_attn.in_proj_a", "ssm_alpha"),
             ("linear_attn.in_proj_b", "ssm_beta"),
-            ("linear_attn.out_proj", "ssm_out"),
-            ("linear_attn.conv1d", "ssm_conv1d"),
-            ("linear_attn.norm", "ssm_norm"),
         ],
+        LINEAR,
     ],
     alone: &[("linear_attn.A_log", "ssm_a"), ("linear_attn.dt_bias", "ssm_dt.bias")],
-    // All the norms but that of the linear attention are stored as what is added to 1.
     remap: |remap, config| {
-        let remap = remap.map("(^output|_q|_k|attn|attention)_norm\\.weight$", |t| &whole(t) + 1.0)?;
+        let remap = remap.map(NORMS, |t| &whole(t) + 1.0)?;
         with_states(by_turns(remap, config)?, config)
     },
     ..Arch::USUAL
@@ -87,6 +93,7 @@ pub(super) fn shape(k: &Keys) -> Result<DeltaShape> {
     let shape = DeltaShape {
         heads: k.int("ssm.time_step_rank")?,
         keys: k.int("ssm.group_count")?,
+        grouped: false,
         key: k.int("ssm.state_size")?,
         value: k.int("ssm.inner_size")? / k.int("ssm.time_step_rank")?.max(1),
         kernel: k.int("ssm.conv_kernel")?,

@@ -11,7 +11,7 @@ use inferllm_rs::{Lora, Passage, Pooling, Sampler, Source, gguf_names};
 use std::path::PathBuf;
 
 /// One of each architecture at least, and Dory 2.0 apart.
-const MODELS: [&str; 55] = [
+const MODELS: [&str; 56] = [
     "small-llama",
     "small-mixtral",
     "small-mistral3",
@@ -21,6 +21,7 @@ const MODELS: [&str; 55] = [
     "small-qwen3moe",
     "small-qwen35",
     "small-qwen35-heads",
+    "small-qwen3next",
     "small-qwen35moe",
     "small-gemma",
     "small-gemma2",
@@ -93,7 +94,7 @@ const ENCODERS: [&str; 16] = [
 const DIFFUSION: [&str; 4] = ["small-dream", "small-llada", "small-llada-moe", "small-rnd1"];
 
 /// Those with experts.
-const EXPERTS: [&str; 16] = [
+const EXPERTS: [&str; 17] = [
     "small-qwen2moe",
     "small-qwen3moe",
     "small-mixtral",
@@ -110,6 +111,7 @@ const EXPERTS: [&str; 16] = [
     "small-gpt-oss",
     "small-gemma4-moe",
     "small-qwen35moe",
+    "small-qwen3next",
 ];
 
 fn setup() -> Setup {
@@ -145,6 +147,9 @@ fn close(got: &[f32], want: &[f32], what: &str) {
     // Qwen3.5, and at 1.2e-5 with Hy-MT2. CUDA FMA on Mixtral lands around 1.2e-4.
     let most = if what.contains("qwen35") {
         1e-3
+    } else if what.contains("qwen3next, merged") {
+        // With its adapter, transformers in f32 is at up to 2.8e-4 of its logits in f64 when its weights change in their last bit.
+        5e-4
     } else if what.contains("mixtral") {
         2e-4
     } else {
@@ -321,7 +326,7 @@ fn logits_are_those_of_transformers() {
         // Back to an earlier position, or to the start if the model cannot go there.
         let mut fork = session.clone();
         let kept = fork.truncate(17);
-        let states = ["small-qwen35", "small-mamba", "small-rwkv7", "small-granitehybrid", "small-falcon-h1", "small-jamba"];
+        let states = ["small-qwen35", "small-qwen3next", "small-mamba", "small-rwkv7", "small-granitehybrid", "small-falcon-h1", "small-jamba"];
         let linear = states.iter().any(|start| name.starts_with(start));
         assert_eq!(kept, if linear { 0 } else { 17 });
         assert_eq!(fork.len(), kept);
@@ -512,6 +517,26 @@ fn experts_of_llama_cpp() {
     }
 }
 
+/// The present converter of llama.cpp writes in one the matrices of Qwen3.5 that have the same input.
+#[test]
+fn matrices_in_one() {
+    let source = Source::open(dir("small-qwen35-heads"), &setup()).unwrap();
+    let mut tensors: std::collections::BTreeMap<_, _> =
+        source.weights.names().map(|n| (n.to_string(), source.weights.tensor(n).unwrap())).collect();
+    for i in 0..3 {
+        for (whole, parts) in [("attn_qkv_gate", ["attn_qkv", "attn_gate"]), ("ssm_beta_alpha", ["ssm_beta", "ssm_alpha"])] {
+            let parts = parts.map(|p| tensors.remove(&format!("blk.{i}.{p}.weight")).unwrap());
+            tensors.insert(format!("blk.{i}.{whole}.weight"), Tensor::cat(&parts.each_ref(), 0));
+        }
+    }
+    let path = std::env::temp_dir().join(format!("inferllm-in-one-{}.gguf", std::process::id()));
+    gguf::save(&path, &source.metadata, &tensors).unwrap();
+    let model = Source::open(&path, &setup()).unwrap().load();
+    std::fs::remove_file(&path).unwrap();
+    let (ids, want) = case("small-qwen35-heads");
+    close(&model.unwrap().logits(&ids, 0, ids.len()).to_vec(), &want.concat(), "qwen35, in one");
+}
+
 /// Files of llama.cpp with LayerNorm may also have the epsilon of RMSNorm, with the value that transformers gives by default.
 #[test]
 fn the_epsilon_is_that_of_its_norm() {
@@ -617,7 +642,7 @@ fn lora(name: &str, strength: f32) -> Vec<Lora> {
 /// An adapter beside the weights and one added to them, against PEFT.
 #[test]
 fn adapters_are_those_of_peft() {
-    for name in ["hunyuan", "qwen35", "qwen35-heads"] {
+    for name in ["hunyuan", "qwen35", "qwen35-heads", "qwen3next"] {
         let (model, adapter) = (format!("small-{name}"), format!("lora-{name}"));
         let (ids, want) = case(&adapter);
         for merge in [false, true] {

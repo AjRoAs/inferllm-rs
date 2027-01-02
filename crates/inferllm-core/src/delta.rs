@@ -9,8 +9,10 @@ use forja::{DType, Device, Error, Result, Tensor};
 #[derive(Clone, Copy, Debug)]
 pub struct DeltaShape {
     pub heads: usize,
-    /// Of the keys and queries: each one is for as many heads, those with the same remainder.
+    /// Of the keys and queries: each one is for as many heads.
     pub keys: usize,
+    /// Whether the heads of a key go together. Otherwise they are those with the same remainder.
+    pub grouped: bool,
     /// Values of a query and of a key, and of a value.
     pub key: usize,
     pub value: usize,
@@ -21,10 +23,12 @@ pub struct DeltaShape {
 #[derive(Clone)]
 pub(crate) struct DeltaNet {
     pub qkv: Linear,
-    pub gate: Linear,
-    /// How much of the memory each head keeps, and how much a token corrects it.
-    pub alpha: Linear,
+    /// Without it, `qkv` gives for each key its query, itself, its values and their gates.
+    pub gate: Option<Linear>,
+    /// How much a token corrects the memory of each head, and how much of it stays. Without `alpha`, `beta` gives for each
+    /// key the ones of its heads and then the others.
     pub beta: Linear,
+    pub alpha: Option<Linear>,
     pub out: Linear,
     /// The weights `[1, channels]` of each token that the convolution sees, the oldest first.
     conv: Vec<Tensor>,
@@ -89,11 +93,29 @@ impl DeltaNet {
             }
         };
         let norm = vector("ssm_norm.weight", c.value)?;
+        let has = |s: &str| w.contains(&format!("blk.{i}.{s}.weight"));
+        let (qkv, gate) = if has("ssm_in") {
+            (linear("ssm_in")?, None)
+        } else if has("attn_qkv_gate") {
+            let values = c.heads * c.value;
+            let [qkv, gate] = Linear::split(w, i, "attn_qkv_gate", [("attn_qkv", 2 * c.keys * c.key + values), ("attn_gate", values)])?;
+            (qkv, Some(gate))
+        } else {
+            (linear("attn_qkv")?, Some(linear("attn_gate")?))
+        };
+        let (beta, alpha) = if has("ssm_ba") {
+            (linear("ssm_ba")?, None)
+        } else if has("ssm_beta_alpha") {
+            let [beta, alpha] = Linear::split(w, i, "ssm_beta_alpha", [("ssm_beta", c.heads), ("ssm_alpha", c.heads)])?;
+            (beta, Some(alpha))
+        } else {
+            (linear("ssm_beta")?, Some(linear("ssm_alpha")?))
+        };
         Ok(DeltaNet {
-            qkv: linear("attn_qkv")?,
-            gate: linear("attn_gate")?,
-            alpha: linear("ssm_alpha")?,
-            beta: linear("ssm_beta")?,
+            qkv,
+            gate,
+            beta,
+            alpha,
             out: linear("ssm_out")?,
             conv: taps(w, i, 2 * c.keys * c.key + c.heads * c.value, c.kernel)?,
             dt: vector("ssm_dt.bias", c.heads)?,
@@ -112,7 +134,19 @@ impl DeltaNet {
     /// `h` is `[time, embedding]`.
     pub fn forward(&self, h: &Tensor, c: &DeltaShape, eps: f32, state: &mut DeltaState) -> Tensor {
         let t = h.shape()[0];
-        let x = self.qkv.forward(h).to_dtype(DType::F32);
+        // `size` columns of each key, all of them together.
+        let of_keys = |x: &Tensor, from: usize, size: usize| {
+            x.reshape(&[t, c.keys, x.shape()[1] / c.keys]).narrow(2, from, size).reshape(&[t, c.keys * size])
+        };
+        let (each, x) = (c.heads / c.keys, self.qkv.forward(h).to_dtype(DType::F32));
+        let (x, z) = match &self.gate {
+            Some(gate) => (x, gate.forward(h).to_dtype(DType::F32)),
+            None => {
+                let values = each * c.value;
+                let parts = [(0, c.key), (c.key, c.key), (2 * c.key, values)].map(|(from, size)| of_keys(&x, from, size));
+                (Tensor::cat(&parts.each_ref(), 1), of_keys(&x, 2 * c.key + values, values))
+            }
+        };
         let channels = x.shape()[1];
         let (tail, memory) = match state.before.take() {
             Some((tail, memory)) => (tail, Some(memory)),
@@ -137,26 +171,26 @@ impl DeltaNet {
             part(2 * keys, c.heads, c.value),
         );
         let q = &q * (1.0 / (c.key as f32).sqrt());
-        let [q, k] = [q, k].map(|x| match c.heads / c.keys {
+        let [q, k] = [q, k].map(|x| match each {
             1 => x,
-            each => Tensor::cat(&vec![&x; each], 0),
+            _ if c.grouped => x.repeat_interleave(each, 0),
+            _ => Tensor::cat(&vec![&x; each], 0),
         });
-        let alpha = &self.alpha.forward(h).to_dtype(DType::F32) + &self.dt;
+        let beta = self.beta.forward(h).to_dtype(DType::F32);
+        let (beta, alpha) = match &self.alpha {
+            Some(alpha) => (beta, alpha.forward(h).to_dtype(DType::F32)),
+            None => (of_keys(&beta, 0, each), of_keys(&beta, each, each)),
+        };
+        let alpha = &alpha + &self.dt;
         let decay = (&alpha.softplus() * &self.a).exp().transpose(0, 1);
-        let gain = self
-            .beta
-            .forward(h)
-            .to_dtype(DType::F32)
-            .sigmoid()
-            .transpose(0, 1);
+        let gain = beta.sigmoid().transpose(0, 1);
         let [y, memory] = Tensor::gated_delta([&q, &k, &v], [&decay, &gain], memory.as_ref());
         state.before = Some((seen.narrow(0, t, c.kernel - 1), memory));
 
-        let z = self.gate.forward(h).to_dtype(DType::F32).silu();
         let y = y
             .rms_norm(&self.norm, eps)
             .permute(&[1, 0, 2])
             .reshape(&[t, c.heads * c.value]);
-        self.out.forward(&(&y * &z))
+        self.out.forward(&(&y * &z.silu()))
     }
 }
