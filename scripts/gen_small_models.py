@@ -208,6 +208,9 @@ MODELS = {
         **LATENT, q_lora_rank=None, rope_parameters=yarn(0.707)))),
     "deepseek3": (t.DeepseekV3ForCausalLM, lambda: t.DeepseekV3Config(**usual(
         **LATENT, q_lora_rank=12, n_group=4, topk_group=2, rope_parameters=yarn(1.0)))),
+    # The text passes several times the positions that it was trained with, and its queries grow each time.
+    "mistral4": (t.Mistral4ForCausalLM, lambda: t.Mistral4Config(**usual(
+        **LATENT, q_lora_rank=12, rope_parameters=yarn(1.0) | dict(original_max_position_embeddings=7, llama_4_scaling_beta=0.1)))),
     "glm4moe": (t.Glm4MoeForCausalLM, lambda: t.Glm4MoeConfig(**usual(
         **APART, head_dim=16, attention_bias=True, use_qk_norm=True, n_group=4, topk_group=2))),
     "dots1": (t.Dots1ForCausalLM, lambda: t.Dots1Config(**usual(**APART, head_dim=16, norm_topk_prob=True))),
@@ -460,7 +463,7 @@ ENCODERS = {
     "qwen3-score": (t.Qwen3ForSequenceClassification, lambda: t.Qwen3Config(**encoder(num_key_value_heads=2, head_dim=16))),
 }
 # Those whose text is a part of a model that also reads images, with the parts that a text does not use.
-OUTER = {"lfm2": "lfm2_vl", "lfm3": "lfm3_vl", "qwen35": "qwen3_5", "qwen35-heads": "qwen3_5", "qwen35moe": "qwen3_5_moe", "qwen4": "qwen4", "qwen4moe": "qwen4_moe", "gemma3": "gemma3", "mistral3": "mistral3", "gemma4": "gemma4", "gemma4-moe": "gemma4"}
+OUTER = {"lfm2": "lfm2_vl", "lfm3": "lfm3_vl", "qwen35": "qwen3_5", "qwen35-heads": "qwen3_5", "qwen35moe": "qwen3_5_moe", "qwen4": "qwen4", "qwen4moe": "qwen4_moe", "gemma3": "gemma3", "mistral3": "mistral3", "mistral4": "mistral3", "gemma4": "gemma4", "gemma4-moe": "gemma4"}
 # Those whose published files have each expert apart.
 EACH = ["qwen2moe", "qwen3moe", "jamba", "deepseek2", "deepseek3", "glm4moe", "dots1", "olmoe", "ernie4_5-moe", "cohere2moe",
         "cohere2moe-sigmoid", "lfm2moe"]
@@ -630,6 +633,9 @@ def write(name, out):
                 tensors[key.replace("weight", f"shard_{i}.weight")] = part.clone()
     if name in OUTER:
         tensors = {k.replace("model.", "model.language_model.", 1): v for k, v in tensors.items()}
+        if name == "mistral4":
+            # As those published.
+            tensors = {re.sub("^model.language_model.", "language_model.model.", k).replace("lm_head.", "language_model.lm_head."): v for k, v in tensors.items()}
         tensors["model.visual.patch_embed.proj.weight"] = torch.zeros(2, 2)
         tensors["mtp.norm.weight"] = torch.zeros(2)
         tied = config.tie_word_embeddings

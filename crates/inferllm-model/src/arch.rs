@@ -44,6 +44,7 @@ mod llama;
 mod mamba;
 mod mamba2;
 mod mistral3;
+mod mistral4;
 mod modern_bert;
 mod nemotron;
 mod neo_bert;
@@ -83,9 +84,10 @@ use forja::io::gguf::Value;
 use forja::{DType, Error, Result, Tensor};
 use serde_json::Value as Json;
 
-static ALL: [&Arch; 65] = [
+static ALL: [&Arch; 66] = [
     &llama::ARCH,
     &mistral3::ARCH,
+    &mistral4::ARCH,
     &qwen2::ARCH,
     &qwen3::ARCH,
     &qwen2moe::ARCH,

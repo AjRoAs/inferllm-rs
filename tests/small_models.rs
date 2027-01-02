@@ -11,10 +11,11 @@ use inferllm_rs::{Lora, Passage, Pooling, Sampler, Source, gguf_names};
 use std::path::PathBuf;
 
 /// One of each architecture at least, and Dory 2.0 apart.
-const MODELS: [&str; 61] = [
+const MODELS: [&str; 62] = [
     "small-llama",
     "small-mixtral",
     "small-mistral3",
+    "small-mistral4",
     "small-qwen2",
     "small-qwen3",
     "small-qwen2moe",
@@ -99,12 +100,13 @@ const ENCODERS: [&str; 16] = [
 const DIFFUSION: [&str; 4] = ["small-dream", "small-llada", "small-llada-moe", "small-rnd1"];
 
 /// Those with experts.
-const EXPERTS: [&str; 19] = [
+const EXPERTS: [&str; 20] = [
     "small-qwen2moe",
     "small-qwen3moe",
     "small-mixtral",
     "small-deepseek2",
     "small-deepseek3",
+    "small-mistral4",
     "small-glm4moe",
     "small-dots1",
     "small-olmoe",
@@ -529,6 +531,24 @@ fn experts_of_llama_cpp() {
         source.metadata.insert(format!("{arch}.expert_gating_func"), gguf::Value::U32(4));
         assert!(source.load().is_err());
     }
+}
+
+/// The published files of Mistral 4 do not say that its queries grow. Those made from its first format say it, and have the name of
+/// DeepSeek 2.
+#[test]
+fn queries_grow_in_the_files_of_mistral_4() {
+    let (ids, want) = case("small-mistral4");
+    let mut source = Source::open(dir("small-mistral4"), &setup()).unwrap();
+    let own = source.metadata.clone();
+    for key in ["scale", "length"] {
+        source.metadata.remove(&format!("mistral4.attention.temperature_{key}")).unwrap();
+    }
+    close(&source.load().unwrap().logits(&ids, 0, ids.len()).to_vec(), &want.concat(), "mistral4, without its growth");
+    source.metadata = own.into_iter().map(|(key, v)| (key.replace("mistral4.", "deepseek2."), v)).collect();
+    source.metadata.insert("general.architecture".into(), gguf::Value::String("deepseek2".into()));
+    close(&source.load().unwrap().logits(&ids, 0, ids.len()).to_vec(), &want.concat(), "mistral4, as deepseek2");
+    source.metadata.insert("deepseek2.attention.temperature_length".into(), gguf::Value::U32(0));
+    assert!(source.load().is_err());
 }
 
 /// The present converter of llama.cpp writes in one the matrices of Qwen3.5 that have the same input.

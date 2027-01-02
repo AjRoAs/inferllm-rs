@@ -629,6 +629,46 @@ mod tests {
         assert_eq!((c.arch.as_str(), c.rope.yarn, c.query_growth), ("mistral3", None, None));
     }
 
+    /// As in Mistral Small 4, which is also inside `mistral3`.
+    #[test]
+    fn mistral4_as_its_file_says() {
+        let config = json!({"model_type": "mistral3", "text_config": {"model_type": "mistral4", "hidden_size": 4096,
+            "intermediate_size": 12288, "num_hidden_layers": 36, "num_attention_heads": 32, "num_key_value_heads": 32, "head_dim": 128,
+            "sliding_window": null, "hidden_act": "silu", "rope_interleave": true}});
+        let c = read(&config).unwrap();
+        assert_eq!((c.arch.as_str(), c.head_dim, c.kv_heads, c.rope.dims, c.query_growth), ("mistral4", 128, 1, 64, Some((0.1, 8192))));
+        let latent = c.latent.unwrap();
+        assert!(latent.rank == 256 && latent.value == 128 && (latent.growth - 1.0).abs() < 1e-6);
+        let moe = c.moe.unwrap();
+        assert_eq!((moe.experts, moe.top_k, moe.normalize, moe.sigmoid, moe.dense), (128, 4, true, false, 0));
+        let rope = |key: &str, value: Json| {
+            let mut rope = json!({"rope_type": "yarn", "rope_theta": 10000.0, "factor": 128.0, "original_max_position_embeddings": 8192,
+                "mscale": 1.0, "mscale_all_dim": 1.0, "llama_4_scaling_beta": 0.1, "partial_rotary_factor": 0.5});
+            rope[key] = value;
+            rope
+        };
+        let with = |key: &str, value: &Json| {
+            let mut config = config.clone();
+            config["text_config"][key] = value.clone();
+            read(&config)
+        };
+        // It is not as if the file did not say it.
+        assert_eq!(with("rope_parameters", &rope("llama_4_scaling_beta", json!(0.0))).unwrap().query_growth, None);
+        for (key, value) in [
+            ("n_group", json!(4)),
+            ("rms_norm_eps", json!(1e-5)),
+            ("rope_interleave", json!(false)),
+            ("rope_parameters", json!({"rope_type": "default", "rope_theta": 10000.0})),
+            ("rope_parameters", rope("rope_type", json!("linear"))),
+            ("rope_parameters", rope("llama_4_scaling_beta", Json::Null)),
+            ("rope_parameters", rope("original_max_position_embeddings", Json::Null)),
+            ("rope_parameters", rope("partial_rotary_factor", json!(0.25))),
+            ("rope_parameters", rope("mscale", json!(0.5))),
+        ] {
+            assert!(with(key, &value).is_err(), "{key} {value}");
+        }
+    }
+
     /// `_compute_yarn_parameters` of transformers: `attention_factor`, or `mscale` over
     /// `mscale_all_dim` if both are there, or 1 + 0.1 ln(factor).
     #[test]

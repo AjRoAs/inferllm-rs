@@ -272,7 +272,7 @@ pub struct Config {
     pub clamp: Option<f32>,
     /// The layers whose queries and keys do not rotate (SmolLM3).
     pub unrotated: Vec<bool>,
-    /// Queries grow by `1 + beta * ln(1 + floor(position / length))` (Mistral 3).
+    /// Queries grow by `1 + beta * ln(1 + floor(position / length))` (Mistral 3 and 4).
     pub query_growth: Option<(f32, usize)>,
     /// Queries and keys are normalized after they are rotated, and not before (Hy-MT2).
     pub rotate_first: bool,
@@ -2312,7 +2312,7 @@ impl Config {
                 })
             }
             (Mixer::Latent(l), _) => {
-                let seen = l.heads(self, &h, &places.global, shares);
+                let seen = l.heads(self, &h, &places.global, places.growth.as_ref(), shares);
                 (!wanted.is_empty()).then(|| l.out.forward(&pick(&seen)))
             }
             (Mixer::Delta(d), Some((shape, _))) => {
