@@ -33,6 +33,7 @@ mod gptneox;
 mod granite;
 mod granitemoe;
 mod granitehybrid;
+mod granite_swa;
 mod jamba;
 mod jina_bert_v2;
 mod jina_bert_v3;
@@ -84,7 +85,7 @@ use forja::io::gguf::Value;
 use forja::{DType, Error, Result, Tensor};
 use serde_json::Value as Json;
 
-static ALL: [&Arch; 66] = [
+static ALL: [&Arch; 67] = [
     &llama::ARCH,
     &mistral3::ARCH,
     &mistral4::ARCH,
@@ -133,6 +134,7 @@ static ALL: [&Arch; 66] = [
     &dots1::ARCH,
     &olmoe::ARCH,
     &granitemoe::ARCH,
+    &granite_swa::ARCH,
     &ernie4_5_moe::ARCH,
     &cohere2moe::ARCH,
     &gpt_oss::ARCH,

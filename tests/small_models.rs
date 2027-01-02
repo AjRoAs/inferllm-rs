@@ -11,7 +11,7 @@ use inferllm_rs::{Lora, Passage, Pooling, Sampler, Source, gguf_names};
 use std::path::PathBuf;
 
 /// One of each architecture at least, and Dory 2.0 apart.
-const MODELS: [&str; 62] = [
+const MODELS: [&str; 64] = [
     "small-llama",
     "small-mixtral",
     "small-mistral3",
@@ -70,6 +70,8 @@ const MODELS: [&str; 62] = [
     "small-olmoe",
     "small-granitemoe",
     "small-granitemoe-shared",
+    "small-granite_swa",
+    "small-granitemoe_swa",
     "small-ernie4_5-moe",
     "small-cohere2moe",
     "small-cohere2moe-sigmoid",
@@ -100,7 +102,7 @@ const ENCODERS: [&str; 16] = [
 const DIFFUSION: [&str; 4] = ["small-dream", "small-llada", "small-llada-moe", "small-rnd1"];
 
 /// Those with experts.
-const EXPERTS: [&str; 20] = [
+const EXPERTS: [&str; 21] = [
     "small-qwen2moe",
     "small-qwen3moe",
     "small-mixtral",
@@ -112,6 +114,7 @@ const EXPERTS: [&str; 20] = [
     "small-olmoe",
     "small-granitemoe",
     "small-granitemoe-shared",
+    "small-granitemoe_swa",
     "small-ernie4_5-moe",
     "small-cohere2moe",
     "small-cohere2moe-sigmoid",
@@ -642,6 +645,7 @@ fn converted_models_are_the_same() {
         let asks: &[(&str, &[usize])] = match name {
             "small-mamba2" => &[("ssm_a", &[6, 1]), ("ssm_d", &[6, 1]), ("ssm_norm.weight", &[2, 48])],
             "small-granitehybrid" => &[("ssm_a", &[6, 1]), ("ffn_gate.weight", &[64, 48]), ("ffn_up.weight", &[64, 48])],
+            "small-granitemoe_swa" => &[("ffn_up_shexp.weight", &[80, 48]), ("attn_sinks.weight", &[4])],
             "small-falcon-h1" => &[("ssm_d", &[6, 1]), ("ffn_norm", &[48])],
             _ => &[],
         };

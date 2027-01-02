@@ -114,6 +114,10 @@ def yarn(scale):
 GRANITE = dict(
     embedding_multiplier=3.0, residual_multiplier=0.4, attention_multiplier=0.2, logits_scaling=2.5,
     num_local_experts=6, num_experts_per_tok=3)
+# Windows where the published ones have them.
+SWASH = dict(
+    num_hidden_layers=5, sliding_window=9, layer_types=["full_attention", "sliding_attention", "sliding_attention", "full_attention",
+                                                        "sliding_attention"])
 # The first layer without experts and the last one without a window.
 COHERE_MOE = dict(
     tie_word_embeddings=True, head_dim=16, logit_scale=0.5, num_hidden_layers=5, sliding_window=9, num_experts=6,
@@ -218,6 +222,12 @@ MODELS = {
     "granitemoe": (t.GraniteMoeForCausalLM, lambda: t.GraniteMoeConfig(**usual(**GRANITE))),
     "granitemoe-shared": (t.GraniteMoeSharedForCausalLM, lambda: t.GraniteMoeSharedConfig(**usual(
         **GRANITE, shared_intermediate_size=40))),
+    # Layers of both kinds that do not rotate, and another base in the others.
+    "granite_swa": (t.GraniteSWAForCausalLM, lambda: t.GraniteSWAConfig(**usual(
+        **SWASH, tie_word_embeddings=True, embedding_multiplier=3.0, residual_multiplier=0.4, attention_multiplier=0.2,
+        logits_scaling=2.5, layer_rope_theta=[5000.0, 0, 5000.0, 0, 5000.0]))),
+    "granitemoe_swa": (t.GraniteMoeSWAForCausalLM, lambda: t.GraniteMoeSWAConfig(**usual(
+        **SWASH, **GRANITE, tie_word_embeddings=True, shared_intermediate_size=40))),
     # Experts in layers 1 and 3 of 4.
     "ernie4_5-moe": (t.Ernie4_5_MoeForCausalLM, lambda: t.Ernie4_5_MoeConfig(**usual(
         num_hidden_layers=4, moe_intermediate_size=24, moe_num_experts=8, moe_k=3, moe_num_shared_experts=2,
@@ -612,7 +622,8 @@ def write(name, out):
     target = out / f"small-{name}"
     target.mkdir(parents=True, exist_ok=True)
     written = config.to_dict()
-    for old, new in PUBLISHED.items():
+    # The published ones of this are of transformers 5.
+    for old, new in PUBLISHED.items() if name != "granitemoe_swa" else []:
         tensors = {k.replace(old, new): v for k, v in tensors.items()}
     if name in EACH:
         tensors = by_expert(tensors)

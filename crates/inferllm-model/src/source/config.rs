@@ -669,6 +669,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn granite_swash_as_its_files_say() {
+        let config = json!({"model_type": "granite_swa", "hidden_size": 2560, "intermediate_size": 8192, "num_hidden_layers": 6,
+            "num_attention_heads": 20, "hidden_act": "silu", "embedding_multiplier": 12, "residual_multiplier": 0.28,
+            "logits_scaling": 10, "attention_multiplier": 0.0078125, "rope_theta": 10000});
+        let c = read(&config).unwrap();
+        let w = Some(128);
+        assert_eq!((c.arch.as_str(), c.windows, c.unrotated), ("granite_swa", vec![None, w, w, w, None, w], vec![false; 6]));
+        assert_eq!((c.sinks, c.kv_heads, c.context, c.score_scale, c.logit_scale), (true, 4, 8192, Some(0.0078125), Some(0.1)));
+        let with = |key: &str, value: &Json| {
+            let mut config = config.clone();
+            config[key] = value.clone();
+            read(&config)
+        };
+        let c = with("layer_rope_theta", &json!([0, 500, 500.0, 0, 500, 0])).unwrap();
+        assert_eq!((c.rope.base, c.unrotated), (500.0, vec![true, false, false, true, false, true]));
+        for (key, value) in [
+            ("layer_rope_theta", json!([500, 500, 500, 500, 500, 600])),
+            ("layer_rope_theta", json!([500, 500])),
+            ("layer_types", json!(["full_attention"])),
+            ("sliding_window", Json::Null),
+            ("sliding_window", json!(0)),
+            ("hidden_act", json!("gelu")),
+        ] {
+            assert!(with(key, &value).is_err(), "{key} {value}");
+        }
+        let mut moe = config.clone();
+        moe["model_type"] = "granitemoe_swa".into();
+        let c = read(&moe).unwrap();
+        // The defaults of the class are not those of the other.
+        assert_eq!((c.arch.as_str(), c.kv_heads, c.context, c.moe.unwrap()), ("granite_swa", 20, 2048, crate::model::MoeConfig::new(8, 2, true)));
+
+        // A file that does not say which layers have a window is an error, as in llama.cpp.
+        let all = model_metadata(&config).unwrap();
+        let fails = |key: &str, value: Option<Value>| {
+            let mut all = all.clone();
+            let key = format!("granite_swa.attention.{key}");
+            match value {
+                Some(value) => all.insert(key, value),
+                None => all.remove(&key),
+            };
+            Config::from_metadata(&all).unwrap_err().to_string()
+        };
+        for (key, value) in [
+            ("sliding_window_pattern", None),
+            ("sliding_window_pattern", Some(Value::Array(vec![Value::Bool(true); 5]))),
+            ("sliding_window", None),
+            ("sliding_window", Some(Value::U32(0))),
+            ("rope_pattern", Some(Value::Array(vec![Value::Bool(true); 5]))),
+        ] {
+            let why = fails(key, value);
+            assert!(why.contains("granite_swa"), "{key}: {why}");
+        }
+    }
+
     /// `_compute_yarn_parameters` of transformers: `attention_factor`, or `mscale` over
     /// `mscale_all_dim` if both are there, or 1 + 0.1 ln(factor).
     #[test]

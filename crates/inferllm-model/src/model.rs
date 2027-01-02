@@ -291,7 +291,7 @@ pub struct Config {
     /// The multi-head latent attention of DeepSeek, whose heads share keys and values. `head_dim` is then the size of a
     /// query.
     pub latent: Option<LatentShape>,
-    /// Each head can also attend to nothing, with a score of its own (gpt-oss).
+    /// Each head can also attend to nothing, with a score of its own (gpt-oss, Granite Swash).
     pub sinks: bool,
     /// What each head gives is multiplied by a number from 0 to 1 that depends on the state (LFM3).
     pub head_gates: bool,
@@ -3790,7 +3790,7 @@ mod tests {
         let all = [
             "arcee", "cohere2", "cohere2moe", "cohere2moe-sigmoid", "command-r", "dots1", "ernie4_5", "ernie4_5-moe",
             "exaone4", "gemma", "gemma2", "gemma3", "gemma4", "gemma4-dense", "gemma4-moe", "glm4", "glm4moe", "gpt-oss", "gptneox", "gptneox-serial", "granite",
-            "granitemoe", "granitemoe-shared", "llama", "mistral3", "mixtral", "nemotron", "olmo", "olmo2", "olmo3",
+            "granite_swa", "granitemoe", "granitemoe-shared", "granitemoe_swa", "llama", "mistral3", "mixtral", "nemotron", "olmo", "olmo2", "olmo3",
             "olmoe", "phi2", "phi3", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "seed_oss", "smollm3", "stablelm",
             "stablelm-parallel", "starcoder2",
         ];
